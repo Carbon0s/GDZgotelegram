@@ -1,3 +1,24 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+GDZgo — Full-Stack Single-File Render Server (Python 3.13.2)
+Includes:
+  1. iOS-styled Telegram Mini App (GET /) with full GDZgo feature parity:
+     - Auth / Telegram auto-link / Maintenance & Ban gates
+     - GDZ Catalog (filters, details, lazy media, math formatting, 3-min timer, 3-coin bubble burst)
+     - AI Tutor (OpenRouter Vision + Detailed/Brief modes + multi-chat history)
+     - Messenger (DMs, Groups, Voice M4A/OGG, Photos, Edit/Delete, Reactions, Paid unlocks, Moderation)
+     - Profile, Settings ("Изменить" menu, Nickname gradient in Quick Edit, Backgrounds, Privacy, Referrals, Support)
+     - Store & Native Telegram Stars (createInvoiceLink + openInvoice + anti-double-pay cancel guard)
+     - Admin Hub (Users, Custom Perms, Materials, Shop, Support, Special Actions & Liquid Glass toggles)
+  2. Web Portal (/ & /admin) for Super-Admin & Moderators:
+     - Dashboard metrics (Stars revenue Today / 7d / 30d / All-time, completed deals)
+     - Full Users + Stars purchase history + Bot chat transcript viewer per user
+     - Direct Bot DM & Photo Broadcast
+     - Moderator custom permissions + Liquid Glass kill switches (Android App & Render Mini App)
+  3. Telegram Bot engine (Webhook or Polling, /start, /pay, /link, pre_checkout_query & invoice cancel guard)
+"""
+
 from __future__ import annotations
 
 import asyncio
@@ -460,18 +481,39 @@ def init_bot_tables() -> None:
                     created_stamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 );
 
-                -- Bot & Web Admin tables (with safe legacy admin_uid migration)
+                -- Bot & Web Admin tables (with safe legacy migrations)
                 CREATE TABLE IF NOT EXISTS banka_bot_users (
                     tg_user_id BIGINT PRIMARY KEY,
                     tg_username VARCHAR(120) DEFAULT '',
                     tg_first_name VARCHAR(160) DEFAULT '',
                     tg_last_name VARCHAR(160) DEFAULT '',
-                    gdz_user_uid INT NULL,
+                    gdz_user_id INT NULL,
                     gdz_login VARCHAR(100) DEFAULT '',
                     is_blocked BOOLEAN DEFAULT FALSE,
                     joined_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     last_active_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 );
+                ALTER TABLE banka_bot_users ADD COLUMN IF NOT EXISTS tg_username VARCHAR(120) DEFAULT '';
+                ALTER TABLE banka_bot_users ADD COLUMN IF NOT EXISTS tg_first_name VARCHAR(160) DEFAULT '';
+                ALTER TABLE banka_bot_users ADD COLUMN IF NOT EXISTS tg_last_name VARCHAR(160) DEFAULT '';
+                ALTER TABLE banka_bot_users ADD COLUMN IF NOT EXISTS gdz_user_id INT NULL;
+                ALTER TABLE banka_bot_users ADD COLUMN IF NOT EXISTS gdz_login VARCHAR(100) DEFAULT '';
+                ALTER TABLE banka_bot_users ADD COLUMN IF NOT EXISTS is_blocked BOOLEAN DEFAULT FALSE;
+                ALTER TABLE banka_bot_users ADD COLUMN IF NOT EXISTS joined_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
+                ALTER TABLE banka_bot_users ADD COLUMN IF NOT EXISTS last_active_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
+                DO $$
+                BEGIN
+                    IF EXISTS (
+                        SELECT 1 FROM information_schema.columns
+                        WHERE table_schema = current_schema()
+                          AND table_name = 'banka_bot_users'
+                          AND column_name = 'gdz_user_uid'
+                    ) THEN
+                        UPDATE banka_bot_users
+                        SET gdz_user_id = gdz_user_uid
+                        WHERE gdz_user_id IS NULL AND gdz_user_uid IS NOT NULL;
+                    END IF;
+                END $$;
 
                 CREATE TABLE IF NOT EXISTS banka_bot_messages (
                     bm_uid SERIAL PRIMARY KEY,
@@ -482,6 +524,12 @@ def init_bot_tables() -> None:
                     sender_label VARCHAR(120) DEFAULT '',
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 );
+                ALTER TABLE banka_bot_messages ADD COLUMN IF NOT EXISTS bm_uid SERIAL;
+                ALTER TABLE banka_bot_messages ADD COLUMN IF NOT EXISTS direction VARCHAR(12) NOT NULL DEFAULT 'IN';
+                ALTER TABLE banka_bot_messages ADD COLUMN IF NOT EXISTS text_body TEXT DEFAULT '';
+                ALTER TABLE banka_bot_messages ADD COLUMN IF NOT EXISTS media_url TEXT DEFAULT '';
+                ALTER TABLE banka_bot_messages ADD COLUMN IF NOT EXISTS sender_label VARCHAR(120) DEFAULT '';
+                ALTER TABLE banka_bot_messages ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
                 CREATE INDEX IF NOT EXISTS idx_bot_messages_user ON banka_bot_messages (tg_user_id, bm_uid DESC);
 
                 CREATE TABLE IF NOT EXISTS banka_bot_broadcasts (
@@ -493,6 +541,12 @@ def init_bot_tables() -> None:
                     failed_count INT DEFAULT 0,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 );
+                ALTER TABLE banka_bot_broadcasts ADD COLUMN IF NOT EXISTS admin_username VARCHAR(80) DEFAULT '';
+                ALTER TABLE banka_bot_broadcasts ADD COLUMN IF NOT EXISTS text_body TEXT DEFAULT '';
+                ALTER TABLE banka_bot_broadcasts ADD COLUMN IF NOT EXISTS photo_url TEXT DEFAULT '';
+                ALTER TABLE banka_bot_broadcasts ADD COLUMN IF NOT EXISTS sent_count INT DEFAULT 0;
+                ALTER TABLE banka_bot_broadcasts ADD COLUMN IF NOT EXISTS failed_count INT DEFAULT 0;
+                ALTER TABLE banka_bot_broadcasts ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
 
                 CREATE TABLE IF NOT EXISTS banka_bot_web_admins (
                     admin_uid SERIAL PRIMARY KEY,
@@ -1147,8 +1201,10 @@ async def api_bootstrap(request: web.Request) -> web.Response:
                     if not row:
                         cur.execute(
                             """
-                            SELECT p.* FROM banka_bot_users b
-                            JOIN banka_profiles_vault p ON p.rec_uid = b.gdz_user_uid
+                            SELECT p.rec_uid FROM banka_bot_users b
+                            JOIN banka_profiles_vault p
+                              ON p.rec_uid = b.gdz_user_id
+                              OR (COALESCE(b.gdz_login, '') <> '' AND LOWER(p.entry_tag) = LOWER(b.gdz_login))
                             WHERE b.tg_user_id = %s LIMIT 1;
                             """,
                             (tg_uid,),
@@ -1200,10 +1256,10 @@ async def api_auth_login(request: web.Request) -> web.Response:
                 cur.execute("UPDATE banka_profiles_vault SET tg_user_id = %s WHERE rec_uid = %s;", (tg_uid, uid))
                 cur.execute(
                     """
-                    INSERT INTO banka_bot_users (tg_user_id, tg_username, tg_first_name, tg_last_name, gdz_user_uid, gdz_login)
+                    INSERT INTO banka_bot_users (tg_user_id, tg_username, tg_first_name, tg_last_name, gdz_user_id, gdz_login)
                     VALUES (%s, %s, %s, %s, %s, %s)
                     ON CONFLICT (tg_user_id) DO UPDATE SET
-                        gdz_user_uid = EXCLUDED.gdz_user_uid,
+                        gdz_user_id = EXCLUDED.gdz_user_id,
                         gdz_login = EXCLUDED.gdz_login,
                         last_active_at = CURRENT_TIMESTAMP;
                     """,
@@ -1283,9 +1339,9 @@ async def api_auth_register(request: web.Request) -> web.Response:
             if tg_uid > 0:
                 cur.execute(
                     """
-                    INSERT INTO banka_bot_users (tg_user_id, tg_username, tg_first_name, tg_last_name, gdz_user_uid, gdz_login)
+                    INSERT INTO banka_bot_users (tg_user_id, tg_username, tg_first_name, tg_last_name, gdz_user_id, gdz_login)
                     VALUES (%s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (tg_user_id) DO UPDATE SET gdz_user_uid = EXCLUDED.gdz_user_uid, gdz_login = EXCLUDED.gdz_login;
+                    ON CONFLICT (tg_user_id) DO UPDATE SET gdz_user_id = EXCLUDED.gdz_user_id, gdz_login = EXCLUDED.gdz_login;
                     """,
                     (tg_uid, (tg_verified["user"] or {}).get("username") or "", first_name, last_name, uid, login),
                 )
@@ -2493,10 +2549,10 @@ async def api_admin_overview(request: web.Request) -> web.Response:
                 """
                 SELECT b.tg_user_id, b.tg_username, b.tg_first_name, b.tg_last_name,
                        COALESCE(NULLIF(b.gdz_login, ''), p.entry_tag, '') AS gdz_login,
-                       COALESCE(b.gdz_user_uid, p.rec_uid) AS gdz_uid,
-                       COALESCE((SELECT SUM(o.stars_amount) FROM banka_stars_orders o WHERE o.status_tag = 'PAID' AND (o.telegram_user_id = b.tg_user_id OR (b.gdz_user_uid IS NOT NULL AND o.buyer_uid = b.gdz_user_uid))), 0) AS spent_stars
+                       COALESCE(b.gdz_user_id, p.rec_uid) AS gdz_uid,
+                       COALESCE((SELECT SUM(o.stars_amount) FROM banka_stars_orders o WHERE o.status_tag = 'PAID' AND (o.telegram_user_id = b.tg_user_id OR (b.gdz_user_id IS NOT NULL AND o.buyer_uid = b.gdz_user_id))), 0) AS spent_stars
                 FROM banka_bot_users b
-                LEFT JOIN banka_profiles_vault p ON p.rec_uid = b.gdz_user_uid OR p.tg_user_id = b.tg_user_id
+                LEFT JOIN banka_profiles_vault p ON p.rec_uid = b.gdz_user_id OR p.tg_user_id = b.tg_user_id
                 ORDER BY b.last_active_at DESC LIMIT 200;
                 """
             )
@@ -2520,13 +2576,13 @@ async def api_admin_user_details(request: web.Request) -> web.Response:
 
     def _load(conn: psycopg.Connection) -> dict[str, Any]:
         with conn.cursor() as cur:
-            cur.execute("SELECT direction, text_body, media_url, sender_label, created_at::TEXT AS created_at FROM banka_bot_messages WHERE tg_user_id = %s ORDER BY bm_uid ASC LIMIT 120;", (tg_uid,))
+            cur.execute("SELECT direction, text_body, media_url, sender_label, created_at::TEXT AS created_at FROM banka_bot_messages WHERE tg_user_id = %s ORDER BY created_at ASC, bm_uid ASC LIMIT 120;", (tg_uid,))
             msgs = [dict(m) for m in cur.fetchall()]
             cur.execute(
                 """
                 SELECT pay_code, item_kind, stars_amount, status_tag, TO_CHAR(TO_TIMESTAMP(created_ms / 1000.0), 'DD.MM.YYYY HH24:MI') AS created_fmt
                 FROM banka_stars_orders
-                WHERE telegram_user_id = %s OR buyer_uid IN (SELECT gdz_user_uid FROM banka_bot_users WHERE tg_user_id = %s)
+                WHERE telegram_user_id = %s OR buyer_uid IN (SELECT gdz_user_id FROM banka_bot_users WHERE tg_user_id = %s)
                 ORDER BY order_uid DESC LIMIT 50;
                 """,
                 (tg_uid, tg_uid),
