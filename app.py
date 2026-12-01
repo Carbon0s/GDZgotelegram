@@ -1,3 +1,17 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+GDZgo — Full-Stack Single-File Render Server (Python 3.13.2)
+1:1 Feature & Visual Parity Port for iOS Telegram Mini App + Telegram Bot + /admin Portal:
+  - Shared Aiven PostgreSQL (banka_* tables & schemas, 100% compatible with Android app)
+  - Exact GDZgo Void/Obsidian/Cyan/Gold Palette, Spring Bubble Animations & Liquid Glass Toggles
+  - Catalog (Filters, Daily 3-coin Bubble Burst, 3-min Streak Timer, Zoomable PNG & Multi-page PDF Viewer, Security Watermark, Admin Publish/Edit/Delete)
+  - AI Tutor (4-domain AiPromptRouter, Multi-photo Vision, SSE Streaming, KaTeX Math, Russian Syntax/Morpheme/Parse, AST-Sandboxed Python Matplotlib/SVG Compiler, 7 Embedded Vector Geo Maps)
+  - Messenger (DMs w/ Android direct_key parity, Groups, Voice OGG/M4A/WebM, Zoomable Photos w/ Watermark, Paid Unlocks, Payment Requests, Shared Material/AI Cards, 24 Emoji Reactions, Edit History, Pin, Forward, Clickable Profiles & Blocklist)
+  - Profile & Settings (StreakAvatarView rotating lightning, EditNameDialog w/ NickGradient only, 4-slot Background Crop Editor, Stars native openInvoice, PaymentSuccess & StreakMilestone overlays, 5 Seasonal Overlays, 7-digit Referrals, Support & Notices)
+  - Full In-App Admin Hub (all 7 sections, 7-tab User Audit, 30+ Custom Permissions, lip-accounts Wi-Fi detection, 5-slot Security Code search, Stealth Group Ghost, Special Actions, Super-Admin cred reset)
+  - /admin Web Portal (Revenue Day/7d/30d/All, User spend & Stars history, Bot Chat Transcripts, Direct DM & Photo Broadcast, Moderator RBAC)
+"""
 
 from __future__ import annotations
 
@@ -41,6 +55,13 @@ except Exception:
     _mpl_patches = None
     _np = None
     HAS_MATPLOTLIB = False
+
+try:
+    import fitz  # PyMuPDF
+    HAS_PYMUPDF = True
+except Exception:
+    fitz = None
+    HAS_PYMUPDF = False
 
 logging.basicConfig(
     level=logging.INFO,
@@ -677,6 +698,13 @@ def init_bot_tables() -> None:
                     expires_at TIMESTAMP NOT NULL,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 );
+
+                CREATE TABLE IF NOT EXISTS banka_material_unlocks (
+                    mat_uid INT NOT NULL,
+                    buyer_uid INT NOT NULL,
+                    created_stamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (mat_uid, buyer_uid)
+                );
             """)
 
     with_db(_run)
@@ -1062,19 +1090,63 @@ def validate_python_ast(code: str) -> Optional[str]:
 
 
 def _execute_python_svg_fallback(code: str) -> str:
-    """Pure-Python lightweight matplotlib+patches+numpy emulator generating crisp dark-mode SVG."""
+    """Pure-Python vectorized matplotlib+patches+numpy emulator generating crisp dark-mode SVG."""
     import statistics as _stats
 
     lines_data: list[dict[str, Any]] = []
     scatter_data: list[dict[str, Any]] = []
     polys_data: list[dict[str, Any]] = []
     circles_data: list[dict[str, Any]] = []
+    arcs_data: list[dict[str, Any]] = []
+    wedges_data: list[dict[str, Any]] = []
     rects_data: list[dict[str, Any]] = []
     bars_data: list[dict[str, Any]] = []
+    hbars_data: list[dict[str, Any]] = []
+    pies_data: list[dict[str, Any]] = []
     texts_data: list[dict[str, Any]] = []
     hlines: list[dict[str, Any]] = []
     vlines: list[dict[str, Any]] = []
-    meta: dict[str, Any] = {"title": "", "xlabel": "", "ylabel": "", "xlim": None, "ylim": None, "grid": True, "equal": False}
+    meta: dict[str, Any] = {
+        "title": "", "xlabel": "", "ylabel": "",
+        "xlim": None, "ylim": None, "grid": True, "equal": False,
+        "legend": False, "zero_spines": False,
+    }
+
+    class _Vec(list):
+        """Lightweight 1D vectorized array supporting numpy-style arithmetic in expressions."""
+        @staticmethod
+        def _coerce(other: Any, n: int) -> list[float]:
+            if isinstance(other, (int, float)):
+                v = float(other)
+                return [v] * n
+            ol = [float(x) for x in other]
+            if len(ol) == 1 and n > 1:
+                return ol * n
+            return ol
+
+        def _binop(self, other: Any, fn: Callable[[float, float], float]) -> "_Vec":
+            b = self._coerce(other, len(self))
+            return _Vec(fn(float(x), float(y)) for x, y in zip(self, b))
+
+        def _rbinop(self, other: Any, fn: Callable[[float, float], float]) -> "_Vec":
+            a = self._coerce(other, len(self))
+            return _Vec(fn(float(x), float(y)) for x, y in zip(a, self))
+
+        def __add__(self, other): return self._binop(other, lambda a, b: a + b)
+        def __radd__(self, other): return self._rbinop(other, lambda a, b: a + b)
+        def __sub__(self, other): return self._binop(other, lambda a, b: a - b)
+        def __rsub__(self, other): return self._rbinop(other, lambda a, b: a - b)
+        def __mul__(self, other): return self._binop(other, lambda a, b: a * b)
+        def __rmul__(self, other): return self._rbinop(other, lambda a, b: a * b)
+        def __truediv__(self, other): return self._binop(other, lambda a, b: (a / b) if abs(b) > 1e-12 else float("nan"))
+        def __rtruediv__(self, other): return self._rbinop(other, lambda a, b: (a / b) if abs(b) > 1e-12 else float("nan"))
+        def __floordiv__(self, other): return self._binop(other, lambda a, b: (a // b) if abs(b) > 1e-12 else float("nan"))
+        def __pow__(self, other): return self._binop(other, lambda a, b: a ** b)
+        def __rpow__(self, other): return self._rbinop(other, lambda a, b: a ** b)
+        def __neg__(self): return _Vec(-float(x) for x in self)
+        def __pos__(self): return _Vec(+float(x) for x in self)
+        def __abs__(self): return _Vec(abs(float(x)) for x in self)
+        def tolist(self): return list(self)
 
     def _to_list(v: Any) -> list[float]:
         if isinstance(v, (int, float)):
@@ -1084,7 +1156,7 @@ def _execute_python_svg_fallback(code: str) -> str:
     def _map_color(c: Any, default: str = "#22D3EE") -> str:
         cmap = {
             "b": "#38BDF8", "blue": "#38BDF8", "c": "#22D3EE", "cyan": "#22D3EE",
-            "g": "#00E676", "green": "#00E676", "r": "#F87171", "red": "#F87171",
+            "g": "#00E676", "green": "#00E676", "r": "#FB7185", "red": "#FB7185",
             "y": "#FACC15", "yellow": "#FACC15", "m": "#F472B6", "magenta": "#F472B6",
             "w": "#F8FAFC", "white": "#F8FAFC", "k": "#E2E8F0", "black": "#E2E8F0",
             "orange": "#FB923C", "purple": "#A78BFA", "violet": "#A78BFA",
@@ -1098,39 +1170,107 @@ def _execute_python_svg_fallback(code: str) -> str:
     class _MockNumpy:
         pi = math.pi
         e = math.e
+
         @staticmethod
         def linspace(a, b, n=50):
             n = max(2, int(n))
-            step = (b - a) / (n - 1)
-            return [a + i * step for i in range(n)]
+            step = (float(b) - float(a)) / (n - 1)
+            return _Vec(float(a) + i * step for i in range(n))
+
         @staticmethod
         def arange(a, b=None, step=1):
             if b is None:
                 a, b = 0, a
-            out, x = [], float(a)
-            while (x < b - 1e-9) if step > 0 else (x > b + 1e-9):
+            out, x = _Vec(), float(a)
+            st = float(step)
+            while (x < float(b) - 1e-9) if st > 0 else (x > float(b) + 1e-9):
                 out.append(x)
-                x += step
+                x += st
                 if len(out) > 2000:
                     break
             return out
+
         @staticmethod
         def array(x, *a, **kw):
-            return list(x) if hasattr(x, "__iter__") else [x]
+            if hasattr(x, "__iter__") and not isinstance(x, (str, bytes)):
+                first = list(x)
+                if first and isinstance(first[0], (list, tuple, _Vec)):
+                    return [_Vec(float(v) for v in row) for row in first]
+                return _Vec(float(v) for v in first)
+            return _Vec([float(x)])
+
         @staticmethod
-        def _vec(fn):
-            def w(x):
-                return [fn(float(v)) for v in x] if isinstance(x, (list, tuple)) else fn(float(x))
-            return w
-        sin = staticmethod(lambda x: [math.sin(v) for v in x] if isinstance(x, (list, tuple)) else math.sin(x))
-        cos = staticmethod(lambda x: [math.cos(v) for v in x] if isinstance(x, (list, tuple)) else math.cos(x))
-        tan = staticmethod(lambda x: [math.tan(v) for v in x] if isinstance(x, (list, tuple)) else math.tan(x))
-        sqrt = staticmethod(lambda x: [math.sqrt(max(0, v)) for v in x] if isinstance(x, (list, tuple)) else math.sqrt(max(0, x)))
-        abs = staticmethod(lambda x: [abs(v) for v in x] if isinstance(x, (list, tuple)) else abs(x))
-        exp = staticmethod(lambda x: [math.exp(v) for v in x] if isinstance(x, (list, tuple)) else math.exp(x))
-        log = staticmethod(lambda x: [math.log(v) for v in x] if isinstance(x, (list, tuple)) else math.log(x))
-        zeros = staticmethod(lambda n: [0.0] * int(n))
-        ones = staticmethod(lambda n: [1.0] * int(n))
+        def _apply1(x, fn):
+            if isinstance(x, (list, tuple, _Vec)):
+                return _Vec(fn(float(v)) for v in x)
+            return fn(float(x))
+
+        @classmethod
+        def sin(cls, x): return cls._apply1(x, math.sin)
+        @classmethod
+        def cos(cls, x): return cls._apply1(x, math.cos)
+        @classmethod
+        def tan(cls, x): return cls._apply1(x, lambda v: math.tan(v) if abs(math.cos(v)) > 1e-6 else float("nan"))
+        @classmethod
+        def arcsin(cls, x): return cls._apply1(x, lambda v: math.asin(max(-1.0, min(1.0, v))))
+        @classmethod
+        def arccos(cls, x): return cls._apply1(x, lambda v: math.acos(max(-1.0, min(1.0, v))))
+        @classmethod
+        def arctan(cls, x): return cls._apply1(x, math.atan)
+        @staticmethod
+        def arctan2(y, x):
+            if isinstance(y, (list, tuple, _Vec)) or isinstance(x, (list, tuple, _Vec)):
+                yl = _to_list(y)
+                xl = _to_list(x)
+                if len(yl) == 1: yl = yl * len(xl)
+                if len(xl) == 1: xl = xl * len(yl)
+                return _Vec(math.atan2(yv, xv) for yv, xv in zip(yl, xl))
+            return math.atan2(float(y), float(x))
+        @classmethod
+        def sqrt(cls, x): return cls._apply1(x, lambda v: math.sqrt(v) if v >= 0 else float("nan"))
+        @classmethod
+        def abs(cls, x): return cls._apply1(x, abs)
+        @classmethod
+        def exp(cls, x): return cls._apply1(x, lambda v: math.exp(min(700.0, v)))
+        @classmethod
+        def log(cls, x): return cls._apply1(x, lambda v: math.log(v) if v > 0 else float("nan"))
+        @classmethod
+        def log10(cls, x): return cls._apply1(x, lambda v: math.log10(v) if v > 0 else float("nan"))
+        @classmethod
+        def deg2rad(cls, x): return cls._apply1(x, math.radians)
+        @classmethod
+        def rad2deg(cls, x): return cls._apply1(x, math.degrees)
+        @staticmethod
+        def zeros(n): return _Vec([0.0] * int(n))
+        @staticmethod
+        def ones(n): return _Vec([1.0] * int(n))
+        @staticmethod
+        def mean(x):
+            xs = _to_list(x)
+            return sum(xs) / max(1, len(xs))
+        @staticmethod
+        def sum(x): return sum(_to_list(x))
+        @staticmethod
+        def clip(x, a_min, a_max):
+            return _MockNumpy._apply1(x, lambda v: max(float(a_min), min(float(a_max), v)))
+        @staticmethod
+        def minimum(a, b):
+            al, bl = _to_list(a), _to_list(b)
+            n = max(len(al), len(bl))
+            if len(al) == 1: al = al * n
+            if len(bl) == 1: bl = bl * n
+            return _Vec(min(x, y) for x, y in zip(al, bl))
+        @staticmethod
+        def maximum(a, b):
+            al, bl = _to_list(a), _to_list(b)
+            n = max(len(al), len(bl))
+            if len(al) == 1: al = al * n
+            if len(bl) == 1: bl = bl * n
+            return _Vec(max(x, y) for x, y in zip(al, bl))
+        @staticmethod
+        def column_stack(cols):
+            cs = [_to_list(c) for c in cols]
+            return [_Vec(row) for row in zip(*cs)]
 
     class _PatchBase:
         pass
@@ -1146,33 +1286,68 @@ def _execute_python_svg_fallback(code: str) -> str:
             self.ls = linestyle
 
     class _Circle(_PatchBase):
-        def __init__(self, xy, radius=1, fill=True, facecolor=None, edgecolor=None, color=None, alpha=0.3, lw=2, linewidth=None, **kw):
+        def __init__(self, xy, radius=1, fill=True, facecolor=None, edgecolor=None, color=None, alpha=0.3, lw=2, linewidth=None, linestyle="-", **kw):
             self.cx, self.cy = float(xy[0]), float(xy[1])
             self.r = float(radius)
             self.fill = _map_color(facecolor or color or "#22D3EE") if fill else "none"
             self.stroke = _map_color(edgecolor or color or "#38BDF8")
             self.alpha = float(alpha if alpha is not None else 0.3)
             self.lw = float(linewidth or lw or 2)
+            self.ls = linestyle
 
     class _Rectangle(_PatchBase):
-        def __init__(self, xy, width, height, facecolor=None, edgecolor=None, color=None, alpha=0.3, lw=2, linewidth=None, **kw):
+        def __init__(self, xy, width, height, facecolor=None, edgecolor=None, color=None, alpha=0.3, lw=2, linewidth=None, fill=True, **kw):
             self.x, self.y = float(xy[0]), float(xy[1])
             self.w, self.h = float(width), float(height)
-            self.fill = _map_color(facecolor or color or "#22D3EE")
+            self.fill = _map_color(facecolor or color or "#22D3EE") if fill else "none"
             self.stroke = _map_color(edgecolor or color or "#38BDF8")
             self.alpha = float(alpha if alpha is not None else 0.3)
             self.lw = float(linewidth or lw or 2)
+
+    class _Arc(_PatchBase):
+        def __init__(self, xy, width, height, angle=0, theta1=0, theta2=360, color=None, edgecolor=None, lw=2, linewidth=None, linestyle="-", **kw):
+            self.cx, self.cy = float(xy[0]), float(xy[1])
+            self.rx, self.ry = float(width) / 2.0, float(height) / 2.0
+            self.angle = float(angle)
+            self.t1, self.t2 = float(theta1), float(theta2)
+            self.stroke = _map_color(edgecolor or color or "#FACC15")
+            self.lw = float(linewidth or lw or 2)
+            self.ls = linestyle
+
+    class _Wedge(_PatchBase):
+        def __init__(self, center, r, theta1, theta2, facecolor=None, edgecolor=None, color=None, alpha=0.35, lw=1.8, linewidth=None, **kw):
+            self.cx, self.cy = float(center[0]), float(center[1])
+            self.r = float(r)
+            self.t1, self.t2 = float(theta1), float(theta2)
+            self.fill = _map_color(facecolor or color or "#FACC15")
+            self.stroke = _map_color(edgecolor or color or "#FACC15")
+            self.alpha = float(alpha if alpha is not None else 0.35)
+            self.lw = float(linewidth or lw or 1.8)
 
     class _PatchesNS:
         Polygon = _Polygon
         Circle = _Circle
         Rectangle = _Rectangle
+        Arc = _Arc
+        Wedge = _Wedge
+
+    class _Spine:
+        def __init__(self, name: str):
+            self.name = name
+        def set_color(self, *a): pass
+        def set_visible(self, *a): pass
+        def set_position(self, pos):
+            if pos in ("zero", "center") or (isinstance(pos, (list, tuple)) and len(pos) == 2 and pos[0] == "data" and float(pos[1]) == 0):
+                meta["zero_spines"] = True
 
     class _MockAx:
+        def __init__(self):
+            self.spines = {k: _Spine(k) for k in ("top", "right", "bottom", "left")}
+
         def plot(self, x, y=None, fmt="", color=None, linestyle=None, ls=None, linewidth=None, lw=None, label="", marker=None, alpha=1.0, **kw):
             if y is None:
                 y = _to_list(x)
-                x = list(range(len(y)))
+                x = [float(i) for i in range(len(y))]
             else:
                 x = _to_list(x)
                 y = _to_list(y)
@@ -1181,12 +1356,12 @@ def _execute_python_svg_fallback(code: str) -> str:
             if isinstance(fmt, str) and fmt:
                 if "--" in fmt:
                     dash = "--"
-                elif ":" in fmt:
+                elif ":" in fmt or "-." in fmt:
                     dash = ":"
                 for ch in ("r", "g", "b", "c", "m", "y", "k", "w"):
                     if ch in fmt and not col:
                         col = ch
-                if "o" in fmt or "s" in fmt:
+                if "o" in fmt or "s" in fmt or "^" in fmt or "*" in fmt:
                     marker = "o"
             lines_data.append({"x": x, "y": y, "color": _map_color(col, "#22D3EE"), "dash": dash, "lw": float(linewidth or lw or 2.4), "label": str(label or ""), "marker": marker, "alpha": float(alpha or 1.0)})
 
@@ -1196,8 +1371,37 @@ def _execute_python_svg_fallback(code: str) -> str:
         def bar(self, x, height, width=0.6, color=None, label="", **kw):
             xs = list(x)
             hs = _to_list(height)
+            cols = color if isinstance(color, (list, tuple)) else [color] * len(xs)
             for i, xv in enumerate(xs):
-                bars_data.append({"idx": i, "label": str(xv), "h": hs[i] if i < len(hs) else 0.0, "color": _map_color(color, "#38BDF8")})
+                bars_data.append({"idx": i, "label": str(xv), "h": hs[i] if i < len(hs) else 0.0, "color": _map_color(cols[i] if i < len(cols) else None, "#38BDF8")})
+
+        def barh(self, y, width, height=0.6, color=None, label="", **kw):
+            ys = list(y)
+            ws = _to_list(width)
+            cols = color if isinstance(color, (list, tuple)) else [color] * len(ys)
+            for i, yv in enumerate(ys):
+                hbars_data.append({"idx": i, "label": str(yv), "w": ws[i] if i < len(ws) else 0.0, "color": _map_color(cols[i] if i < len(cols) else None, "#34D399")})
+
+        def hist(self, x, bins=10, color=None, alpha=0.8, **kw):
+            xs = [v for v in _to_list(x) if math.isfinite(v)]
+            if not xs:
+                return
+            lo, hi = min(xs), max(xs)
+            nb = max(2, int(bins) if isinstance(bins, int) else len(bins) - 1)
+            step = max(1e-6, (hi - lo) / nb)
+            counts = [0] * nb
+            for v in xs:
+                idx = min(nb - 1, max(0, int((v - lo) / step)))
+                counts[idx] += 1
+            for i, c in enumerate(counts):
+                bars_data.append({"idx": i, "label": f"{lo + i * step:.1f}", "h": float(c), "color": _map_color(color, "#A78BFA")})
+
+        def pie(self, x, labels=None, colors=None, autopct=None, **kw):
+            vals = [max(0.0, v) for v in _to_list(x)]
+            lbls = [str(l) for l in labels] if labels else [f"#{i+1}" for i in range(len(vals))]
+            palette = ["#22D3EE", "#34D399", "#FACC15", "#A78BFA", "#FB7185", "#FB923C", "#38BDF8"]
+            cols = [_map_color(colors[i], palette[i % len(palette)]) if colors and i < len(colors) else palette[i % len(palette)] for i in range(len(vals))]
+            pies_data.append({"vals": vals, "labels": lbls, "colors": cols})
 
         def fill(self, x, y, color=None, alpha=0.25, **kw):
             pts = list(zip(_to_list(x), _to_list(y)))
@@ -1217,15 +1421,23 @@ def _execute_python_svg_fallback(code: str) -> str:
                 circles_data.append({"cx": p.cx, "cy": p.cy, "r": p.r, "fill": p.fill, "stroke": p.stroke, "alpha": p.alpha, "lw": p.lw})
             elif isinstance(p, _Rectangle):
                 rects_data.append({"x": p.x, "y": p.y, "w": p.w, "h": p.h, "fill": p.fill, "stroke": p.stroke, "alpha": p.alpha, "lw": p.lw})
+            elif isinstance(p, _Arc):
+                arcs_data.append({"cx": p.cx, "cy": p.cy, "rx": p.rx, "ry": p.ry, "t1": p.t1, "t2": p.t2, "stroke": p.stroke, "lw": p.lw, "ls": p.ls})
+            elif isinstance(p, _Wedge):
+                wedges_data.append({"cx": p.cx, "cy": p.cy, "r": p.r, "t1": p.t1, "t2": p.t2, "fill": p.fill, "stroke": p.stroke, "alpha": p.alpha, "lw": p.lw})
 
-        def text(self, x, y, s, color=None, fontsize=12, **kw):
-            texts_data.append({"x": float(x), "y": float(y), "s": str(s), "color": _map_color(color, "#F8FAFC"), "size": int(fontsize or 12)})
+        def text(self, x, y, s, color=None, fontsize=12, ha=None, va=None, **kw):
+            texts_data.append({"x": float(x), "y": float(y), "s": str(s), "color": _map_color(color, "#F8FAFC"), "size": int(fontsize or 12), "ha": ha or "start"})
 
         def annotate(self, s, xy, xytext=None, color=None, arrowprops=None, **kw):
             tx, ty = (xytext if xytext is not None else xy)
-            texts_data.append({"x": float(tx), "y": float(ty), "s": str(s), "color": _map_color(color, "#F8FAFC"), "size": 12})
+            texts_data.append({"x": float(tx), "y": float(ty), "s": str(s), "color": _map_color(color, "#F8FAFC"), "size": 12, "ha": "start"})
             if arrowprops and xytext is not None:
                 lines_data.append({"x": [float(tx), float(xy[0])], "y": [float(ty), float(xy[1])], "color": "#FACC15", "dash": "-", "lw": 1.8, "label": "", "marker": "o", "alpha": 0.9})
+
+        def arrow(self, x, y, dx, dy, color=None, fc=None, ec=None, lw=2, **kw):
+            col = _map_color(color or fc or ec, "#FACC15")
+            lines_data.append({"x": [float(x), float(x) + float(dx)], "y": [float(y), float(y) + float(dy)], "color": col, "dash": "-", "lw": float(lw or 2), "label": "", "marker": "o", "alpha": 1.0})
 
         def axhline(self, y=0, color="#475569", linestyle="-", lw=1.2, **kw):
             hlines.append({"y": float(y), "color": _map_color(color, "#475569"), "dash": linestyle, "lw": float(lw)})
@@ -1233,19 +1445,30 @@ def _execute_python_svg_fallback(code: str) -> str:
         def axvline(self, x=0, color="#475569", linestyle="-", lw=1.2, **kw):
             vlines.append({"x": float(x), "color": _map_color(color, "#475569"), "dash": linestyle, "lw": float(lw)})
 
+        def hlines(self, y, xmin, xmax, colors="#22D3EE", linestyles="-", lw=1.8, **kw):
+            for yv in _to_list(y):
+                lines_data.append({"x": [float(xmin), float(xmax)], "y": [yv, yv], "color": _map_color(colors, "#22D3EE"), "dash": linestyles, "lw": float(lw), "label": "", "marker": None, "alpha": 1.0})
+
+        def vlines(self, x, ymin, ymax, colors="#22D3EE", linestyles="-", lw=1.8, **kw):
+            for xv in _to_list(x):
+                lines_data.append({"x": [xv, xv], "y": [float(ymin), float(ymax)], "color": _map_color(colors, "#22D3EE"), "dash": linestyles, "lw": float(lw), "label": "", "marker": None, "alpha": 1.0})
+
         def set_title(self, t, **kw): meta["title"] = str(t)
         def set_xlabel(self, t, **kw): meta["xlabel"] = str(t)
         def set_ylabel(self, t, **kw): meta["ylabel"] = str(t)
         def set_xlim(self, a, b=None): meta["xlim"] = (float(a[0]), float(a[1])) if b is None else (float(a), float(b))
         def set_ylim(self, a, b=None): meta["ylim"] = (float(a[0]), float(a[1])) if b is None else (float(a), float(b))
         def grid(self, visible=True, **kw): meta["grid"] = bool(visible)
-        def set_aspect(self, *a, **kw): meta["equal"] = True
-        def legend(self, *a, **kw): pass
+        def set_aspect(self, val="equal", *a, **kw): meta["equal"] = (str(val).lower() in ("equal", "1", "1.0"))
+        def legend(self, *a, **kw): meta["legend"] = True
         def set_xticks(self, *a, **kw): pass
         def set_yticks(self, *a, **kw): pass
-        def axis(self, *a, **kw): pass
+        def axis(self, *a, **kw):
+            if a and str(a[0]).lower() == "equal":
+                meta["equal"] = True
+            elif a and str(a[0]).lower() == "off":
+                meta["grid"] = False
         def invert_yaxis(self): pass
-        spines = {k: type("_Sp", (), {"set_color": lambda *a: None, "set_position": lambda *a: None, "set_visible": lambda *a: None})() for k in ("top", "right", "bottom", "left")}
 
     _ax = _MockAx()
 
@@ -1262,12 +1485,18 @@ def _execute_python_svg_fallback(code: str) -> str:
         plot = _ax.plot
         scatter = _ax.scatter
         bar = _ax.bar
+        barh = _ax.barh
+        hist = _ax.hist
+        pie = _ax.pie
         fill = _ax.fill
         fill_between = _ax.fill_between
         text = _ax.text
         annotate = _ax.annotate
+        arrow = _ax.arrow
         axhline = _ax.axhline
         axvline = _ax.axvline
+        hlines = _ax.hlines
+        vlines = _ax.vlines
         title = _ax.set_title
         xlabel = _ax.set_xlabel
         ylabel = _ax.set_ylabel
@@ -1326,31 +1555,69 @@ def _execute_python_svg_fallback(code: str) -> str:
     }
     exec(compile(code, "<gdzgo_plot>", "exec"), env, env)
 
+    W, H = 760, 480
+    if pies_data and not lines_data and not polys_data and not circles_data and not bars_data:
+        pie = pies_data[-1]
+        tot = max(1e-9, sum(pie["vals"]))
+        cx, cy, r = 270.0, H / 2.0 + 10.0, 155.0
+        svg_parts = [
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" style="width:100%;height:auto;border-radius:12px;background:#0B1220">',
+        ]
+        if meta["title"]:
+            svg_parts.append(f'<text x="{W/2}" y="30" text-anchor="middle" fill="#F8FAFC" font-size="16" font-weight="700" font-family="sans-serif">{html_lib.escape(meta["title"])}</text>')
+        ang = -math.pi / 2.0
+        for i, val in enumerate(pie["vals"]):
+            sweep = (val / tot) * 2.0 * math.pi
+            a1, a2 = ang, ang + sweep
+            ang = a2
+            x1, y1 = cx + r * math.cos(a1), cy + r * math.sin(a1)
+            x2, y2 = cx + r * math.cos(a2), cy + r * math.sin(a2)
+            large = 1 if sweep > math.pi else 0
+            col = pie["colors"][i]
+            svg_parts.append(f'<path d="M {cx:.1f} {cy:.1f} L {x1:.1f} {y1:.1f} A {r} {r} 0 {large} 1 {x2:.1f} {y2:.1f} Z" fill="{col}" fill-opacity="0.88" stroke="#0B1220" stroke-width="2"/>')
+            ly = 96 + i * 32
+            pct = (val / tot) * 100.0
+            svg_parts.append(f'<rect x="470" y="{ly}" width="14" height="14" rx="4" fill="{col}"/>')
+            svg_parts.append(f'<text x="492" y="{ly+12}" fill="#E2E8F0" font-size="13" font-family="sans-serif">{html_lib.escape(pie["labels"][i])} ({pct:.1f}%)</text>')
+        svg_parts.append("</svg>")
+        return "".join(svg_parts)
+
     # Collect bounds
     all_x: list[float] = []
     all_y: list[float] = []
     for l in lines_data:
-        all_x.extend(l["x"])
-        all_y.extend(l["y"])
+        all_x.extend(v for v in l["x"] if math.isfinite(v))
+        all_y.extend(v for v in l["y"] if math.isfinite(v))
     for sc in scatter_data:
-        all_x.extend(sc["x"])
-        all_y.extend(sc["y"])
+        all_x.extend(v for v in sc["x"] if math.isfinite(v))
+        all_y.extend(v for v in sc["y"] if math.isfinite(v))
     for p in polys_data:
-        for px, py in p["pts"]:
-            all_x.append(px)
-            all_y.append(py)
+        for pxv, pyv in p["pts"]:
+            if math.isfinite(pxv) and math.isfinite(pyv):
+                all_x.append(pxv)
+                all_y.append(pyv)
     for c in circles_data:
         all_x.extend([c["cx"] - c["r"], c["cx"] + c["r"]])
         all_y.extend([c["cy"] - c["r"], c["cy"] + c["r"]])
+    for a in arcs_data:
+        all_x.extend([a["cx"] - a["rx"], a["cx"] + a["rx"]])
+        all_y.extend([a["cy"] - a["ry"], a["cy"] + a["ry"]])
+    for w in wedges_data:
+        all_x.extend([w["cx"] - w["r"], w["cx"] + w["r"]])
+        all_y.extend([w["cy"] - w["r"], w["cy"] + w["r"]])
     for r in rects_data:
         all_x.extend([r["x"], r["x"] + r["w"]])
         all_y.extend([r["y"], r["y"] + r["h"]])
     for t in texts_data:
-        all_x.append(t["x"])
-        all_y.append(t["y"])
+        if math.isfinite(t["x"]) and math.isfinite(t["y"]):
+            all_x.append(t["x"])
+            all_y.append(t["y"])
     if bars_data:
-        all_x.extend([0, len(bars_data)])
+        all_x.extend([0.0, float(len(bars_data))])
         all_y.extend([0.0] + [b["h"] for b in bars_data])
+    if hbars_data:
+        all_x.extend([0.0] + [hb["w"] for hb in hbars_data])
+        all_y.extend([0.0, float(len(hbars_data))])
 
     xmin, xmax = meta["xlim"] or ((min(all_x), max(all_x)) if all_x else (-5.0, 5.0))
     ymin, ymax = meta["ylim"] or ((min(all_y), max(all_y)) if all_y else (-5.0, 5.0))
@@ -1365,9 +1632,20 @@ def _execute_python_svg_fallback(code: str) -> str:
     xmin, xmax = xmin - dx, xmax + dx
     ymin, ymax = ymin - dy, ymax + dy
 
-    W, H = 760, 480
-    PL, PR, PT, PB = 58, 26, 46, 46
+    PL, PR, PT, PB = 62, 26, 46, 52
     PW, PH = W - PL - PR, H - PT - PB
+    if meta["equal"]:
+        cx = (xmin + xmax) / 2.0
+        cy = (ymin + ymax) / 2.0
+        span_x = xmax - xmin
+        span_y = ymax - ymin
+        aspect_px = PW / max(1.0, PH)
+        if span_x / max(1e-9, span_y) < aspect_px:
+            span_x = span_y * aspect_px
+        else:
+            span_y = span_x / aspect_px
+        xmin, xmax = cx - span_x / 2.0, cx + span_x / 2.0
+        ymin, ymax = cy - span_y / 2.0, cy + span_y / 2.0
 
     def px(x: float) -> float:
         return PL + ((x - xmin) / (xmax - xmin)) * PW
@@ -1376,13 +1654,16 @@ def _execute_python_svg_fallback(code: str) -> str:
         return PT + ((ymax - y) / (ymax - ymin)) * PH
 
     svg_parts = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" style="width:100%;height:auto;border-radius:12px;background:#070A11">',
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" style="width:100%;height:auto;border-radius:12px;background:#0B1220">',
         f'<rect x="{PL}" y="{PT}" width="{PW}" height="{PH}" rx="8" fill="#0D121F" stroke="#2E3B59" stroke-width="1.2"/>',
     ]
     if meta["title"]:
         svg_parts.append(f'<text x="{W/2}" y="27" text-anchor="middle" fill="#F8FAFC" font-size="16" font-weight="700" font-family="sans-serif">{html_lib.escape(meta["title"])}</text>')
+    if meta["xlabel"]:
+        svg_parts.append(f'<text x="{PL + PW/2:.1f}" y="{H - 8}" text-anchor="middle" fill="#94A3B8" font-size="12" font-family="sans-serif">{html_lib.escape(meta["xlabel"])}</text>')
+    if meta["ylabel"]:
+        svg_parts.append(f'<text x="16" y="{PT + PH/2:.1f}" text-anchor="middle" transform="rotate(-90 16 {PT + PH/2:.1f})" fill="#94A3B8" font-size="12" font-family="sans-serif">{html_lib.escape(meta["ylabel"])}</text>')
 
-    # Grid & axes
     for i in range(6):
         gx = PL + (PW * i / 5)
         gy = PT + (PH * i / 5)
@@ -1394,22 +1675,42 @@ def _execute_python_svg_fallback(code: str) -> str:
         svg_parts.append(f'<text x="{gx:.1f}" y="{PT+PH+16}" text-anchor="middle" fill="#94A3B8" font-size="11" font-family="monospace">{xv:.1f}</text>')
         svg_parts.append(f'<text x="{PL-8}" y="{gy+4:.1f}" text-anchor="end" fill="#94A3B8" font-size="11" font-family="monospace">{yv:.1f}</text>')
 
+    axis_col = "#64748B" if meta["zero_spines"] else "#334155"
+    axis_w = 1.8 if meta["zero_spines"] else 1.4
     if xmin <= 0 <= xmax:
         x0 = px(0)
-        svg_parts.append(f'<line x1="{x0:.1f}" y1="{PT}" x2="{x0:.1f}" y2="{PT+PH}" stroke="#334155" stroke-width="1.5"/>')
+        svg_parts.append(f'<line x1="{x0:.1f}" y1="{PT}" x2="{x0:.1f}" y2="{PT+PH}" stroke="{axis_col}" stroke-width="{axis_w}"/>')
     if ymin <= 0 <= ymax:
         y0 = py(0)
-        svg_parts.append(f'<line x1="{PL}" y1="{y0:.1f}" x2="{PL+PW}" y2="{y0:.1f}" stroke="#334155" stroke-width="1.5"/>')
+        svg_parts.append(f'<line x1="{PL}" y1="{y0:.1f}" x2="{PL+PW}" y2="{y0:.1f}" stroke="{axis_col}" stroke-width="{axis_w}"/>')
 
     svg_parts.append(f'<g clip-path="url(#plotClip)"><defs><clipPath id="plotClip"><rect x="{PL}" y="{PT}" width="{PW}" height="{PH}"/></clipPath></defs>')
     for p in polys_data:
-        pts_str = " ".join(f"{px(x):.1f},{py(y):.1f}" for x, y in p["pts"])
+        pts_str = " ".join(f"{px(x):.1f},{py(y):.1f}" for x, y in p["pts"] if math.isfinite(x) and math.isfinite(y))
         dash = ' stroke-dasharray="6,4"' if p["ls"] in ("--", ":") else ""
         svg_parts.append(f'<polygon points="{pts_str}" fill="{html_lib.escape(p["fill"])}" fill-opacity="{p["alpha"]}" stroke="{html_lib.escape(p["stroke"])}" stroke-width="{p["lw"]}"{dash}/>')
     for c in circles_data:
         rx = abs(px(c["cx"] + c["r"]) - px(c["cx"]))
         ry = abs(py(c["cy"] + c["r"]) - py(c["cy"]))
         svg_parts.append(f'<ellipse cx="{px(c["cx"]):.1f}" cy="{py(c["cy"]):.1f}" rx="{rx:.1f}" ry="{ry:.1f}" fill="{html_lib.escape(c["fill"])}" fill-opacity="{c["alpha"]}" stroke="{html_lib.escape(c["stroke"])}" stroke-width="{c["lw"]}"/>')
+    for w in wedges_data:
+        rx = abs(px(w["cx"] + w["r"]) - px(w["cx"]))
+        ry = abs(py(w["cy"] + w["r"]) - py(w["cy"]))
+        a1, a2 = math.radians(w["t1"]), math.radians(w["t2"])
+        cxp, cyp = px(w["cx"]), py(w["cy"])
+        x1, y1 = cxp + rx * math.cos(a1), cyp - ry * math.sin(a1)
+        x2, y2 = cxp + rx * math.cos(a2), cyp - ry * math.sin(a2)
+        large = 1 if abs(w["t2"] - w["t1"]) % 360 > 180 else 0
+        svg_parts.append(f'<path d="M {cxp:.1f} {cyp:.1f} L {x1:.1f} {y1:.1f} A {rx:.1f} {ry:.1f} 0 {large} 0 {x2:.1f} {y2:.1f} Z" fill="{html_lib.escape(w["fill"])}" fill-opacity="{w["alpha"]}" stroke="{html_lib.escape(w["stroke"])}" stroke-width="{w["lw"]}"/>')
+    for a in arcs_data:
+        rx = abs(px(a["cx"] + a["rx"]) - px(a["cx"]))
+        ry = abs(py(a["cy"] + a["ry"]) - py(a["cy"]))
+        a1, a2 = math.radians(a["t1"]), math.radians(a["t2"])
+        cxp, cyp = px(a["cx"]), py(a["cy"])
+        x1, y1 = cxp + rx * math.cos(a1), cyp - ry * math.sin(a1)
+        x2, y2 = cxp + rx * math.cos(a2), cyp - ry * math.sin(a2)
+        large = 1 if abs(a["t2"] - a["t1"]) % 360 > 180 else 0
+        svg_parts.append(f'<path d="M {x1:.1f} {y1:.1f} A {rx:.1f} {ry:.1f} 0 {large} 0 {x2:.1f} {y2:.1f}" fill="none" stroke="{html_lib.escape(a["stroke"])}" stroke-width="{a["lw"]}"/>')
     for r in rects_data:
         x1, y1 = px(r["x"]), py(r["y"] + r["h"])
         x2, y2 = px(r["x"] + r["w"]), py(r["y"])
@@ -1419,6 +1720,11 @@ def _execute_python_svg_fallback(code: str) -> str:
         bx = PL + (b["idx"] + 0.5) * (PW / max(1, len(bars_data))) - bw / 2
         by0, by1 = py(0), py(b["h"])
         svg_parts.append(f'<rect x="{bx:.1f}" y="{min(by0,by1):.1f}" width="{bw:.1f}" height="{abs(by1-by0):.1f}" rx="4" fill="{html_lib.escape(b["color"])}" fill-opacity="0.82"/>')
+    for hb in hbars_data:
+        bh = max(14.0, (PH / max(1, len(hbars_data))) * 0.55)
+        by = PT + (hb["idx"] + 0.5) * (PH / max(1, len(hbars_data))) - bh / 2
+        bx0, bx1 = px(0), px(hb["w"])
+        svg_parts.append(f'<rect x="{min(bx0,bx1):.1f}" y="{by:.1f}" width="{abs(bx1-bx0):.1f}" height="{bh:.1f}" rx="4" fill="{html_lib.escape(hb["color"])}" fill-opacity="0.82"/>')
     for hl in hlines:
         svg_parts.append(f'<line x1="{PL}" y1="{py(hl["y"]):.1f}" x2="{PL+PW}" y2="{py(hl["y"]):.1f}" stroke="{html_lib.escape(hl["color"])}" stroke-width="{hl["lw"]}" stroke-dasharray="6,4"/>')
     for vl in vlines:
@@ -1426,17 +1732,33 @@ def _execute_python_svg_fallback(code: str) -> str:
     for l in lines_data:
         pts_str = " ".join(f"{px(xv):.1f},{py(yv):.1f}" for xv, yv in zip(l["x"], l["y"]) if math.isfinite(xv) and math.isfinite(yv))
         if pts_str:
-            dash = ' stroke-dasharray="7,5"' if l["dash"] in ("--", ":") else ""
+            dash = ' stroke-dasharray="7,5"' if l["dash"] in ("--", ":", "-.") else ""
             svg_parts.append(f'<polyline points="{pts_str}" fill="none" stroke="{html_lib.escape(l["color"])}" stroke-width="{l["lw"]}" stroke-opacity="{l["alpha"]}" stroke-linejoin="round" stroke-linecap="round"{dash}/>')
         if l["marker"]:
             for xv, yv in zip(l["x"], l["y"]):
-                svg_parts.append(f'<circle cx="{px(xv):.1f}" cy="{py(yv):.1f}" r="4.5" fill="{html_lib.escape(l["color"])}" stroke="#070A11" stroke-width="1.5"/>')
+                if math.isfinite(xv) and math.isfinite(yv):
+                    svg_parts.append(f'<circle cx="{px(xv):.1f}" cy="{py(yv):.1f}" r="4.5" fill="{html_lib.escape(l["color"])}" stroke="#070A11" stroke-width="1.5"/>')
     for sc in scatter_data:
         for xv, yv in zip(sc["x"], sc["y"]):
-            svg_parts.append(f'<circle cx="{px(xv):.1f}" cy="{py(yv):.1f}" r="5.5" fill="{html_lib.escape(sc["color"])}" stroke="#070A11" stroke-width="1.6"/>')
+            if math.isfinite(xv) and math.isfinite(yv):
+                svg_parts.append(f'<circle cx="{px(xv):.1f}" cy="{py(yv):.1f}" r="5.5" fill="{html_lib.escape(sc["color"])}" stroke="#070A11" stroke-width="1.6"/>')
     for t in texts_data:
-        svg_parts.append(f'<text x="{px(t["x"]):.1f}" y="{py(t["y"])-6:.1f}" fill="{html_lib.escape(t["color"])}" font-size="{t["size"]}" font-weight="700" font-family="sans-serif">{html_lib.escape(t["s"])}</text>')
-    svg_parts.append("</g></svg>")
+        if math.isfinite(t["x"]) and math.isfinite(t["y"]):
+            anc = "middle" if t.get("ha") == "center" else ("end" if t.get("ha") == "right" else "start")
+            svg_parts.append(f'<text x="{px(t["x"]):.1f}" y="{py(t["y"])-6:.1f}" text-anchor="{anc}" fill="{html_lib.escape(t["color"])}" font-size="{t["size"]}" font-weight="700" font-family="sans-serif">{html_lib.escape(t["s"])}</text>')
+    svg_parts.append("</g>")
+
+    leg_items = [(l["label"], l["color"]) for l in lines_data if l.get("label")] + [(s["label"], s["color"]) for s in scatter_data if s.get("label")]
+    if meta["legend"] and leg_items:
+        lx, ly = PL + PW - 180, PT + 10
+        lh = 14 + len(leg_items) * 20
+        svg_parts.append(f'<rect x="{lx}" y="{ly}" width="170" height="{lh}" rx="8" fill="#070A11" fill-opacity="0.88" stroke="#2E3B59" stroke-width="1"/>')
+        for idx, (lbl, col) in enumerate(leg_items[:8]):
+            iy = ly + 20 + idx * 20
+            svg_parts.append(f'<line x1="{lx+10}" y1="{iy-4}" x2="{lx+26}" y2="{iy-4}" stroke="{html_lib.escape(col)}" stroke-width="3"/>')
+            svg_parts.append(f'<text x="{lx+32}" y="{iy}" fill="#E2E8F0" font-size="11" font-family="sans-serif">{html_lib.escape(lbl[:22])}</text>')
+
+    svg_parts.append("</svg>")
     return "".join(svg_parts)
 
 
@@ -1449,7 +1771,7 @@ def execute_python_plot(code: str) -> dict[str, Any]:
         try:
             _mpl_plt.close("all")
             _mpl_plt.rcParams.update({
-                "figure.facecolor": "#070A11",
+                "figure.facecolor": "#0B1220",
                 "axes.facecolor": "#0D121F",
                 "axes.edgecolor": "#2E3B59",
                 "axes.labelcolor": "#E2E8F0",
@@ -1468,7 +1790,7 @@ def execute_python_plot(code: str) -> dict[str, Any]:
                 fig = _mpl_plt.gcf()
                 if fig.get_axes():
                     buf = io.BytesIO()
-                    fig.savefig(buf, format="png", dpi=150, bbox_inches="tight", facecolor="#070A11")
+                    fig.savefig(buf, format="png", dpi=150, bbox_inches="tight", facecolor="#0B1220")
                     captured_png.append(buf.getvalue())
 
             safe_builtins = {
@@ -3301,31 +3623,61 @@ async def api_heartbeat(request: web.Request) -> web.Response:
     })
 
 
-def _serialize_material(row: dict[str, Any], is_prem_viewer: bool) -> dict[str, Any]:
+def _serialize_material(row: dict[str, Any], is_priv_viewer: bool, unlocked_set: Optional[set[int]] = None) -> dict[str, Any]:
+    mat_id = int(row["arc_uid"])
     vip_only = bool(row.get("vip_only"))
-    locked = vip_only and not is_prem_viewer
+    is_unlocked = is_priv_viewer or (unlocked_set is not None and mat_id in unlocked_set)
+    locked = vip_only and not is_unlocked
+    bucket_kind = (row.get("bucket_kind") or "").strip()
+    raw_notes = row.get("notes_body") or ""
+    raw_ltitle = row.get("blob_title") or ""
+    raw_lmime = row.get("blob_mime") or ""
     has_lblob = bool((row.get("blob_payload") or "").strip())
+    raw_abody = row.get("ans_body") or ""
+    raw_atitle = row.get("ans_blob_title") or ""
+    raw_amime = row.get("ans_blob_mime") or ""
     has_ablob = bool((row.get("ans_blob_payload") or "").strip())
+
+    # 1:1 Android MaterialDetailDialog isLegacyAnswerOnly parity
+    is_legacy_answer_only = (
+        bucket_kind in ("Ответы на задания", "Ответы")
+        and not raw_abody.strip()
+        and not raw_atitle.strip()
+        and not has_ablob
+        and (bool(raw_notes.strip()) or bool(raw_ltitle.strip()) or has_lblob)
+    )
+    eff_desc = "" if is_legacy_answer_only else raw_notes
+    eff_ltitle = "" if is_legacy_answer_only else raw_ltitle
+    eff_lmime = "" if is_legacy_answer_only else raw_lmime
+    eff_has_lblob = False if is_legacy_answer_only else has_lblob
+
+    eff_abody = raw_notes if is_legacy_answer_only else raw_abody
+    eff_atitle = raw_ltitle if is_legacy_answer_only else raw_atitle
+    eff_amime = raw_lmime if is_legacy_answer_only else raw_amime
+    eff_has_ablob = has_lblob if is_legacy_answer_only else has_ablob
+
     return {
-        "id": int(row["arc_uid"]),
+        "id": mat_id,
         "authorId": int(row.get("creator_uid") or 0),
         "authorName": row.get("creator_label") or "",
         "schoolClass": row.get("cohort_code") or "",
         "subject": row.get("discipline_tag") or "",
         "workType": row.get("task_kind") or "",
-        "category": row.get("bucket_kind") or "",
+        "category": bucket_kind or "Материал урока",
         "dateFor": row.get("lesson_day") or "",
         "isPremium": vip_only,
         "locked": locked,
+        "unlockedByCoin": (mat_id in (unlocked_set or set())),
+        "isLegacyAnswerOnly": is_legacy_answer_only,
         "title": row.get("heading_txt") or "",
-        "description": "" if locked else (row.get("notes_body") or ""),
-        "fileName": row.get("blob_title") or "",
-        "fileType": row.get("blob_mime") or "",
-        "hasLessonBlob": has_lblob and not locked,
-        "answerDescription": "" if locked else (row.get("ans_body") or ""),
-        "answerFileName": row.get("ans_blob_title") or "",
-        "answerFileType": row.get("ans_blob_mime") or "",
-        "hasAnswerBlob": has_ablob and not locked,
+        "description": "" if locked else eff_desc,
+        "fileName": eff_ltitle,
+        "fileType": eff_lmime,
+        "hasLessonBlob": eff_has_lblob and not locked,
+        "answerDescription": "" if locked else eff_abody,
+        "answerFileName": eff_atitle,
+        "answerFileType": eff_amime,
+        "hasAnswerBlob": eff_has_ablob and not locked,
         "createdAt": format_msk_dt(row.get("posted_stamp")),
     }
 
@@ -3344,6 +3696,8 @@ async def api_materials_list(request: web.Request) -> web.Response:
 
     def _load(conn):
         with conn.cursor() as cur:
+            cur.execute("SELECT mat_uid FROM banka_material_unlocks WHERE buyer_uid=%s", (user["id"],))
+            unlocked = {int(ur["mat_uid"]) for ur in cur.fetchall()}
             cur.execute(
                 """
                 SELECT arc_uid, creator_uid, creator_label, cohort_code, discipline_tag, task_kind, bucket_kind,
@@ -3357,34 +3711,62 @@ async def api_materials_list(request: web.Request) -> web.Response:
                 LIMIT 400
                 """
             )
-            return cur.fetchall()
+            return cur.fetchall(), unlocked
 
-    rows = await run_db(_load)
+    rows, unlocked = await run_db(_load)
     items = []
     for r in rows:
-        if sc and sc != "Все" and (r.get("cohort_code") or "") != sc:
+        if sc and sc not in ("Все", "Все классы") and (r.get("cohort_code") or "") != sc:
             continue
         if subj and subj != "Все" and (r.get("discipline_tag") or "") != subj:
             continue
         if wt and wt != "Все" and (r.get("task_kind") or "") != wt:
             continue
         if cat and cat != "Все":
-            has_l = bool((r.get("notes_body") or "").strip() or (r.get("blob_title") or "").strip())
-            has_a = bool((r.get("ans_body") or "").strip() or (r.get("ans_blob_title") or "").strip())
-            if cat == "Материал" and not has_l:
+            ser_check = _serialize_material(r, True, unlocked)
+            has_l = bool(ser_check["description"].strip() or ser_check["hasLessonBlob"] or ser_check["fileName"].strip())
+            has_a = bool(ser_check["answerDescription"].strip() or ser_check["hasAnswerBlob"] or ser_check["answerFileName"].strip())
+            if cat in ("Материал", "Материал урока") and not has_l:
                 continue
-            if cat == "Ответы" and not has_a:
+            if cat in ("Ответы", "Ответы на задания") and not has_a:
                 continue
             if cat == "Материал и ответы" and not (has_l and has_a):
                 continue
         if prem_only and not r.get("vip_only"):
             continue
         if q:
-            hay = f"{r.get('heading_txt','')} {r.get('notes_body','')} {r.get('discipline_tag','')} {r.get('task_kind','')}".lower()
+            hay = f"{r.get('heading_txt','')} {r.get('notes_body','')} {r.get('ans_body','')} {r.get('discipline_tag','')} {r.get('task_kind','')}".lower()
             if q not in hay:
                 continue
-        items.append(_serialize_material(r, is_priv))
+        items.append(_serialize_material(r, is_priv, unlocked))
     return web.json_response({"materials": items})
+
+
+def _extract_material_blob_bytes(row: dict[str, Any], part: str) -> tuple[bytes, str, str]:
+    bucket = (row.get("bucket_kind") or "").strip()
+    is_legacy_ans = (
+        bucket in ("Ответы на задания", "Ответы")
+        and not (row.get("ans_body") or "").strip()
+        and not (row.get("ans_blob_title") or "").strip()
+        and not (row.get("ans_blob_payload") or "").strip()
+        and bool((row.get("blob_payload") or "").strip())
+    )
+    if part == "answer":
+        if is_legacy_ans:
+            raw_b64 = row.get("blob_payload") or ""
+            fname = row.get("blob_title") or "answer"
+            decl = row.get("blob_mime") or ""
+        else:
+            raw_b64 = row.get("ans_blob_payload") or ""
+            fname = row.get("ans_blob_title") or "answer"
+            decl = row.get("ans_blob_mime") or ""
+    else:
+        raw_b64 = "" if is_legacy_ans else (row.get("blob_payload") or "")
+        fname = row.get("blob_title") or "material"
+        decl = row.get("blob_mime") or ""
+    data = decode_raw_b64(raw_b64)
+    mime = sniff_mime(data, fname, decl) if data else ""
+    return data, fname, mime
 
 
 async def api_materials_blob(request: web.Request) -> web.Response:
@@ -3398,30 +3780,27 @@ async def api_materials_blob(request: web.Request) -> web.Response:
     def _load(conn):
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT vip_only, blob_title, blob_mime, blob_payload, ans_blob_title, ans_blob_mime, ans_blob_payload FROM banka_study_archive WHERE arc_uid=%s",
+                "SELECT bucket_kind, vip_only, notes_body, ans_body, blob_title, blob_mime, blob_payload, ans_blob_title, ans_blob_mime, ans_blob_payload FROM banka_study_archive WHERE arc_uid=%s",
                 (mat_id,),
             )
-            return cur.fetchone()
+            row = cur.fetchone()
+            if not row:
+                return None, False
+            unlocked = is_priv
+            if not unlocked:
+                cur.execute("SELECT 1 FROM banka_material_unlocks WHERE mat_uid=%s AND buyer_uid=%s", (mat_id, user["id"]))
+                unlocked = cur.fetchone() is not None
+            return row, unlocked
 
-    row = await run_db(_load)
+    row, unlocked = await run_db(_load)
     if not row:
         return web.Response(status=404, text="Not found")
-    if row.get("vip_only") and not is_priv:
+    if row.get("vip_only") and not unlocked:
         return web.Response(status=403, text="Premium required")
 
-    if part == "answer":
-        raw_b64 = row.get("ans_blob_payload") or ""
-        fname = row.get("ans_blob_title") or "answer"
-        decl = row.get("ans_blob_mime") or ""
-    else:
-        raw_b64 = row.get("blob_payload") or ""
-        fname = row.get("blob_title") or "material"
-        decl = row.get("blob_mime") or ""
-
-    data = decode_raw_b64(raw_b64)
+    data, fname, mime = _extract_material_blob_bytes(row, part)
     if not data:
         return web.Response(status=404, text="Empty file")
-    mime = sniff_mime(data, fname, decl)
     return web.Response(
         body=data,
         content_type=mime,
@@ -3430,6 +3809,100 @@ async def api_materials_blob(request: web.Request) -> web.Response:
             "Content-Disposition": f'inline; filename="{urllib.parse.quote(fname)}"',
         },
     )
+
+
+async def api_materials_pdf_pages(request: web.Request) -> web.Response:
+    user = await get_current_miniapp_user(request)
+    if not user:
+        return web.Response(status=401, text="Unauthorized")
+    mat_id = int(request.match_info["mat_id"])
+    part = request.match_info["part"]
+    is_priv = user["isPremium"] or user["isAdmin"] or user["isModerator"]
+    want_meta = request.query.get("meta") == "1"
+    page_idx = max(0, int(request.query.get("page") or "0"))
+
+    def _load(conn):
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT bucket_kind, vip_only, notes_body, ans_body, blob_title, blob_mime, blob_payload, ans_blob_title, ans_blob_mime, ans_blob_payload FROM banka_study_archive WHERE arc_uid=%s",
+                (mat_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return None, False
+            unlocked = is_priv
+            if not unlocked:
+                cur.execute("SELECT 1 FROM banka_material_unlocks WHERE mat_uid=%s AND buyer_uid=%s", (mat_id, user["id"]))
+                unlocked = cur.fetchone() is not None
+            return row, unlocked
+
+    row, unlocked = await run_db(_load)
+    if not row:
+        return web.json_response({"error": "Not found"}, status=404) if want_meta else web.Response(status=404)
+    if row.get("vip_only") and not unlocked:
+        return web.json_response({"error": "Premium required"}, status=403) if want_meta else web.Response(status=403)
+
+    data, _, mime = _extract_material_blob_bytes(row, part)
+    if not data:
+        return web.json_response({"error": "Empty"}, status=404) if want_meta else web.Response(status=404)
+    if "pdf" not in mime.lower():
+        return web.json_response({"pages": 0, "isPdf": False}) if want_meta else web.Response(status=400, text="Not PDF")
+
+    if not HAS_PYMUPDF or fitz is None:
+        return web.json_response({"pages": 0, "hasRenderer": False}) if want_meta else web.Response(status=503, text="PyMuPDF unavailable")
+
+    def _render_pdf():
+        doc = fitz.open(stream=data, filetype="pdf")
+        try:
+            total = len(doc)
+            if want_meta:
+                return {"pages": total, "hasRenderer": True}
+            if page_idx >= total:
+                return None
+            pg = doc[page_idx]
+            rect = pg.rect
+            scale = min(2.2, 1600.0 / max(1.0, rect.width))
+            pix = pg.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+            return pix.tobytes("png")
+        finally:
+            doc.close()
+
+    res = await asyncio.get_running_loop().run_in_executor(None, _render_pdf)
+    if want_meta:
+        return web.json_response(res)
+    if res is None:
+        return web.Response(status=404, text="Page out of range")
+    return web.Response(body=res, content_type="image/png", headers={"Cache-Control": "private, max-age=3600"})
+
+
+async def api_materials_unlock_coin(request: web.Request) -> web.Response:
+    user = await get_current_miniapp_user(request)
+    if not user:
+        return web.json_response({"error": "Unauthorized"}, status=401)
+    mat_id = int(request.match_info["mat_id"])
+
+    def _unlock(conn):
+        uid = user["id"]
+        with conn.cursor() as cur:
+            cur.execute("SELECT arc_uid, vip_only FROM banka_study_archive WHERE arc_uid=%s", (mat_id,))
+            m = cur.fetchone()
+            if not m:
+                return "Материал не найден"
+            cur.execute("SELECT 1 FROM banka_material_unlocks WHERE mat_uid=%s AND buyer_uid=%s", (mat_id, uid))
+            if cur.fetchone():
+                return None
+            cur.execute("SELECT vault_tokens FROM banka_profiles_vault WHERE rec_uid=%s FOR UPDATE", (uid,))
+            bal = int((cur.fetchone() or {}).get("vault_tokens") or 0)
+            if bal < 1:
+                return "Недостаточно монет (нужна 1 монета)"
+            cur.execute("UPDATE banka_profiles_vault SET vault_tokens = vault_tokens - 1 WHERE rec_uid=%s", (uid,))
+            cur.execute("INSERT INTO banka_material_unlocks (mat_uid, buyer_uid) VALUES (%s,%s) ON CONFLICT DO NOTHING", (mat_id, uid))
+            return None
+
+    err = await run_db(_unlock)
+    if err:
+        return web.json_response({"error": err}, status=400)
+    return web.json_response({"ok": True})
 
 
 async def api_materials_create(request: web.Request) -> web.Response:
@@ -3841,7 +4314,7 @@ async def api_ai_stream(request: web.Request) -> web.Response:
 
 
 # ---------- MESSENGER ENDPOINTS ----------
-def _serialize_chat_msg(row: dict[str, Any], viewer_uid: int, reactions_map: dict[int, list[dict[str, Any]]], unlocked_set: set[int], pay_req_map: dict[int, dict[str, Any]], token_qs: str = "") -> dict[str, Any]:
+def _serialize_chat_msg(row: dict[str, Any], viewer_uid: int, reactions_map: dict[int, list[dict[str, Any]]], unlocked_set: set[int], pay_req_map: dict[int, dict[str, Any]], token_qs: str = "", peer_max_read: int = 0) -> dict[str, Any]:
     mid = int(row["msg_uid"])
     sender_uid = int(row["sender_uid"])
     coin_price = int(row.get("coin_price") or 0)
@@ -3865,6 +4338,7 @@ def _serialize_chat_msg(row: dict[str, Any], viewer_uid: int, reactions_map: dic
         "senderNick2": row.get("sender_nick2") or "",
         "kind": kind,
         "text": "[Сообщение удалено]" if row.get("is_deleted") else (row.get("text_body") or ""),
+        "rawText": row.get("text_body") or "",
         "replyToId": int(row["reply_to_msg_id"]) if row.get("reply_to_msg_id") else None,
         "replySenderName": row.get("reply_sender_name") or "",
         "replyPreview": row.get("reply_preview") or "",
@@ -3886,6 +4360,7 @@ def _serialize_chat_msg(row: dict[str, Any], viewer_uid: int, reactions_map: dic
         "isEdited": bool(row.get("is_edited")),
         "isDeleted": bool(row.get("is_deleted")),
         "deletedByName": row.get("deleted_by_name") or "",
+        "isReadByPeer": (sender_uid == viewer_uid and mid <= peer_max_read),
         "reactions": reactions_map.get(mid, []),
         "paymentRequest": pr,
         "createdAt": format_msk_dt(row.get("created_stamp")),
@@ -4230,13 +4705,16 @@ async def api_room_messages(request: web.Request) -> web.Response:
                         pinned_msg = {"id": int(mm["msg_uid"]), "text": mm.get("text_body") or mm.get("kind_tag"), "senderName": mm.get("sender_name") or ""}
                         break
 
-            return room, mem, msgs, react_map, unlocked, pay_reqs, members, pinned_msg
+            cur.execute("SELECT COALESCE(MAX(last_read_msg_uid), 0) AS mx FROM banka_chat_members WHERE room_uid=%s AND member_uid<>%s AND COALESCE(is_ghost_member,FALSE)=FALSE", (rid, uid))
+            peer_max_read = int((cur.fetchone() or {}).get("mx") or 0)
+            return room, mem, msgs, react_map, unlocked, pay_reqs, members, pinned_msg, peer_max_read
 
     res = await run_db(_load)
     if not res:
         return web.json_response({"error": "Нет доступа к чату"}, status=403)
-    room, mem, msgs, react_map, unlocked, pay_reqs, members, pinned_msg = res
-    ser_msgs = [_serialize_chat_msg(m, uid, react_map, unlocked, pay_reqs, token_qs) for m in msgs]
+    room, mem, msgs, react_map, unlocked, pay_reqs, members, pinned_msg, peer_max_read = res
+    ser_msgs = [_serialize_chat_msg(m, uid, react_map, unlocked, pay_reqs, token_qs, peer_max_read) for m in msgs]
+    has_room_av = bool((room.get("avatar_b64") or "").strip())
     return web.json_response({
         "room": {
             "id": int(room["room_uid"]),
@@ -4244,7 +4722,10 @@ async def api_room_messages(request: web.Request) -> web.Response:
             "title": room.get("title_txt") or "Чат",
             "description": room.get("description_txt") or "",
             "creatorId": int(room["creator_uid"]),
+            "hasAvatar": has_room_av,
+            "avatarUrl": f"/api/chats/room-avatar/{int(room['room_uid'])}" if has_room_av else "",
             "pinnedMsg": pinned_msg,
+            "peerMaxReadId": peer_max_read,
             "myMember": {
                 "role": (mem.get("group_role") if mem else "OWNER") or "MEMBER",
                 "isGhost": bool(mem.get("is_ghost_member")) if mem else False,
@@ -4354,7 +4835,8 @@ async def api_chat_media_blob(request: web.Request) -> web.Response:
             if not m:
                 return None, "not_found"
             cur.execute("SELECT 1 FROM banka_chat_members WHERE room_uid=%s AND member_uid=%s", (m["room_uid"], user["id"]))
-            if not cur.fetchone() and not user["isAdmin"]:
+            is_auditor = user["isAdmin"] or has_perm(user, "viewUsersList")
+            if not cur.fetchone() and not is_auditor:
                 return None, "forbidden"
             if int(m.get("coin_price") or 0) > 0 and int(m["sender_uid"]) != user["id"] and not user["isAdmin"]:
                 cur.execute("SELECT 1 FROM banka_chat_unlocks WHERE msg_uid=%s AND buyer_uid=%s", (mid, user["id"]))
@@ -4613,7 +5095,11 @@ async def api_group_action(request: web.Request) -> web.Response:
             if not is_grp_adm:
                 return "Недостаточно прав в группе"
             if action == "update":
-                cur.execute("UPDATE banka_chat_rooms SET title_txt=COALESCE(NULLIF(%s,''), title_txt), description_txt=%s WHERE room_uid=%s", ((body.get("title") or "")[:150], (body.get("description") or "")[:500], rid))
+                av_b64 = clean_b64_for_storage(body.get("avatarBase64")) if "avatarBase64" in body else None
+                if av_b64 is not None:
+                    cur.execute("UPDATE banka_chat_rooms SET title_txt=COALESCE(NULLIF(%s,''), title_txt), description_txt=%s, avatar_b64=%s WHERE room_uid=%s", ((body.get("title") or "")[:150], (body.get("description") or "")[:500], av_b64, rid))
+                else:
+                    cur.execute("UPDATE banka_chat_rooms SET title_txt=COALESCE(NULLIF(%s,''), title_txt), description_txt=%s WHERE room_uid=%s", ((body.get("title") or "")[:150], (body.get("description") or "")[:500], rid))
             elif action == "members":
                 for mid in body.get("addIds") or []:
                     cur.execute("INSERT INTO banka_chat_members (room_uid, member_uid, group_role) VALUES (%s,%s,'MEMBER') ON CONFLICT DO NOTHING", (rid, int(mid)))
@@ -5174,8 +5660,15 @@ async def api_ma_admin_users(request: web.Request) -> web.Response:
 
     def _load(conn):
         with conn.cursor() as cur:
+            cur.execute("SELECT target_uid, COUNT(*) AS cnt FROM banka_user_warnings GROUP BY target_uid")
+            wmap = {int(r["target_uid"]): int(r["cnt"]) for r in cur.fetchall()}
             cur.execute(f"SELECT {USER_SELECT_SQL} FROM banka_profiles_vault ORDER BY rec_uid DESC LIMIT 400")
-            return [serialize_user(r, viewer_is_admin=user["isAdmin"]) for r in cur.fetchall()]
+            out = []
+            for r in cur.fetchall():
+                u = serialize_user(r, viewer_is_admin=user["isAdmin"])
+                u["warnsCount"] = wmap.get(u["id"], 0)
+                out.append(u)
+            return out
 
     return web.json_response({"users": await run_db(_load)})
 
@@ -5204,8 +5697,13 @@ async def api_ma_admin_user_audit(request: web.Request) -> web.Response:
             sessions = [{"id": int(r["sess_uid"]), "startedAt": format_msk_dt(r["started_stamp"]), "lastPing": format_msk_dt(r["last_ping_stamp"]), "wifi": r.get("wifi_ssid") or ""} for r in cur.fetchall()]
             cur.execute("SELECT o.*, COALESCE(b.title_txt,'') AS bg_title FROM banka_stars_orders o LEFT JOIN banka_shop_backgrounds b ON b.bg_uid=o.target_bg_id WHERE o.buyer_uid=%s ORDER BY o.order_uid DESC LIMIT 40", (target_uid,))
             orders = [{"id": int(r["order_uid"]), "payCode": r["pay_code"], "itemKind": r["item_kind"], "starsAmount": int(r["stars_amount"]), "status": r["status_tag"], "bgTitle": r.get("bg_title") or "", "createdAt": format_msk_dt(r["created_stamp"])} for r in cur.fetchall()]
+            cur.execute("SELECT bg_uid FROM banka_user_backgrounds WHERE owner_uid=%s", (target_uid,))
+            owned_bgs = [int(r["bg_uid"]) for r in cur.fetchall()]
+            u_ser = serialize_user(tu, viewer_is_admin=True)
+            u_ser["warnsCount"] = len(warns)
+            u_ser["ownedBgIds"] = owned_bgs
             return {
-                "user": serialize_user(tu, viewer_is_admin=True),
+                "user": u_ser,
                 "traces": traces,
                 "aiChats": ai_chats,
                 "warnings": warns,
@@ -5218,6 +5716,131 @@ async def api_ma_admin_user_audit(request: web.Request) -> web.Response:
     if not res:
         return web.json_response({"error": "Not found"}, status=404)
     return web.json_response(res)
+
+
+async def api_ma_admin_user_messenger_rooms(request: web.Request) -> web.Response:
+    user = await get_current_miniapp_user(request)
+    if not user or not has_any_admin_hub(user):
+        return web.json_response({"error": "Forbidden"}, status=403)
+    target_uid = int(request.match_info["uid"])
+
+    def _load(conn):
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT r.*,
+                       (SELECT text_body FROM banka_chat_messages lm WHERE lm.room_uid=r.room_uid ORDER BY lm.msg_uid DESC LIMIT 1) AS last_text,
+                       (SELECT is_deleted FROM banka_chat_messages lm WHERE lm.room_uid=r.room_uid ORDER BY lm.msg_uid DESC LIMIT 1) AS last_del,
+                       (SELECT created_stamp FROM banka_chat_messages lm WHERE lm.room_uid=r.room_uid ORDER BY lm.msg_uid DESC LIMIT 1) AS last_at,
+                       (SELECT COUNT(*) FROM banka_chat_messages cm WHERE cm.room_uid=r.room_uid) AS msg_cnt
+                FROM banka_chat_rooms r
+                JOIN banka_chat_members m ON m.room_uid = r.room_uid AND m.member_uid = %s
+                ORDER BY COALESCE(r.updated_stamp, r.created_stamp) DESC
+                """,
+                (target_uid,),
+            )
+            user_rooms = []
+            for r in cur.fetchall():
+                rid = int(r["room_uid"])
+                kind = (r.get("kind_tag") or "DIRECT").upper()
+                title = r.get("title_txt") or "Группа"
+                if kind == "DIRECT":
+                    cur.execute(
+                        "SELECT p.title_first, p.title_last, p.entry_tag FROM banka_chat_members cm JOIN banka_profiles_vault p ON p.rec_uid=cm.member_uid WHERE cm.room_uid=%s AND cm.member_uid<>%s LIMIT 1",
+                        (rid, target_uid),
+                    )
+                    pr = cur.fetchone()
+                    if pr:
+                        title = f"ЛС: {(pr.get('title_first') or '')} {(pr.get('title_last') or '')}".strip() or f"ЛС: @{pr.get('entry_tag','')}"
+                user_rooms.append({
+                    "id": rid,
+                    "kind": kind,
+                    "title": title,
+                    "messagesCount": int(r.get("msg_cnt") or 0),
+                    "lastMessage": ("[Удалено] " + (r.get("last_text") or "")) if r.get("last_del") else (r.get("last_text") or ""),
+                    "lastAt": format_msk_dt(r.get("last_at") or r.get("updated_stamp")),
+                })
+            cur.execute("SELECT room_uid, title_txt FROM banka_chat_rooms WHERE kind_tag='GROUP' ORDER BY room_uid DESC LIMIT 80")
+            all_groups = [{"id": int(g["room_uid"]), "title": g.get("title_txt") or f"Группа #{g['room_uid']}"} for g in cur.fetchall()]
+            cur.execute("SELECT room_uid FROM banka_chat_members WHERE member_uid=%s AND is_ghost_member=TRUE", (user["id"],))
+            ghost_ids = [int(x["room_uid"]) for x in cur.fetchall()]
+            return {"rooms": user_rooms, "allGroups": all_groups, "ghostRoomIds": ghost_ids}
+
+    return web.json_response(await run_db(_load))
+
+
+async def api_ma_admin_messenger_room_messages(request: web.Request) -> web.Response:
+    user = await get_current_miniapp_user(request)
+    if not user or not has_any_admin_hub(user):
+        return web.json_response({"error": "Forbidden"}, status=403)
+    rid = int(request.match_info["rid"])
+    token_qs = extract_miniapp_token(request)
+
+    def _load(conn):
+        with conn.cursor() as cur:
+            cur.execute("SELECT room_uid, kind_tag, title_txt FROM banka_chat_rooms WHERE room_uid=%s", (rid,))
+            room = cur.fetchone()
+            if not room:
+                return None
+            cur.execute(
+                """
+                SELECT m.msg_uid, m.room_uid, m.sender_uid, m.sender_code, m.kind_tag, m.text_body,
+                       m.reply_to_msg_id, m.reply_sender_name, m.reply_preview, m.forwarded_from_name,
+                       m.media_name, (CASE WHEN COALESCE(m.media_b64,'')<>'' THEN TRUE ELSE FALSE END) AS has_media,
+                       m.voice_sec, m.shared_mat_id, m.shared_mat_title, m.shared_mat_subj, m.shared_mat_class, m.shared_mat_premium,
+                       m.shared_ai_id, m.shared_ai_title, m.shared_ai_json, m.coin_price, m.is_edited, m.is_deleted,
+                       m.deleted_by_name, m.payment_req_uid, m.created_stamp,
+                       p.entry_tag AS sender_login, (p.title_first||' '||p.title_last) AS sender_name,
+                       p.rank_badge AS sender_role, p.hide_role_prefix AS sender_hide_prefix,
+                       (CASE WHEN COALESCE(p.avatar_b64,'')<>'' THEN TRUE ELSE FALSE END) AS sender_has_avatar,
+                       p.avatar_accent AS sender_accent, p.nick_color_1 AS sender_nick1, p.nick_color_2 AS sender_nick2
+                FROM banka_chat_messages m
+                LEFT JOIN banka_profiles_vault p ON p.rec_uid = m.sender_uid
+                WHERE m.room_uid=%s
+                ORDER BY m.msg_uid DESC LIMIT 200
+                """,
+                (rid,),
+            )
+            msgs = list(reversed(cur.fetchall()))
+            return room, msgs
+
+    res = await run_db(_load)
+    if not res:
+        return web.json_response({"error": "Not found"}, status=404)
+    room, msgs = res
+    ser = []
+    for m in msgs:
+        item = _serialize_chat_msg(m, user["id"], {}, set(), {}, token_qs, 0)
+        if m.get("has_media"):
+            item["mediaUrl"] = f"/api/chats/media/{item['id']}?t={urllib.parse.quote(token_qs)}" if token_qs else f"/api/chats/media/{item['id']}"
+            item["isUnlocked"] = True
+        ser.append(item)
+    return web.json_response({
+        "room": {"id": int(room["room_uid"]), "kind": room.get("kind_tag") or "DIRECT", "title": room.get("title_txt") or "Чат"},
+        "messages": ser,
+    })
+
+
+async def api_ma_admin_stealth_group(request: web.Request) -> web.Response:
+    user = await get_current_miniapp_user(request)
+    if not user or not user["isAdmin"]:
+        return web.json_response({"error": "Forbidden"}, status=403)
+    body = await request.json()
+    rid = int(body.get("roomId") or 0)
+    join = bool(body.get("join", True))
+
+    def _work(conn):
+        with conn.cursor() as cur:
+            if join:
+                cur.execute(
+                    "INSERT INTO banka_chat_members (room_uid, member_uid, is_stealth_admin, is_ghost_member, group_role) VALUES (%s,%s,TRUE,TRUE,'ADMIN') ON CONFLICT (room_uid, member_uid) DO UPDATE SET is_stealth_admin=TRUE, is_ghost_member=TRUE",
+                    (rid, user["id"]),
+                )
+            else:
+                cur.execute("DELETE FROM banka_chat_members WHERE room_uid=%s AND member_uid=%s AND is_ghost_member=TRUE", (rid, user["id"]))
+
+    await run_db(_work)
+    return web.json_response({"ok": True, "joined": join})
 
 
 async def api_ma_admin_user_action(request: web.Request) -> web.Response:
@@ -5295,6 +5918,42 @@ async def api_ma_admin_user_action(request: web.Request) -> web.Response:
             elif action == "toggle_hide_prefix":
                 if not user["isAdmin"]: return "Только админ"
                 cur.execute("UPDATE banka_profiles_vault SET hide_role_prefix = NOT COALESCE(hide_role_prefix,FALSE) WHERE rec_uid=%s", (target_uid,))
+            elif action == "set_streak":
+                if not user["isAdmin"]: return "Только админ"
+                days = max(0, int(body.get("streakDays") if "streakDays" in body else body.get("days") or 0))
+                cur.execute("UPDATE banka_profiles_vault SET streak_days=%s, last_streak_date=%s WHERE rec_uid=%s", (days, today_msk_str() if days > 0 else "", target_uid))
+            elif action == "edit_user_data":
+                if not user["isAdmin"]: return "Только админ"
+                nf = (body.get("firstName") or tu["title_first"] or "").strip()[:80]
+                nl = (body.get("lastName") or tu["title_last"] or "").strip()[:80]
+                ncls = (body.get("schoolClass") or tu["cohort_code"] or "9А").strip()[:40]
+                nlogin = (body.get("login") or tu["entry_tag"] or "").strip()[:100]
+                npwd = (body.get("password") or "").strip()
+                if not nlogin:
+                    return "Логин не может быть пустым"
+                cur.execute("SELECT rec_uid FROM banka_profiles_vault WHERE LOWER(entry_tag)=LOWER(%s) AND rec_uid<>%s", (nlogin, target_uid))
+                if cur.fetchone():
+                    return "Этот логин уже занят"
+                if npwd:
+                    if len(npwd) < 4:
+                        return "Пароль минимум 4 символа"
+                    cur.execute(
+                        "UPDATE banka_profiles_vault SET title_first=%s, title_last=%s, cohort_code=%s, entry_tag=%s, cipher_key=%s WHERE rec_uid=%s",
+                        (nf, nl, ncls, nlogin, hash_password_pbkdf2(npwd), target_uid),
+                    )
+                else:
+                    cur.execute(
+                        "UPDATE banka_profiles_vault SET title_first=%s, title_last=%s, cohort_code=%s, entry_tag=%s WHERE rec_uid=%s",
+                        (nf, nl, ncls, nlogin, target_uid),
+                    )
+            elif action == "grant_bg":
+                if not user["isAdmin"]: return "Только админ"
+                bg_id = int(body.get("bgId") or 0)
+                if bg_id <= 0:
+                    return "Выберите фон"
+                cur.execute("INSERT INTO banka_user_backgrounds (owner_uid, bg_uid, granted_via) VALUES (%s,%s,'ADMIN') ON CONFLICT DO NOTHING", (target_uid, bg_id))
+                if body.get("equip", True):
+                    cur.execute("UPDATE banka_profiles_vault SET active_bg_id=%s WHERE rec_uid=%s", (bg_id, target_uid))
             return None
 
     err = await run_db(_act)
@@ -5385,8 +6044,8 @@ async def api_ma_admin_shop_bg(request: web.Request) -> web.Response:
     if request.method == "GET":
         def _list(conn):
             with conn.cursor() as cur:
-                cur.execute("SELECT bg_uid, title_txt, kind_tag, mime_type, price_rub, price_coins, price_stars, discount_pct, max_qty, sold_count, spent_coins, earned_stars, is_animated, is_limited, is_active FROM banka_shop_backgrounds ORDER BY bg_uid DESC")
-                return [{"id": int(r["bg_uid"]), "title": r["title_txt"], "kind": r["kind_tag"], "mime": r["mime_type"], "url": f"/api/shop/bg/{r['bg_uid']}", "priceRub": float(r["price_rub"] or 0), "priceCoins": int(r["price_coins"] or 0), "priceStars": int(r["price_stars"] or 0), "discountPct": int(r["discount_pct"] or 0), "maxQty": r["max_qty"], "soldCount": int(r["sold_count"] or 0), "spentCoins": int(r["spent_coins"] or 0), "earnedStars": int(r["earned_stars"] or 0), "isAnimated": bool(r["is_animated"]), "isLimited": bool(r["is_limited"]), "isActive": bool(r["is_active"])} for r in cur.fetchall()]
+                cur.execute("SELECT bg_uid, title_txt, kind_tag, mime_type, price_rub, price_coins, price_stars, discount_pct, max_qty, sold_count, earned_rub, spent_coins, earned_stars, is_animated, is_limited, is_active FROM banka_shop_backgrounds ORDER BY bg_uid DESC")
+                return [{"id": int(r["bg_uid"]), "title": r["title_txt"], "kind": r["kind_tag"], "mime": r["mime_type"], "url": f"/api/shop/bg/{r['bg_uid']}", "priceRub": float(r["price_rub"] or 0), "priceCoins": int(r["price_coins"] or 0), "priceStars": int(r["price_stars"] or 0), "discountPct": int(r["discount_pct"] or 0), "maxQty": r["max_qty"], "soldCount": int(r["sold_count"] or 0), "earnedRub": float(r.get("earned_rub") or 0), "spentCoins": int(r["spent_coins"] or 0), "earnedStars": int(r["earned_stars"] or 0), "isAnimated": bool(r["is_animated"]), "isLimited": bool(r["is_limited"]), "isActive": bool(r["is_active"])} for r in cur.fetchall()]
         return web.json_response({"backgrounds": await run_db(_list)})
 
     body = await request.json()
@@ -5408,6 +6067,26 @@ async def api_ma_admin_shop_bg(request: web.Request) -> web.Response:
 
     bid = await run_db(_ins)
     return web.json_response({"ok": True, "id": bid})
+
+
+async def api_ma_admin_shop_grant_bg(request: web.Request) -> web.Response:
+    user = await get_current_miniapp_user(request)
+    if not user or not user["isAdmin"]:
+        return web.json_response({"error": "Forbidden"}, status=403)
+    body = await request.json()
+    target_uid = int(body.get("targetUid") or 0)
+    bg_id = int(body.get("bgId") or 0)
+    if target_uid <= 0 or bg_id <= 0:
+        return web.json_response({"error": "Укажите пользователя и фон"}, status=400)
+
+    def _grant(conn):
+        with conn.cursor() as cur:
+            cur.execute("INSERT INTO banka_user_backgrounds (owner_uid, bg_uid, granted_via) VALUES (%s,%s,'ADMIN') ON CONFLICT DO NOTHING", (target_uid, bg_id))
+            if body.get("equip", True):
+                cur.execute("UPDATE banka_profiles_vault SET active_bg_id=%s WHERE rec_uid=%s", (bg_id, target_uid))
+
+    await run_db(_grant)
+    return web.json_response({"ok": True})
 
 
 async def api_ma_admin_shop_bg_del(request: web.Request) -> web.Response:
@@ -5455,6 +6134,7 @@ async def api_ma_admin_settings(request: web.Request) -> web.Response:
                 for bk, ck in [
                     ("premium30dRub", "prem_30d_rub"), ("premium10dRub", "prem_10d_rub"),
                     ("premiumDiscountPercent", "prem_discount_pct"), ("coinsPerRub", "coins_per_rub"),
+                    ("gramRubRate", "gram_rub_rate"), ("paymentSandbox", "payment_sandbox_flag"),
                     ("starsBotUsername", "stars_bot_username"), ("stars10dPrice", "stars_10d_price"),
                     ("stars30dPrice", "stars_30d_price"), ("coinsPerStar", "coins_per_star"),
                     ("tonWalletAddress", "ton_wallet_addr"), ("forceDisableGlassApp", "force_disable_glass_app"),
@@ -5469,6 +6149,7 @@ async def api_ma_admin_settings(request: web.Request) -> web.Response:
                     ai_off_flag=%s, ai_det_off_flag=%s, ai_brf_off_flag=%s,
                     snow_flag=%s, halloween_flag=%s, summer_flag=%s, spring_flag=%s, autumn_flag=%s,
                     prem_30d_rub=%s, prem_10d_rub=%s, prem_discount_pct=%s, coins_per_rub=%s,
+                    gram_rub_rate=%s, payment_sandbox_flag=%s,
                     stars_bot_username=%s, stars_10d_price=%s, stars_30d_price=%s, coins_per_star=%s,
                     ton_wallet_addr=%s, force_disable_glass_app=%s, force_disable_glass_miniapp=%s,
                     updated_by=%s, updated_stamp=CURRENT_TIMESTAMP
@@ -5481,6 +6162,7 @@ async def api_ma_admin_settings(request: web.Request) -> web.Response:
                     bool(cur_cfg.get("spring_flag")), bool(cur_cfg.get("autumn_flag")),
                     float(cur_cfg.get("prem_30d_rub") or DEFAULT_30D_RUB), float(cur_cfg.get("prem_10d_rub") or DEFAULT_10D_RUB),
                     int(cur_cfg.get("prem_discount_pct") or 0), float(cur_cfg.get("coins_per_rub") or DEFAULT_COINS_PER_RUB),
+                    float(cur_cfg.get("gram_rub_rate") or DEFAULT_GRAM_RUB_RATE), bool(cur_cfg.get("payment_sandbox_flag")),
                     str(cur_cfg.get("stars_bot_username") or "").lstrip("@"), int(cur_cfg.get("stars_10d_price") or DEFAULT_10D_STARS),
                     int(cur_cfg.get("stars_30d_price") or DEFAULT_30D_STARS), float(cur_cfg.get("coins_per_star") or DEFAULT_COINS_PER_STAR),
                     str(cur_cfg.get("ton_wallet_addr") or DEFAULT_ADMIN_WALLET),
@@ -6390,24 +7072,25 @@ function renderRusSyntaxHtml(raw){
     else if (low.startsWith('предложение:')||low.startsWith('словосочетание:')) { sentence = ln.split(':').slice(1).join(':').trim(); sec=''; }
     else if (low.startsWith('схема:')) { scheme = ln.split(':').slice(1).join(':').trim(); sec=''; }
     else if (low.startsWith('характеристика:')||low.startsWith('итог:')) { charTxt += (charTxt?' ':'') + ln.split(':').slice(1).join(':').trim(); sec=''; }
-    else if (low.startsWith('связи:')||low.startsWith('стрелки:')) { sec='arr'; const t=ln.split(':').slice(1).join(':').trim(); if(t.includes('->')) arrows.push(t); }
+    else if (low.startsWith('связи:')||low.startsWith('стрелки:')) { sec='arr'; const t=ln.split(':').slice(1).join(':').trim(); if(t.includes('->')||t.includes('→')) arrows.push(t); }
     else if (low.startsWith('разбор:')||low.startsWith('слова:')) { sec='tok'; const t=ln.split(':').slice(1).join(':').trim(); if(t.includes('|')) tokens.push(t); }
     else if (sec==='arr' || ln.includes('->') || ln.includes('→')) arrows.push(ln);
     else if (ln.includes('|')) { sec='tok'; tokens.push(ln); }
   }
   const roleMap = r => {
     const s=(r||'').toLowerCase();
-    if (s.includes('подлеж')||s==='—') return {c:'#22D3EE',t:'line'};
-    if (s.includes('сказуем')||s==='=') return {c:'#00E676',t:'dbl'};
-    if (s.includes('определ')||s.includes('~')) return {c:'#818CF8',t:'wave'};
-    if (s.includes('дополн')||s.includes('--')) return {c:'#FFC107',t:'dash'};
-    if (s.includes('обстоят')||s.includes('-.')) return {c:'#FB923C',t:'dot'};
-    return {c:'transparent',t:'none'};
+    if (s.includes('подлеж')||s==='—') return {c:'#22D3EE',t:'line',lbl:'Подлежащее'};
+    if (s.includes('сказуем')||s==='=') return {c:'#00E676',t:'dbl',lbl:'Сказуемое'};
+    if (s.includes('определ')||s.includes('~')) return {c:'#818CF8',t:'wave',lbl:'Определение'};
+    if (s.includes('дополн')||s.includes('--')) return {c:'#FFC107',t:'dash',lbl:'Дополнение'};
+    if (s.includes('обстоят')||s.includes('-.')) return {c:'#FB923C',t:'dot',lbl:'Обстоятельство'};
+    return {c:'transparent',t:'none',lbl:r||'Служебное'};
   };
   const parsedToks = tokens.map(t=>{
     const c = t.replace(/^[-•]\s*/,'').split('|').map(x=>x.trim());
     return { w:c[0]||'', pos:c[1]&&c[1]!=='-'&&c[1]!=='нет'?c[1]:'', role:roleMap(c[2]), q:c[3]&&c[3]!=='-'&&c[3]!=='нет'?c[3]:'', grp:(c[4]||'').toLowerCase(), bnd:(c[5]||'').toLowerCase() };
   });
+  const cardId = 'rus_' + Math.random().toString(36).slice(2,9);
   const tokHtml = parsedToks.map((t,idx)=>{
     let svgLine = '';
     if (t.role.t==='line') svgLine = `<line x1="0" y1="4" x2="100" y2="4" stroke="${t.role.c}" stroke-width="2.5"/>`;
@@ -6417,19 +7100,21 @@ function renderRusSyntaxHtml(raw){
     if (t.role.t==='dot') svgLine = `<line x1="0" y1="4" x2="100" y2="4" stroke="${t.role.c}" stroke-width="2.5" stroke-dasharray="10,4,2,4"/>`;
     const isStart = t.bnd.includes('нач')||t.bnd.includes('start')||t.bnd.includes('одиноч');
     const isEnd = t.bnd.includes('кон')||t.bnd.includes('end')||t.bnd.includes('одиноч');
-    const bgGrp = t.grp.includes('прич')?'rgba(255,193,7,.1)':(t.grp.includes('дееп')?'rgba(167,139,250,.1)':'transparent');
+    const bgGrp = t.grp.includes('прич')?'rgba(255,193,7,.12)':(t.grp.includes('дееп')?'rgba(167,139,250,.12)':'transparent');
     const bCol = t.grp.includes('прич')?'#FFC107':'#A78BFA';
-    return `<div class="rus-tok" style="background:${bgGrp}" data-widx="${idx}">
+    const infoTxt = `${t.w} — ${t.role.lbl}${t.pos?' ('+t.pos+')':''}${t.q?' • вопрос: '+t.q:''}${t.grp?' • '+t.grp:''}`;
+    return `<div class="rus-tok" style="background:${bgGrp};cursor:pointer" data-widx="${idx}" data-info="${esc(infoTxt)}" onclick="const el=document.getElementById('${cardId}_pop');if(el){el.style.display='block';el.textContent=this.dataset.info;}">
       <div class="rus-pos">${esc([t.pos,t.q].filter(Boolean).join(' '))}</div>
       <div class="rus-word">${isStart?`<span style="color:${bCol}">| </span>`:''}${esc(t.w)}${isEnd?`<span style="color:${bCol}"> |</span>`:''}</div>
       <svg class="rus-line" viewBox="0 0 100 8" preserveAspectRatio="none">${svgLine}</svg>
     </div>`;
   }).join('');
-  const arrHtml = arrows.map(a=>`<div class="chip" style="border-color:rgba(255,193,7,.45);color:#F8FAFC;font-size:11.5px">${esc(a.replace('|',' — ').replace('|',' • '))}</div>`).join('');
-  return `<div class="rus-card">
-    <div class="between"><b style="color:#22D3EE;font-size:11px">${esc(title)}</b><span class="muted">Русский язык</span></div>
+  const arrHtml = arrows.map(a=>`<div class="chip" style="border-color:rgba(255,193,7,.45);color:#F8FAFC;font-size:11.5px">${esc(a.replace(/\|/g,' — '))}</div>`).join('');
+  return `<div class="rus-card" id="${cardId}">
+    <div class="between"><b style="color:#22D3EE;font-size:11px">${esc(title)}</b><span class="muted">Русский язык (нажмите на слово)</span></div>
     ${sentence?`<div class="muted" style="margin-top:4px">${esc(sentence)}</div>`:''}
     <div class="rus-flow">${tokHtml}</div>
+    <div id="${cardId}_pop" style="display:none;margin-top:8px;padding:7px 10px;border-radius:10px;background:rgba(34,211,238,.12);border:1px solid rgba(34,211,238,.4);font-size:12px;color:#F8FAFC"></div>
     ${arrHtml?`<div class="wrap" style="margin-top:8px">${arrHtml}</div>`:''}
     ${scheme?`<div style="margin-top:8px;padding:6px 10px;border-radius:9px;background:#1A233A;color:#FFC107;font-family:monospace;font-size:12px">Схема: ${esc(scheme)}</div>`:''}
     ${charTxt?`<div style="margin-top:6px;font-size:12px">${esc(charTxt)}</div>`:''}
@@ -6552,7 +7237,7 @@ async function hydrateRichBlocks(root){
     try{
       const r = await api('/api/python/render', { method:'POST', body:JSON.stringify({ code }) });
       if (!r.ok) { el.innerHTML = `<div style="color:#FCA5A5;font-size:12px">⚠️ ${esc(r.error||'Ошибка')}</div>`; continue; }
-      const visual = r.dataUrl ? `<img src="${r.dataUrl}" style="width:100%;border-radius:11px;cursor:pointer" onclick="openLightbox('${r.dataUrl}','Чертёж GDZgo')"/>` : (r.svg || '');
+      const visual = r.dataUrl ? `<img src="${r.dataUrl}" style="width:100%;border-radius:11px;cursor:pointer" onclick="openLightbox('${r.dataUrl}','Чертёж GDZgo',false)"/>` : (r.svg || '');
       const canSeeCode = S.user && S.user.isAdmin;
       el.innerHTML = `<div class="between" style="margin-bottom:6px"><b style="color:#22D3EE;font-size:11.5px">🐍 Встроенный график GDZgo</b>${canSeeCode?`<button class="btn btn-ghost btn-sm" onclick="this.parentElement.nextElementSibling.nextElementSibling.style.display=this.parentElement.nextElementSibling.nextElementSibling.style.display==='none'?'block':'none'">Показать код</button>`:''}</div>
         <div>${visual}</div>
@@ -6574,31 +7259,36 @@ async function hydrateRichBlocks(root){
 }
 
 // ============================================================================
-// LIGHTBOX & MULTI-PAGE PDF.JS + PHOTO VIEWER (WITH ZOOM & WATERMARK)
+// LIGHTBOX & DUAL PYMUPDF PNG + PDF.JS VIEWER (WITH ZOOM & WATERMARK)
 // ============================================================================
 function openLightbox(srcUrl, title='Просмотр фото', withWatermark=true){
   const mr = document.getElementById('modalRoot');
   let zoom = 1;
-  mr.innerHTML = `<div class="modal-backdrop" style="background:rgba(2,4,10,.94)">
+  mr.innerHTML = `<div class="modal-backdrop" style="background:rgba(2,4,10,.95)">
     <div style="width:100%;height:100%;display:flex;flex-direction:column;padding-top:var(--safe-t);padding-bottom:var(--safe-b)">
       <div class="between" style="padding:12px 16px;border-bottom:1px solid var(--border)">
         <b style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(title)}</b>
         <div class="row">
           <button class="btn btn-ghost btn-sm" id="lbZmOut">−</button>
-          <span id="lbZmVal" style="font-size:12px;font-weight:700;min-width:40px;text-align:center">100%</span>
+          <span id="lbZmVal" style="font-size:12px;font-weight:700;min-width:44px;text-align:center">100%</span>
           <button class="btn btn-ghost btn-sm" id="lbZmIn">+</button>
           <button class="btn btn-danger btn-sm" onclick="document.getElementById('modalRoot').innerHTML=''">✕</button>
         </div>
       </div>
-      <div style="flex:1;position:relative;overflow:auto;display:flex;align-items:center;justify-content:center;padding:12px">
+      <div id="lbStage" style="flex:1;position:relative;overflow:auto;display:flex;align-items:center;justify-content:center;padding:12px">
         ${withWatermark ? renderWatermarkHtml() : ''}
-        <img id="lbImg" src="${srcUrl}" style="max-width:100%;max-height:100%;transform:scale(1);transform-origin:center;transition:transform .15s;border-radius:10px"/>
+        <img id="lbImg" src="${esc(srcUrl)}" style="max-width:100%;max-height:100%;transform:scale(1);transform-origin:center;transition:transform .14s;border-radius:10px;cursor:zoom-in"/>
       </div>
     </div>
   </div>`;
-  const applyZ = ()=>{ document.getElementById('lbImg').style.transform=`scale(${zoom})`; document.getElementById('lbZmVal').textContent=Math.round(zoom*100)+'%'; };
-  document.getElementById('lbZmIn').onclick = ()=>{ zoom = Math.min(3.5, zoom+0.35); applyZ(); };
-  document.getElementById('lbZmOut').onclick = ()=>{ zoom = Math.max(0.6, zoom-0.35); applyZ(); };
+  const img = document.getElementById('lbImg');
+  const applyZ = ()=>{ img.style.transform=`scale(${zoom})`; document.getElementById('lbZmVal').textContent=Math.round(zoom*100)+'%'; };
+  document.getElementById('lbZmIn').onclick = ()=>{ zoom = Math.min(4.0, zoom+0.4); applyZ(); };
+  document.getElementById('lbZmOut').onclick = ()=>{ zoom = Math.max(0.6, zoom-0.4); applyZ(); };
+  img.ondblclick = ()=>{ zoom = zoom > 1.2 ? 1 : 2.2; applyZ(); };
+  document.getElementById('lbStage').addEventListener('wheel', e=>{
+    if (e.ctrlKey || Math.abs(e.deltaY)>0){ e.preventDefault(); zoom = Math.max(0.6, Math.min(4.0, zoom + (e.deltaY<0?0.2:-0.2))); applyZ(); }
+  }, { passive:false });
 }
 
 async function mountBlobViewer(container, url, fileName, fileType){
@@ -6608,11 +7298,44 @@ async function mountBlobViewer(container, url, fileName, fileType){
   if (!isPdf){
     container.innerHTML = `<div style="position:relative;border-radius:14px;overflow:hidden;background:#050811;border:1px solid var(--border)">
       ${renderWatermarkHtml()}
-      <img src="${fullUrl}" data-title="${esc(fileName||'Фото материала')}" style="width:100%;display:block;max-height:420px;object-fit:contain;cursor:pointer" onclick="openLightbox(this.src,this.dataset.title,true)" onerror="this.outerHTML='<div style=\\'padding:18px;color:#FCA5A5\\'>Не удалось загрузить изображение</div>'"/>
+      <img src="${esc(fullUrl)}" data-title="${esc(fileName||'Фото материала')}" style="width:100%;display:block;max-height:460px;object-fit:contain;cursor:pointer" onclick="openLightbox(this.src,this.dataset.title,true)" onerror="this.outerHTML='<div style=\\'padding:18px;color:#FCA5A5\\'>Не удалось загрузить изображение</div>'"/>
     </div>`;
     return;
   }
   container.innerHTML = `<div style="padding:14px;text-align:center" class="muted">📄 Загрузка PDF документа...</div>`;
+
+  // 1) Try native PyMuPDF server-side PNG page renderer (crisp & works reliably in Telegram WebView)
+  const matMatch = String(url).match(/\/api\/materials\/(\d+)\/blob\/(\w+)/);
+  if (matMatch){
+    try{
+      const meta = await api(`/api/materials/${matMatch[1]}/pdf-pages/${matMatch[2]}?meta=1`);
+      if (meta && meta.hasRenderer && meta.pages > 0){
+        let pageNum = 1, zm = 100;
+        const pageSrc = pg => blobUrl(`/api/materials/${matMatch[1]}/pdf-pages/${matMatch[2]}?page=${pg-1}`);
+        const drawPngPdf = ()=>{
+          const src = pageSrc(pageNum);
+          container.innerHTML = `<div style="position:relative;border-radius:14px;overflow:hidden;border:1px solid var(--border);background:#050811">
+            <div class="between" style="padding:8px 10px;background:#0D121F;border-bottom:1px solid var(--border)">
+              <div class="row"><button class="btn btn-ghost btn-sm" id="pdfPrev">◀</button><span style="font-size:12px;font-weight:700">${pageNum} / ${meta.pages}</span><button class="btn btn-ghost btn-sm" id="pdfNext">▶</button></div>
+              <div class="row"><button class="btn btn-ghost btn-sm" id="pdfZmOut">−</button><span style="font-size:11px">${zm}%</span><button class="btn btn-ghost btn-sm" id="pdfZmIn">+</button></div>
+            </div>
+            <div style="position:relative;overflow:auto;max-height:520px;text-align:center;padding:8px">
+              ${renderWatermarkHtml()}
+              <img src="${esc(src)}" data-title="${esc((fileName||'PDF')+' • Стр. '+pageNum)}" style="width:${zm}%;max-width:none;border-radius:8px;cursor:pointer" onclick="openLightbox(this.src,this.dataset.title,true)"/>
+            </div>
+          </div>`;
+          container.querySelector('#pdfPrev').onclick = ()=>{ if(pageNum>1){ pageNum--; drawPngPdf(); } };
+          container.querySelector('#pdfNext').onclick = ()=>{ if(pageNum<meta.pages){ pageNum++; drawPngPdf(); } };
+          container.querySelector('#pdfZmIn').onclick = ()=>{ zm = Math.min(250, zm+25); drawPngPdf(); };
+          container.querySelector('#pdfZmOut').onclick = ()=>{ zm = Math.max(75, zm-25); drawPngPdf(); };
+        };
+        drawPngPdf();
+        return;
+      }
+    }catch(_){}
+  }
+
+  // 2) Fallback: client-side PDF.js canvas rendering
   try{
     if (window.pdfjsLib){
       window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
@@ -6647,7 +7370,7 @@ async function mountBlobViewer(container, url, fileName, fileType){
     }
   }catch(e){}
   container.innerHTML = `<div class="col" style="padding:12px;background:#0D121F;border-radius:12px;border:1px solid var(--border)">
-    <div class="between"><span>📄 ${esc(fileName||'document.pdf')}</span><a class="btn btn-cyan btn-sm" href="${fullUrl}" target="_blank">Открыть PDF</a></div>
+    <div class="between"><span>📄 ${esc(fileName||'document.pdf')}</span><a class="btn btn-cyan btn-sm" href="${esc(fullUrl)}" target="_blank">Открыть PDF</a></div>
   </div>`;
 }
 
@@ -6735,10 +7458,12 @@ async function loadMaterials(){
   S.materials = r.materials || [];
 }
 
+const MAT_CATS = ['Все','Материал','Ответы','Материал и ответы'];
+
 function renderCatalogScreen(container){
   const u = S.user;
   const bgUrl = u.activeBgId ? blobUrl(`/api/shop/bg/${u.activeBgId}`) : '';
-  const subjCol = s => ({'Физика':'#00E5FF','Алгебра':'#B388FF','Геометрия':'#00E676','Статистика':'#FF7A45'})[s] || '#22D3EE';
+  const subjCol = s => ({'Физика':'#00E5FF','Алгебра':'#B388FF','Геометрия':'#00E676','Статистика':'#FF7A45','Русский язык':'#F472B6','География':'#38BDF8','Химия':'#FB923C','История':'#FACC15','Информатика':'#A78BFA'})[s] || '#22D3EE';
   const canPub = u.isAdmin || (u.permissions && (u.permissions.publishMaterials || u.permissions.publishAnswers));
 
   container.innerHTML = `<div class="screen-scroll col" style="gap:12px">
@@ -6752,7 +7477,7 @@ function renderCatalogScreen(container){
         </div>
       </div>
       <div style="position:relative;z-index:1" class="row">
-        ${u.isPremium?`<span class="badge b-prem">PREMIUM</span>`:`<button class="btn btn-gold btn-sm" onclick="S.tab='settings';S.settingsTab='shop';render()">⭐ Pro</button>`}
+        ${u.isPremium?`<button class="badge b-prem" style="cursor:pointer" onclick="claimDailyCoins(this)">⭐ PRO • +3 🪙</button>`:`<button class="btn btn-gold btn-sm" onclick="S.tab='settings';S.settingsTab='shop';render()">⭐ Pro</button>`}
       </div>
     </div>
 
@@ -6763,6 +7488,9 @@ function renderCatalogScreen(container){
 
     <div class="row" style="overflow-x:auto;padding-bottom:2px">
       ${SUBJECTS.map(s=>`<button class="chip ${S.matFilter.subject===s?'active':''}" onclick="setCatFilter('subject','${s}')">${s}</button>`).join('')}
+    </div>
+    <div class="row" style="overflow-x:auto;padding-bottom:2px">
+      ${MAT_CATS.map(c=>`<button class="chip ${S.matFilter.category===c?'active':''}" onclick="setCatFilter('category','${c}')">${c}</button>`).join('')}
     </div>
     <div class="row" style="overflow-x:auto;padding-bottom:2px">
       <select class="sel" style="width:auto;padding:7px 10px;font-size:12px" onchange="setCatFilter('schoolClass',this.value)">
@@ -6776,19 +7504,19 @@ function renderCatalogScreen(container){
 
     <div id="matListBox" class="col" style="gap:10px">
       ${S.materials.length ? S.materials.map(m=>`
-        <div class="gcard pressable col" style="gap:8px;cursor:pointer" onclick="openMaterialDetail(${m.id})">
+        <div class="gcard pressable col" style="gap:8px;cursor:pointer;border-color:${m.locked?'rgba(255,193,7,.35)':'var(--border)'}" onclick="openMaterialDetail(${m.id})">
           <div class="between">
             <div class="wrap">
               <span class="badge" style="background:${subjCol(m.subject)}22;color:${subjCol(m.subject)};border:1px solid ${subjCol(m.subject)}55">${esc(m.subject)}</span>
               <span class="badge" style="background:rgba(255,255,255,.08);color:var(--txt2)">${esc(m.schoolClass)}</span>
-              ${m.isPremium?'<span class="badge b-prem">⭐ PREMIUM</span>':''}
+              ${m.isPremium?`<span class="badge b-prem">${m.unlockedByCoin?'🔓 ОТКРЫТ':'⭐ PREMIUM'}</span>`:''}
             </div>
             <span class="muted">${esc(m.dateFor || m.createdAt)}</span>
           </div>
           <div style="font-size:15.5px;font-weight:800">${esc(m.title)}</div>
           <div class="between">
             <span class="muted">${esc(m.workType)} • ${esc(m.category)}</span>
-            <span style="color:var(--cyan);font-size:12px;font-weight:700">${m.locked?'🔒 Нужен Premium':'Открыть →'}</span>
+            <span style="color:${m.locked?'var(--gold)':'var(--cyan)'};font-size:12px;font-weight:700">${m.locked?'🔒 Premium / 1 🪙':'Открыть →'}</span>
           </div>
         </div>
       `).join('') : `<div class="gcard" style="text-align:center;padding:28px"><div class="muted">Материалы по выбранным фильтрам не найдены</div></div>`}
@@ -6805,10 +7533,37 @@ async function setCatFilter(k, v){
   render();
 }
 
+async function unlockMaterialByCoin(matId){
+  try{
+    await api(`/api/materials/${matId}/unlock-coin`, { method:'POST' });
+    if (S.user) S.user.coins = Math.max(0, (S.user.coins||0) - 1);
+    await loadMaterials();
+    toast('Материал разблокирован навсегда за 1 🪙 ✅','gold');
+    openMaterialDetail(matId);
+    render();
+  }catch(e){ toast(e.message,'err'); }
+}
+
 async function openMaterialDetail(matId){
   const m = S.materials.find(x=>x.id===matId);
   if (!m) return;
-  if (m.locked){ toast('Этот материал доступен только с GDZgo Premium','gold'); S.tab='settings'; S.settingsTab='shop'; render(); return; }
+  const mr = document.getElementById('modalRoot');
+  if (m.locked){
+    mr.innerHTML = `<div class="modal-backdrop" onclick="if(event.target===this)this.remove()">
+      <div class="modal-dialog">
+        <div class="modal-hdr"><b>🔒 Закрытый материал</b><button class="btn btn-ghost btn-sm" onclick="document.getElementById('modalRoot').innerHTML=''">✕</button></div>
+        <div class="modal-body col" style="gap:12px;text-align:center">
+          <div style="font-size:40px">⭐🔒</div>
+          <div class="h2">${esc(m.title)}</div>
+          <div class="muted">${esc(m.subject)} • ${esc(m.schoolClass)} • ${esc(m.workType)}</div>
+          <div class="gcard" style="font-size:13px">Этот материал относится к GDZgo Premium. Вы можете открыть его навсегда за <b>1 монету 🪙</b> (у вас: ${S.user.coins} 🪙) или оформить подписку Premium.</div>
+          <button class="btn btn-gold" onclick="unlockMaterialByCoin(${m.id})">🪙 Открыть этот материал за 1 монету</button>
+          <button class="btn btn-cyan" onclick="document.getElementById('modalRoot').innerHTML='';S.tab='settings';S.settingsTab='shop';render()">⭐ Оформить GDZgo Premium</button>
+        </div>
+      </div>
+    </div>`;
+    return;
+  }
   try{ api(`/api/materials/${matId}/view`, { method:'POST' }); }catch(_){}
 
   const u = S.user, p = u.permissions || {};
@@ -6816,7 +7571,6 @@ async function openMaterialDetail(matId){
   const canDel = u.isAdmin || p.deleteAllMaterials || (p.deleteOwnMaterials && m.authorId===u.id);
   const canDelAns = u.isAdmin || p.deleteAnswers;
 
-  const mr = document.getElementById('modalRoot');
   mr.innerHTML = `<div class="modal-backdrop" onclick="if(event.target===this)this.remove()">
     <div class="modal-sheet">
       <div class="modal-hdr">
@@ -6824,7 +7578,7 @@ async function openMaterialDetail(matId){
         <button class="btn btn-ghost btn-sm" onclick="document.getElementById('modalRoot').innerHTML=''">✕</button>
       </div>
       <div class="modal-body col" style="gap:12px">
-        ${m.description?`<div class="gcard">${formatInlineMarkdownAndMath(m.description)}</div>`:''}
+        ${m.description?`<div class="col"><b style="color:var(--cyan)">📘 Задание / Описание</b><div class="gcard">${formatInlineMarkdownAndMath(m.description)}</div></div>`:''}
         ${m.hasLessonBlob?`<div class="col"><b style="color:var(--cyan)">📄 Материал урока (${esc(m.fileName||'файл')})</b><div id="lessonBlobBox"></div></div>`:''}
         ${(m.answerDescription || m.hasAnswerBlob)?`<div class="col" style="margin-top:6px"><b style="color:var(--emerald)">✅ Ответы и решение</b>
           ${m.answerDescription?`<div class="gcard">${formatInlineMarkdownAndMath(m.answerDescription)}</div>`:''}
@@ -6867,9 +7621,12 @@ function openMaterialForm(matId){
       </div>
       <div class="row">
         <select id="mfWork" class="sel">${WORK_TYPES.slice(1).map(w=>`<option value="${w}" ${m?.workType===w?'selected':''}>${w}</option>`).join('')}</select>
-        <input id="mfDate" class="inp" placeholder="Дата (ДД.ММ.ГГГГ)" value="${esc(m?.dateFor||'')}"/>
+        <select id="mfCat" class="sel">${['Материал урока','Ответы на задания','Материал и ответы'].map(c=>`<option value="${c}" ${(m?.category||'Материал урока')===c?'selected':''}>${c}</option>`).join('')}</select>
       </div>
-      <label class="row"><input type="checkbox" id="mfPrem" ${m?.isPremium?'checked':''}/> <span>Только для Premium</span></label>
+      <div class="row">
+        <input id="mfDate" class="inp" placeholder="Дата (ДД.ММ.ГГГГ)" value="${esc(m?.dateFor||'')}"/>
+        <label class="row" style="white-space:nowrap"><input type="checkbox" id="mfPrem" ${m?.isPremium?'checked':''}/> <span>⭐ Premium</span></label>
+      </div>
       <textarea id="mfDesc" class="txtarea" rows="3" placeholder="Описание / условие">${esc(m?.description||'')}</textarea>
       <div class="row"><label class="btn btn-ghost btn-sm" style="flex:1">📎 Файл урока (Фото/PDF)<input type="file" accept="image/*,.pdf" id="mfFile1" hidden/></label><span id="mfF1Lbl" class="muted">${esc(lessonName||'Не выбран')}</span></div>
       <textarea id="mfAnsDesc" class="txtarea" rows="3" placeholder="Текст ответов">${esc(m?.answerDescription||'')}</textarea>
@@ -6886,6 +7643,7 @@ function openMaterialForm(matId){
         schoolClass: document.getElementById('mfClass').value,
         subject: document.getElementById('mfSubj').value,
         workType: document.getElementById('mfWork').value,
+        category: document.getElementById('mfCat').value,
         dateFor: document.getElementById('mfDate').value.trim(),
         isPremium: document.getElementById('mfPrem').checked,
         description: document.getElementById('mfDesc').value,
@@ -6901,7 +7659,7 @@ function openMaterialForm(matId){
 }
 
 // ============================================================================
-// SCREEN 2: AI TUTOR (SSE + MULTI-PHOTO + PYTHON + GEO + RUSSIAN)
+// SCREEN 2: AI TUTOR (SSE + STRICT STREAM ISOLATION + MULTI-PHOTO + PYTHON + GEO + RUSSIAN)
 // ============================================================================
 async function loadAiChats(){
   try{ const r = await api('/api/ai/chats'); S.aiChats = r.chats || []; }catch(_){}
@@ -6921,6 +7679,7 @@ function renderAiScreen(container){
     <div class="row" style="padding:8px 12px;border-bottom:1px solid var(--border);background:var(--obsidian);overflow-x:auto">
       <button class="chip ${cur.mode==='DETAILED'?'active':''}" ${st.aiDetailedDisabled&&!S.user.isAdmin?'disabled':''} onclick="S.aiCurrent.mode='DETAILED';render()">Развёрнутый</button>
       <button class="chip ${cur.mode==='BRIEF'?'active':''}" ${st.aiBriefDisabled&&!S.user.isAdmin?'disabled':''} onclick="S.aiCurrent.mode='BRIEF';render()">Краткий</button>
+      <button class="chip ${cur.enhanced?'active':''}" onclick="S.aiCurrent.enhanced=!S.aiCurrent.enhanced;render()">⚡ Pro-режим</button>
       ${cur.messages.length?`<button class="chip" onclick="shareAiToChatPrompt()">📤 Поделиться в чат</button>`:''}
     </div>
     ${disabled ? `<div style="padding:30px;text-align:center" class="muted">🛠️ Нейросеть временно отключена на тех. работы.</div>` : `
@@ -6939,7 +7698,7 @@ function renderAiScreen(container){
           </div>
         </div>
       `).join('')}
-      ${cur.streaming ? `<div class="msg-row other"><div class="bubble" id="aiStreamBubble">${renderRichAiHtml(cur.streamText || 'Печатает...')}</div></div>` : ''}
+      ${cur.streaming ? `<div class="msg-row other"><div class="bubble" id="aiStreamBubble">${formatInlineMarkdownAndMath(cur.streamText || 'Печатает...')}</div></div>` : ''}
     </div>
     <div class="composer" style="padding-bottom:calc(82px + var(--safe-b))">
       ${cur.images.length?`<div class="wrap">${cur.images.map((im,idx)=>`<div style="position:relative"><img src="${im}" style="width:52px;height:52px;object-fit:cover;border-radius:9px"/><button onclick="S.aiCurrent.images.splice(${idx},1);render()" style="position:absolute;top:-4px;right:-4px;background:#EF4444;color:#fff;border-radius:50%;width:18px;height:18px;font-size:11px">✕</button></div>`).join('')}</div>`:''}
@@ -6969,32 +7728,37 @@ function renderAiScreen(container){
     if ((!txt && !S.aiCurrent.images.length) || S.aiCurrent.streaming) return;
     if (!S.aiCurrent.id) S.aiCurrent.id = 'ai_' + Date.now();
     if (S.aiCurrent.messages.length === 0) S.aiCurrent.title = (txt || 'Фото задачи').slice(0, 48);
-    S.aiCurrent.messages.push({ role:'user', content:txt, images:[...S.aiCurrent.images] });
-    S.aiCurrent.images = [];
-    S.aiCurrent.streaming = true;
-    S.aiCurrent.streamText = '';
+    const targetChat = S.aiCurrent;
+    const lockedChatId = targetChat.id;
+    targetChat.messages.push({ role:'user', content:txt, images:[...targetChat.images] });
+    targetChat.images = [];
+    targetChat.streaming = true;
+    targetChat.streamText = '';
     render();
 
+    let bufText = '';
     await apiStream('/api/ai/stream', {
-      chatId: S.aiCurrent.id,
-      title: S.aiCurrent.title,
-      mode: S.aiCurrent.mode,
-      enhancedAi: S.aiCurrent.enhanced,
-      messages: S.aiCurrent.messages,
+      chatId: lockedChatId,
+      title: targetChat.title,
+      mode: targetChat.mode,
+      enhancedAi: targetChat.enhanced,
+      messages: targetChat.messages,
     }, delta => {
-      S.aiCurrent.streamText += delta;
+      bufText += delta;
+      if (S.aiCurrent.id !== lockedChatId) return;
+      S.aiCurrent.streamText = bufText;
       const sb = document.getElementById('aiStreamBubble');
-      if (sb) { sb.innerHTML = formatInlineMarkdownAndMath(S.aiCurrent.streamText); const lst=document.getElementById('aiMsgList'); if(lst) lst.scrollTop=lst.scrollHeight; }
+      if (sb) { sb.innerHTML = formatInlineMarkdownAndMath(bufText); const lst=document.getElementById('aiMsgList'); if(lst) lst.scrollTop=lst.scrollHeight; }
     }, done => {
-      S.aiCurrent.streaming = false;
-      if (S.aiCurrent.streamText.trim()) S.aiCurrent.messages.push({ role:'assistant', content: S.aiCurrent.streamText });
-      S.aiCurrent.streamText = '';
+      targetChat.streaming = false;
+      if (bufText.trim()) targetChat.messages.push({ role:'assistant', content: bufText });
+      targetChat.streamText = '';
       loadAiChats();
-      render();
+      if (S.aiCurrent.id === lockedChatId && S.tab === 'ai') render();
     }, err => {
-      S.aiCurrent.streaming = false;
+      targetChat.streaming = false;
       toast(err, 'err');
-      render();
+      if (S.aiCurrent.id === lockedChatId && S.tab === 'ai') render();
     });
   };
   const sb = document.getElementById('aiSendBtn');
@@ -7083,7 +7847,7 @@ function renderChatRoomScreen(container){
       ${hdrBgUrl?`<div style="position:absolute;inset:0;background:rgba(7,10,17,.74)"></div>`:''}
       <button class="btn btn-ghost btn-sm" style="position:relative;z-index:1" onclick="S.activeRoom=null;loadRooms().then(render)">←</button>
       <div class="row" style="flex:1;min-width:0;position:relative;z-index:1;cursor:pointer" onclick="${isDirect && peer ? `openUserProfileModal(${peer.id})` : `openGroupManageModal()`}">
-        ${isDirect && peer ? renderAvatarHtml(peer, 38, true, true) : renderAvatarHtml({fullName:r.title},38,false,false)}
+        ${isDirect && peer ? renderAvatarHtml(peer, 38, true, true) : renderAvatarHtml({fullName:r.title,avatarUrl:r.avatarUrl||(r.hasAvatar?`/api/chats/room-avatar/${r.id}`:''),avatarAccent:r.avatarAccent},38,false,false)}
         <div style="min-width:0">
           <div class="row">${isDirect&&peer ? renderNickHtml(peer.fullName, peer.nickColor1, peer.nickColor2) : `<b>${esc(r.title)}</b>`}</div>
           <div class="muted">${isDirect&&peer ? (peer.online?'в сети':'был(а) '+esc(peer.lastSeen)) : `${S.roomMembers.length} участников`}</div>
@@ -7172,6 +7936,7 @@ function renderChatRoomScreen(container){
 function renderChatMsgHtml(m){
   const isMe = m.senderId === S.user.id;
   const senderClick = `openUserProfileModal(${m.senderId})`;
+  const mUrl = m.mediaUrl ? blobUrl(m.mediaUrl) : '';
   let bodyHtml = '';
   if (m.isDeleted){
     bodyHtml = `<span class="muted" style="font-style:italic">🗑 Сообщение удалено (${esc(m.deletedByName)})</span>`;
@@ -7185,11 +7950,11 @@ function renderChatMsgHtml(m){
     } else {
       bodyHtml = `<div style="position:relative;overflow:hidden;border-radius:12px">
         ${renderWatermarkHtml()}
-        <img class="msg-photo" src="${esc(m.mediaUrl)}" onclick="event.stopPropagation();openMsgLightbox(${m.id})" alt="chat photo"/>
+        <img class="msg-photo" src="${esc(mUrl)}" onclick="event.stopPropagation();openMsgLightbox(${m.id})" alt="chat photo"/>
       </div>${m.text?`<div style="margin-top:5px">${esc(m.text)}</div>`:''}`;
     }
   } else if (m.kind === 'VOICE'){
-    bodyHtml = `<div class="row" onclick="event.stopPropagation()"><audio controls preload="none" src="${esc(m.mediaUrl)}" style="max-width:220px;height:36px"></audio><span class="muted">${m.voiceSec}с</span></div>`;
+    bodyHtml = `<div class="row" onclick="event.stopPropagation()"><audio controls preload="none" src="${esc(mUrl)}" style="max-width:220px;height:36px"></audio><span class="muted">${m.voiceSec}с</span></div>`;
   } else if (m.kind === 'MATERIAL'){
     bodyHtml = `<div class="gcard col" style="background:#0A1424;gap:4px;cursor:pointer" onclick="event.stopPropagation();S.tab='catalog';loadMaterials().then(()=>openMaterialDetail(${m.sharedMatId}))">
       <b style="color:var(--cyan)">📚 ${esc(m.sharedMatTitle)}</b>
@@ -7214,22 +7979,25 @@ function renderChatMsgHtml(m){
   }
 
   const reactsHtml = (m.reactions||[]).length ? `<div class="react-row">${m.reactions.map(r=>`<button class="react-pill ${r.me?'me':''}" onclick="toggleReaction(${m.id},'${r.emoji}')">${r.emoji} ${r.count}</button>`).join('')}</div>` : '';
+  const tickHtml = isMe ? `<span style="color:${m.isReadByPeer?'var(--cyan)':'var(--txt3)'};font-weight:800">${m.isReadByPeer?'✓✓':'✓'}</span>` : '';
   return `<div class="msg-row ${isMe?'me':'other'}">
     ${!isMe?`<div class="row" style="margin-bottom:3px;cursor:pointer" onclick="${senderClick}">${renderNickHtml(m.senderName, m.senderNick1, m.senderNick2)} ${renderRoleBadgeHtml(m,'senderRole')}</div>`:''}
     <div class="bubble" onclick="openMsgMenu(${m.id})">
-      ${m.forwardedFromName?`<div class="muted" style="font-size:11px">↪ Переслано от ${esc(m.forwardedFromName)}</div>`:''}
+      ${m.forwardedFromName?`<div class="muted" style="font-size:11px;margin-bottom:2px">↪ Переслано от ${esc(m.forwardedFromName)}</div>`:''}
       ${m.replyToId?`<div class="msg-reply-q"><b>${esc(m.replySenderName)}</b>: ${esc(m.replyPreview)}</div>`:''}
       ${bodyHtml}
     </div>
     ${reactsHtml}
-    <div class="msg-meta">${m.isEdited?'изм. • ':''}${esc(m.createdAt)}</div>
+    <div class="msg-meta">${m.isEdited?'изм. • ':''}${esc(m.createdAt)} ${tickHtml}</div>
   </div>`;
 }
 
-function openMsgLightbox(msgId){ const m = S.roomMessages.find(x=>x.id===msgId); if(m) openLightbox(m.mediaUrl, 'Фото от '+(m.senderName||''), true); }
+function openMsgLightbox(msgId){ const m = S.roomMessages.find(x=>x.id===msgId); if(m) openLightbox(blobUrl(m.mediaUrl), 'Фото от '+(m.senderName||''), true); }
 function openMsgSharedAi(msgId){ const m = S.roomMessages.find(x=>x.id===msgId); if(m) openSharedAiModal(m.sharedAiTitle||'Диалог с ИИ', m.id); }
 function startReplyMsg(msgId){ const m = S.roomMessages.find(x=>x.id===msgId); if(!m) return; S.replyTo={id:m.id,senderName:m.senderName||'',text:(m.text||'').slice(0,50)}; document.getElementById('modalRoot').innerHTML=''; render(); }
 function startEditMsg(msgId){ const m = S.roomMessages.find(x=>x.id===msgId); if(!m) return; S.editMsg={id:m.id,text:m.text||''}; document.getElementById('modalRoot').innerHTML=''; render(); }
+
+function copyChatMsgText(mid){ const m=S.roomMessages.find(x=>x.id===mid); if(m&&m.text){ navigator.clipboard?.writeText(m.text); document.getElementById('modalRoot').innerHTML=''; toast('Текст скопирован ✅'); } }
 
 function openMsgMenu(msgId){
   const m = S.roomMessages.find(x=>x.id===msgId); if(!m || m.isDeleted) return;
@@ -7240,12 +8008,36 @@ function openMsgMenu(msgId){
     <div class="modal-body col">
       <div class="wrap">${REACTIONS.map(em=>`<button class="chip" onclick="toggleReaction(${m.id},'${em}');document.getElementById('modalRoot').innerHTML=''">${em}</button>`).join('')}</div>
       <button class="btn btn-ghost" onclick="startReplyMsg(${m.id})">↩️ Ответить</button>
+      <button class="btn btn-ghost" onclick="openForwardMsgModal(${m.id})">📨 Переслать</button>
+      ${m.text?`<button class="btn btn-ghost" onclick="copyChatMsgText(${m.id})">📋 Копировать</button>`:''}
       <button class="btn btn-ghost" onclick="api('/api/chats/${S.activeRoom.id}/pin',{method:'POST',body:JSON.stringify({msgId:${m.id}})}).then(()=>{document.getElementById('modalRoot').innerHTML='';openChatRoom(${S.activeRoom.id});})">📌 Закрепить</button>
       ${isMe||S.user.isAdmin?`<button class="btn btn-ghost" onclick="startEditMsg(${m.id})">✏️ Редактировать</button>`:''}
       ${m.isEdited?`<button class="btn btn-ghost" onclick="openEditHistoryModal(${m.id})">🕒 История изменений</button>`:''}
       ${isMe||S.user.isAdmin?`<button class="btn btn-danger" onclick="api('/api/chats/messages/${m.id}',{method:'DELETE'}).then(()=>{document.getElementById('modalRoot').innerHTML='';openChatRoom(${S.activeRoom.id});})">🗑 Удалить</button>`:''}
     </div>
   </div></div>`;
+}
+async function openForwardMsgModal(msgId){
+  await loadRooms();
+  const m = S.roomMessages.find(x=>x.id===msgId); if(!m) return;
+  document.getElementById('modalRoot').innerHTML = `<div class="modal-backdrop" onclick="if(event.target===this)this.remove()"><div class="modal-sheet">
+    <div class="modal-hdr"><b>📨 Переслать сообщение</b><button class="btn btn-ghost btn-sm" onclick="document.getElementById('modalRoot').innerHTML=''">✕</button></div>
+    <div class="modal-body col">${S.rooms.map(r=>`<button class="gcard row" onclick="forwardMsgSend(${m.id},${r.id})">${esc(r.title)}</button>`).join('')}</div>
+  </div></div>`;
+}
+async function forwardMsgSend(msgId, targetRid){
+  const m = S.roomMessages.find(x=>x.id===msgId); if(!m) return;
+  try{
+    const payload = {
+      kind: m.kind==='MATERIAL'||m.kind==='AI_CHAT' ? m.kind : 'TEXT',
+      text: m.text || (m.kind==='IMAGE'?'📷 Фото':(m.kind==='VOICE'?`🎤 Голосовое (${m.voiceSec}с)`:'')),
+      forwardedFromName: m.senderName || 'Пользователь',
+      sharedMatId: m.sharedMatId, sharedMatTitle: m.sharedMatTitle, sharedMatSubject: m.sharedMatSubject, sharedMatClass: m.sharedMatClass,
+      sharedAiId: m.sharedAiId, sharedAiTitle: m.sharedAiTitle, sharedAiJson: m.sharedAiJson,
+    };
+    await api(`/api/chats/${targetRid}/messages`, { method:'POST', body:JSON.stringify(payload) });
+    document.getElementById('modalRoot').innerHTML=''; toast('Переслано ✅');
+  }catch(e){ toast(e.message,'err'); }
 }
 async function toggleReaction(mid, emoji){ await api(`/api/chats/messages/${mid}/react`, { method:'POST', body:JSON.stringify({ emoji }) }); await openChatRoom(S.activeRoom.id); }
 async function unlockMsg(mid){ try{ await api(`/api/chats/messages/${mid}/unlock`, { method:'POST' }); toast('Фото открыто ✅'); await openChatRoom(S.activeRoom.id); }catch(e){ toast(e.message,'err'); } }
@@ -7355,21 +8147,63 @@ async function createGroupSubmit(){
 function openGroupManageModal(){
   const r = S.activeRoom, me = S.user;
   const isAdm = me.isAdmin || (r.myMember && (r.myMember.role==='OWNER' || r.myMember.role==='ADMIN'));
+  const grpAv = r.avatarUrl || (r.hasAvatar ? `/api/chats/room-avatar/${r.id}` : '');
   document.getElementById('modalRoot').innerHTML = `<div class="modal-backdrop" onclick="if(event.target===this)this.remove()"><div class="modal-sheet">
     <div class="modal-hdr"><b>⚙️ Управление группой</b><button class="btn btn-ghost btn-sm" onclick="document.getElementById('modalRoot').innerHTML=''">✕</button></div>
     <div class="modal-body col">
-      ${isAdm?`<input id="gmTitle" class="inp" value="${esc(r.title)}"/><input id="gmDesc" class="inp" value="${esc(r.description)}"/><button class="btn btn-cyan btn-sm" onclick="api('/api/chats/${r.id}/group/update',{method:'POST',body:JSON.stringify({title:document.getElementById('gmTitle').value,description:document.getElementById('gmDesc').value})}).then(()=>{openChatRoom(${r.id});toast('Обновлено');})">Сохранить название</button>`:''}
+      <div class="row" style="justify-content:center">${renderAvatarHtml({fullName:r.title,avatarUrl:grpAv,avatarAccent:r.avatarAccent},64,false,false)}</div>
+      ${isAdm?`
+        <label class="btn btn-ghost btn-sm">📷 Изменить фото группы<input type="file" accept="image/*" hidden id="gmAvInp"/></label>
+        <input id="gmTitle" class="inp" value="${esc(r.title)}" placeholder="Название группы"/>
+        <input id="gmDesc" class="inp" value="${esc(r.description)}" placeholder="Описание"/>
+        <div class="row">
+          <button class="btn btn-cyan btn-sm" style="flex:1" onclick="api('/api/chats/${r.id}/group/update',{method:'POST',body:JSON.stringify({title:document.getElementById('gmTitle').value,description:document.getElementById('gmDesc').value})}).then(()=>{openChatRoom(${r.id});toast('Обновлено ✅');})">Сохранить</button>
+          <button class="btn btn-emerald btn-sm" onclick="openAddGroupMembersModal(${r.id})">＋ Участники</button>
+        </div>
+      `:''}
       <div class="muted">Участники (${S.roomMembers.length}):</div>
-      ${S.roomMembers.map(m=>`<div class="gcard between">
-        <div class="row" onclick="openUserProfileModal(${m.id})" style="cursor:pointer">${renderAvatarHtml(m,34,true,false)}<div><b>${esc(m.fullName)}</b><div class="muted">${esc(m.groupRole||'MEMBER')}${m.isMuted?' • 🔇 Мут':''}${m.isGroupBanned?' • ⛔ Бан':''}</div></div></div>
-        ${isAdm && m.id!==me.id ? `<div class="row">
-          <button class="btn btn-ghost btn-sm" onclick="api('/api/chats/${r.id}/group/member-action',{method:'POST',body:JSON.stringify({targetUid:${m.id},act:'${m.isMuted?'unmute':'mute'}'})}).then(()=>openChatRoom(${r.id}).then(openGroupManageModal))">${m.isMuted?'🔊':'🔇'}</button>
-          <button class="btn btn-danger btn-sm" onclick="api('/api/chats/${r.id}/group/member-action',{method:'POST',body:JSON.stringify({targetUid:${m.id},act:'kick'})}).then(()=>openChatRoom(${r.id}).then(openGroupManageModal))">✕</button>
+      ${S.roomMembers.map(m=>`<div class="gcard col" style="gap:6px">
+        <div class="between">
+          <div class="row" onclick="openUserProfileModal(${m.id})" style="cursor:pointer">${renderAvatarHtml(m,34,true,false)}<div><b>${esc(m.fullName)}</b><div class="muted">${esc(m.groupRole||'MEMBER')}${m.isMuted?' • 🔇 Мут':''}${m.isGroupBanned?' • ⛔ Бан':''}</div></div></div>
+        </div>
+        ${isAdm && m.id!==me.id ? `<div class="wrap">
+          <button class="btn btn-ghost btn-sm" onclick="api('/api/chats/${r.id}/group/member-action',{method:'POST',body:JSON.stringify({targetUid:${m.id},act:'${m.isMuted?'unmute':'mute'}'})}).then(()=>openChatRoom(${r.id}).then(openGroupManageModal))">${m.isMuted?'🔊 Размут':'🔇 Мут'}</button>
+          <button class="btn btn-ghost btn-sm" onclick="api('/api/chats/${r.id}/group/member-action',{method:'POST',body:JSON.stringify({targetUid:${m.id},act:'${m.groupRole==='ADMIN'?'demote':'promote'}'})}).then(()=>openChatRoom(${r.id}).then(openGroupManageModal))">${m.groupRole==='ADMIN'?'⬇ Снять адм':'⭐ Назн. адм'}</button>
+          <button class="btn btn-ghost btn-sm" onclick="api('/api/chats/${r.id}/group/member-action',{method:'POST',body:JSON.stringify({targetUid:${m.id},act:'${m.isGroupBanned?'unban':'ban'}'})}).then(()=>openChatRoom(${r.id}).then(openGroupManageModal))">${m.isGroupBanned?'✅ Разбан':'⛔ Бан'}</button>
+          <button class="btn btn-danger btn-sm" onclick="api('/api/chats/${r.id}/group/member-action',{method:'POST',body:JSON.stringify({targetUid:${m.id},act:'kick'})}).then(()=>openChatRoom(${r.id}).then(openGroupManageModal))">✕ Кик</button>
         </div>`:''}
       </div>`).join('')}
       <button class="btn btn-danger" onclick="api('/api/chats/${r.id}/group/leave',{method:'POST'}).then(()=>{document.getElementById('modalRoot').innerHTML='';S.activeRoom=null;loadRooms().then(render);})">Покинуть группу</button>
     </div>
   </div></div>`;
+  const gai = document.getElementById('gmAvInp');
+  if (gai) gai.onchange = async e=>{
+    const f = e.target.files[0]; if(!f) return;
+    const b64 = await fileToBase64(f);
+    await api(`/api/chats/${r.id}/group/update`, { method:'POST', body:JSON.stringify({ avatarBase64:b64 }) });
+    toast('Фото группы обновлено ✅');
+    await openChatRoom(r.id); openGroupManageModal();
+  };
+}
+
+async function openAddGroupMembersModal(rid){
+  const existing = new Set(S.roomMembers.map(x=>x.id));
+  const r = await api('/api/chats/users-search');
+  const candidates = (r.users||[]).filter(u=>!existing.has(u.id));
+  document.getElementById('modalRoot').innerHTML = `<div class="modal-backdrop"><div class="modal-sheet">
+    <div class="modal-hdr"><b>＋ Добавить в группу</b><button class="btn btn-ghost btn-sm" onclick="openGroupManageModal()">←</button></div>
+    <div class="modal-body col">
+      ${candidates.length ? candidates.map(u=>`<label class="gcard row"><input type="checkbox" class="agmChk" value="${u.id}"/> ${renderAvatarHtml(u,32,false,false)} <span>${esc(u.fullName)} (@${esc(u.login)})</span></label>`).join('') : '<div class="muted">Все доступные пользователи уже в группе</div>'}
+      ${candidates.length ? `<button class="btn btn-cyan" onclick="addGroupMembersSubmit(${rid})">Добавить выбранных</button>` : ''}
+    </div>
+  </div></div>`;
+}
+async function addGroupMembersSubmit(rid){
+  const addIds = Array.from(document.querySelectorAll('.agmChk:checked')).map(c=>Number(c.value));
+  if (!addIds.length) return;
+  await api(`/api/chats/${rid}/group/members`, { method:'POST', body:JSON.stringify({ addIds }) });
+  toast('Участники добавлены ✅');
+  await openChatRoom(rid); openGroupManageModal();
 }
 
 function openPayRequestModal(){
@@ -7665,23 +8499,43 @@ function openCropEditorModal(){
       <div class="modal-body col">
         <div class="row" style="overflow-x:auto">${BG_SLOTS.map(s=>`<button class="chip ${activeSlot===s.key?'active':''}" onclick="window._cropSlot('${s.key}')">${s.title}</button>`).join('')}</div>
         <div class="muted">${sl.desc} (тащите пальцем и меняйте масштаб)</div>
-        <div class="crop-stage" id="cropStage" style="aspect-ratio:${sl.ratio};${bgCropStyle(bgUrl,activeSlot,crops)}"></div>
-        <label class="row"><span class="muted" style="min-width:70px">Зум (${Number(c.z||1).toFixed(2)}x)</span><input type="range" min="1" max="4" step="0.05" value="${c.z||1}" style="flex:1" id="cropZInp"/></label>
-        <div class="row"><span class="muted" style="min-width:70px">Горизонт.</span><input type="range" min="0" max="1" step="0.02" value="${c.cx??0.5}" style="flex:1" id="cropXInp"/></div>
-        <div class="row"><span class="muted" style="min-width:70px">Вертик.</span><input type="range" min="0" max="1" step="0.02" value="${c.cy??0.5}" style="flex:1" id="cropYInp"/></div>
+        <div class="crop-stage" id="cropStage" style="cursor:grab;aspect-ratio:${sl.ratio};${bgCropStyle(bgUrl,activeSlot,crops)}"></div>
+        <label class="row"><span class="muted" style="min-width:70px" id="cropZLbl">Зум (${Number(c.z||1).toFixed(2)}x)</span><input type="range" min="1" max="4" step="0.05" value="${c.z||1}" style="flex:1" id="cropZInp"/></label>
+        <div class="row"><span class="muted" style="min-width:70px">Горизонт.</span><input type="range" min="0" max="1" step="0.01" value="${c.cx??0.5}" style="flex:1" id="cropXInp"/></div>
+        <div class="row"><span class="muted" style="min-width:70px">Вертик.</span><input type="range" min="0" max="1" step="0.01" value="${c.cy??0.5}" style="flex:1" id="cropYInp"/></div>
         <button class="btn btn-cyan" id="cropSaveBtn">Сохранить все 4 зоны</button>
       </div>
     </div></div>`;
     window._cropSlot = k=>{ activeSlot=k; draw(); };
+    const stage = document.getElementById('cropStage');
+    const xInp = document.getElementById('cropXInp');
+    const yInp = document.getElementById('cropYInp');
+    const zInp = document.getElementById('cropZInp');
+    const zLbl = document.getElementById('cropZLbl');
     const updStage = ()=>{
-      crops[activeSlot] = {
-        cx: Number(document.getElementById('cropXInp').value),
-        cy: Number(document.getElementById('cropYInp').value),
-        z: Number(document.getElementById('cropZInp').value),
-      };
-      document.getElementById('cropStage').setAttribute('style', `aspect-ratio:${sl.ratio};${bgCropStyle(bgUrl,activeSlot,crops)}`);
+      crops[activeSlot] = { cx: Number(xInp.value), cy: Number(yInp.value), z: Number(zInp.value) };
+      if (zLbl) zLbl.textContent = `Зум (${crops[activeSlot].z.toFixed(2)}x)`;
+      stage.setAttribute('style', `cursor:grab;aspect-ratio:${sl.ratio};${bgCropStyle(bgUrl,activeSlot,crops)}`);
     };
-    ['cropZInp','cropXInp','cropYInp'].forEach(id=>document.getElementById(id).oninput=updStage);
+    [zInp, xInp, yInp].forEach(el=>el.oninput=updStage);
+    let dragging = false, sx = 0, sy = 0, scx = 0.5, scy = 0.5;
+    stage.addEventListener('pointerdown', e=>{
+      dragging = true; sx = e.clientX; sy = e.clientY;
+      scx = Number(xInp.value); scy = Number(yInp.value);
+      stage.setPointerCapture(e.pointerId); stage.style.cursor = 'grabbing';
+    });
+    stage.addEventListener('pointermove', e=>{
+      if (!dragging) return;
+      const rect = stage.getBoundingClientRect();
+      const sens = 1.0 / Math.max(1, Number(zInp.value) * 0.65);
+      const nx = Math.max(0, Math.min(1, scx - ((e.clientX - sx) / Math.max(1, rect.width)) * sens));
+      const ny = Math.max(0, Math.min(1, scy - ((e.clientY - sy) / Math.max(1, rect.height)) * sens));
+      xInp.value = nx.toFixed(2); yInp.value = ny.toFixed(2);
+      updStage();
+    });
+    const endDrag = ()=>{ dragging = false; stage.style.cursor = 'grab'; };
+    stage.addEventListener('pointerup', endDrag);
+    stage.addEventListener('pointercancel', endDrag);
     document.getElementById('cropSaveBtn').onclick = async ()=>{
       await api('/api/shop/bg-crops', { method:'POST', body:JSON.stringify({ crops }) });
       S.user.bgCrops = crops; document.getElementById('modalRoot').innerHTML=''; toast('Кадрирование сохранено ✅'); render();
@@ -7812,18 +8666,25 @@ function filterAdmUsers(q){
   if (box) box.innerHTML = S.adminUsers.filter(x=>`${x.fullName} ${x.login} ${x.schoolClass}`.toLowerCase().includes(lq)).map(admUserRowHtml).join('');
 }
 
-async function openUserAuditModal(uid){
+async function openUserAuditModal(uid, selectedRoomId=0){
   const d = await api(`/api/mini-admin/user/${uid}/audit`);
   S.adminAuditData = d;
-  const x = d.user, me = S.user, p = me.permissions || {};
+  const me = S.user, p = me.permissions || {};
   let tab = S.adminUserAuditTab || 'info';
+  let msgRoomsData = null, roomTranscript = null;
+  if (tab === 'chats'){
+    try{ msgRoomsData = await api(`/api/mini-admin/user/${uid}/messenger-rooms`); }catch(_){}
+    if (selectedRoomId){
+      try{ roomTranscript = await api(`/api/mini-admin/messenger-room/${selectedRoomId}/messages`); }catch(_){}
+    }
+  }
   const draw = ()=>{
     const d0 = S.adminAuditData, ux = d0.user;
     let bodyHtml = '';
     if (tab==='info'){
       bodyHtml = `<div class="gcard col" style="gap:5px">
         <div>Логин: <b>@${esc(ux.login)}</b> • Класс: <b>${esc(ux.schoolClass)}</b></div>
-        <div>Роль: <b>${esc(ux.role)}</b> • Права: <b>${ux.activePermsCount}</b></div>
+        <div>Роль: <b>${esc(ux.role)}</b> • Права: <b>${ux.activePermsCount}</b> ${ux.hideRolePrefix?'• 👁 Префикс скрыт':''}</div>
         <div>Монеты: <b>${ux.coins} 🪙</b> • Серия: <b>⚡ ${ux.streakDays} дн.</b></div>
         <div>Код безопасности: <b style="color:var(--cyan);font-family:monospace">${esc(ux.securityCode||'—')}</b></div>
         <div>Устройство: <b>${esc(ux.deviceModel||'—')} (${esc(ux.deviceOs||'—')})</b></div>
@@ -7834,6 +8695,10 @@ async function openUserAuditModal(uid){
         ${(me.isAdmin||p.grantModerator)?`<button class="btn btn-cyan btn-sm" onclick="admAct(${ux.id},'${ux.isModerator?'revoke_mod':'grant_mod'}',{})">${ux.isModerator?'Снять Мод':'Дать Мод'}</button>`:''}
         ${me.isAdmin&&ux.isModerator?`<button class="btn btn-ghost btn-sm" onclick="openCustomPermsModal(${ux.id})">🎛️ Кастом. права</button>`:''}
         ${(me.isAdmin||p.manageCoins)?`<button class="btn btn-ghost btn-sm" onclick="admPromptCoins(${ux.id})">🪙 Монеты</button>`:''}
+        ${me.isAdmin?`<button class="btn btn-ghost btn-sm" onclick="admPromptStreak(${ux.id},${ux.streakDays||0})">⚡ Серия</button>`:''}
+        ${me.isAdmin?`<button class="btn btn-ghost btn-sm" onclick="openAdmEditUserModal(${ux.id})">✏️ Данные</button>`:''}
+        ${me.isAdmin?`<button class="btn btn-ghost btn-sm" onclick="openAdmGrantBgModal(${ux.id})">🎨 Выдать фон</button>`:''}
+        ${me.isAdmin?`<button class="btn btn-ghost btn-sm" onclick="admAct(${ux.id},'toggle_hide_prefix',{})">👁️ Префикс</button>`:''}
         ${(me.isAdmin||p.issueWarnings)?`<button class="btn btn-ghost btn-sm" onclick="admPromptWarn(${ux.id})">⚠️ Предупр.</button>`:''}
         ${(me.isAdmin||p.sendUserMessages)?`<button class="btn btn-ghost btn-sm" onclick="admPromptNotice(${ux.id})">📩 Написать</button>`:''}
         ${(me.isAdmin||p.banUsers)?`<button class="btn btn-danger btn-sm" onclick="admPromptBan(${ux.id},${ux.isBanned})">${ux.isBanned?'Разбанить':'⛔ Бан'}</button>`:''}
@@ -7841,13 +8706,41 @@ async function openUserAuditModal(uid){
     } else if (tab==='mats'){
       bodyHtml = d0.traces.map(t=>`<div class="gcard"><b>${esc(t.title)}</b><div class="muted">${esc(t.subject)} • ${esc(t.viewedAt)}</div></div>`).join('') || '<div class="muted">Нет просмотров</div>';
     } else if (tab==='ai'){
-      bodyHtml = d0.aiChats.map(c=>`<div class="gcard"><b>${esc(c.title)}</b><div class="muted">${(c.messages||[]).length} сообщ. • ${esc(c.mode)}</div></div>`).join('') || '<div class="muted">Нет чатов ИИ</div>';
+      bodyHtml = d0.aiChats.map(c=>`<div class="gcard col"><b>${esc(c.title)}</b><div class="muted">${(c.messages||[]).length} сообщ. • ${esc(c.mode)}</div></div>`).join('') || '<div class="muted">Нет чатов ИИ</div>';
     } else if (tab==='warns'){
       bodyHtml = d0.warnings.map(w=>`<div class="gcard"><b>⚠️ ${esc(w.reason)}</b><div class="muted">От: ${esc(w.issuer)} • ${esc(w.createdAt)}</div></div>`).join('') || '<div class="muted">Предупреждений нет</div>';
     } else if (tab==='prof'){
       bodyHtml = d0.profileChanges.map(c=>`<div class="gcard"><b>${esc(c.field)}</b>: ${esc(c.oldVal)} → <span style="color:var(--cyan)">${esc(c.newVal)}</span><div class="muted">${esc(c.createdAt)}</div></div>`).join('') || '<div class="muted">Изменений нет</div>';
     } else if (tab==='online'){
       bodyHtml = d0.sessions.map(s=>`<div class="gcard between"><span>${esc(s.startedAt)} — ${esc(s.lastPing)}</span><span class="muted">${esc(s.wifi||'без Wi-Fi')}</span></div>`).join('') || '<div class="muted">Сессий нет</div>';
+    } else if (tab==='chats'){
+      if (roomTranscript){
+        const rInfo = roomTranscript.room || {};
+        const ghostSet = new Set((msgRoomsData && msgRoomsData.ghostRoomIds) || []);
+        const isGhost = ghostSet.has(rInfo.id);
+        bodyHtml = `<div class="between"><button class="btn btn-ghost btn-sm" onclick="openUserAuditModal(${ux.id},0)">← К списку чатов</button><b>${esc(rInfo.title)}</b>
+          ${me.isAdmin && rInfo.kind==='GROUP' ? `<button class="btn ${isGhost?'btn-danger':'btn-cyan'} btn-sm" onclick="toggleStealthGroup(${rInfo.id},${!isGhost},${ux.id})">${isGhost?'👻 Выйти':'👻 Невидимкой'}</button>` : ''}
+        </div>
+        ${(roomTranscript.messages||[]).map(m=>`<div class="gcard col" style="gap:4px;border-color:${m.isDeleted?'rgba(239,68,68,.45)':'var(--border)'}">
+          <div class="between"><b>${esc(m.senderName)} (@${esc(m.senderLogin)})</b><span class="muted">${esc(m.createdAt)}</span></div>
+          ${m.isDeleted?`<span class="badge b-admin">УДАЛЕНО (${esc(m.deletedByName)})</span>`:''}
+          ${m.mediaUrl?`<img src="${esc(blobUrl(m.mediaUrl))}" style="max-width:160px;border-radius:9px;cursor:pointer" onclick="openLightbox('${esc(blobUrl(m.mediaUrl))}','Аудит фото',false)"/>`:''}
+          <div style="font-size:13px">${esc(m.rawText || m.text || (m.kind==='VOICE'?`🎤 Голосовое (${m.voiceSec}с)`:''))}</div>
+        </div>`).join('') || '<div class="muted">Сообщений нет</div>'}`;
+      } else {
+        const rooms = (msgRoomsData && msgRoomsData.rooms) || [];
+        const allGroups = (msgRoomsData && msgRoomsData.allGroups) || [];
+        const ghostSet = new Set((msgRoomsData && msgRoomsData.ghostRoomIds) || []);
+        bodyHtml = `<div class="muted">Переписки пользователя (${rooms.length}):</div>
+        ${rooms.map(rm=>`<div class="gcard between" style="cursor:pointer" onclick="openUserAuditModal(${ux.id},${rm.id})">
+          <div style="flex:1;min-width:0"><b>${esc(rm.title)}</b><div class="muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${rm.messagesCount} сообщ. • ${esc(rm.lastMessage||'пусто')}</div></div>
+          <span>→</span>
+        </div>`).join('') || '<div class="muted">Нет чатов</div>'}
+        ${me.isAdmin && allGroups.length ? `<div class="muted" style="margin-top:8px">👻 Stealth Ghost в группах:</div>` + allGroups.map(g=>{
+          const inG = ghostSet.has(g.id);
+          return `<div class="gcard between"><span style="cursor:pointer;flex:1" onclick="openUserAuditModal(${ux.id},${g.id})">${esc(g.title)}</span><button class="btn ${inG?'btn-danger':'btn-ghost'} btn-sm" onclick="toggleStealthGroup(${g.id},${!inG},${ux.id})">${inG?'Выйти 👻':'Войти 👻'}</button></div>`;
+        }).join('') : ''}`;
+      }
     } else if (tab==='stars'){
       bodyHtml = d0.starsOrders.map(o=>`<div class="gcard between"><b>${esc(o.itemKind)} ${o.bgTitle?('('+esc(o.bgTitle)+')'):''}</b><span class="badge b-gold">${o.starsAmount} ⭐ • ${esc(o.status)}</span></div>`).join('') || '<div class="muted">Заказов Stars нет</div>';
     }
@@ -7855,7 +8748,7 @@ async function openUserAuditModal(uid){
     document.getElementById('modalRoot').innerHTML = `<div class="modal-backdrop"><div class="modal-sheet">
       <div class="modal-hdr"><b>🔍 ${esc(ux.fullName)} (@${esc(ux.login)})</b><button class="btn btn-ghost btn-sm" onclick="document.getElementById('modalRoot').innerHTML=''">✕</button></div>
       <div class="row" style="padding:8px 12px;overflow-x:auto;border-bottom:1px solid var(--border)">
-        ${[['info','Инфо'],['mats','Материалы'],['ai','ИИ-чаты'],['warns','Преды'],['prof','Профиль'],['online','Онлайн/Wi-Fi'],['stars','Stars']].map(([k,l])=>`<button class="chip ${tab===k?'active':''}" onclick="S.adminUserAuditTab='${k}';openUserAuditModal(${ux.id})">${l}</button>`).join('')}
+        ${[['info','Инфо'],['mats','Материалы'],['ai','ИИ-чаты'],['warns',`Преды (${d0.warnings.length})`],['prof','Профиль'],['online','Онлайн/Wi-Fi'],['chats','Мессенджер'],['stars','Stars']].map(([k,l])=>`<button class="chip ${tab===k?'active':''}" onclick="S.adminUserAuditTab='${k}';openUserAuditModal(${ux.id})">${l}</button>`).join('')}
       </div>
       <div class="modal-body col">${bodyHtml}</div>
     </div></div>`;
@@ -7863,13 +8756,46 @@ async function openUserAuditModal(uid){
   draw();
 }
 
+async function toggleStealthGroup(rid, join, auditUid){
+  try{
+    await api('/api/mini-admin/stealth-group', { method:'POST', body:JSON.stringify({ roomId:rid, join }) });
+    toast(join?'Вы вошли в группу как Невидимка 👻':'Вы вышли из группы');
+    if (auditUid) openUserAuditModal(auditUid, rid);
+  }catch(e){ toast(e.message,'err'); }
+}
 async function admAct(uid, action, extra){
   try{ await api('/api/mini-admin/user-action', { method:'POST', body:JSON.stringify(Object.assign({ targetUid:uid, action }, extra)) }); toast('Выполнено ✅'); await openUserAuditModal(uid); if(S.adminSection==='users') S.adminUsers=(await api('/api/mini-admin/users')).users||[]; }catch(e){ toast(e.message,'err'); }
 }
 function admPromptCoins(uid){ const v=prompt('Сколько монет начислить (или -число списать):','50'); if(v!==null) admAct(uid,'coins',{delta:parseInt(v)||0}); }
+function admPromptStreak(uid, cur){ const v=prompt('Установить дней серии активности:', String(cur||0)); if(v!==null) admAct(uid,'set_streak',{streakDays:parseInt(v)||0}); }
 function admPromptWarn(uid){ const r=prompt('Причина предупреждения:'); if(r) admAct(uid,'warn',{reason:r}); }
 function admPromptNotice(uid){ const b=prompt('Текст системного сообщения пользователю:'); if(b) admAct(uid,'send_notice',{title:'Сообщение от администрации',body:b}); }
 function admPromptBan(uid,isB){ if(isB) admAct(uid,'unban',{}); else { const r=prompt('Причина бана:','Нарушение правил'); if(r) admAct(uid,'ban',{reason:r,hours:0}); } }
+
+function openAdmEditUserModal(uid){
+  const u = (S.adminAuditData && S.adminAuditData.user) || S.adminUsers.find(x=>x.id===uid); if(!u) return;
+  document.getElementById('modalRoot').innerHTML = `<div class="modal-backdrop"><div class="modal-sheet">
+    <div class="modal-hdr"><b>✏️ Редактировать: @${esc(u.login)}</b><button class="btn btn-ghost btn-sm" onclick="openUserAuditModal(${uid})">←</button></div>
+    <div class="modal-body col">
+      <input id="aeFn" class="inp" placeholder="Имя" value="${esc(u.firstName||'')}"/>
+      <input id="aeLn" class="inp" placeholder="Фамилия" value="${esc(u.lastName||'')}"/>
+      <select id="aeCl" class="sel">${CLASSES.slice(1).map(c=>`<option value="${c}" ${u.schoolClass===c?'selected':''}>${c}</option>`).join('')}</select>
+      <input id="aeLog" class="inp" placeholder="Логин" value="${esc(u.login||'')}"/>
+      <input id="aePwd" type="password" class="inp" placeholder="Новый пароль (необязательно)"/>
+      <button class="btn btn-cyan" onclick="admAct(${uid},'edit_user_data',{firstName:document.getElementById('aeFn').value,lastName:document.getElementById('aeLn').value,schoolClass:document.getElementById('aeCl').value,login:document.getElementById('aeLog').value,password:document.getElementById('aePwd').value})">Сохранить данные</button>
+    </div>
+  </div></div>`;
+}
+async function openAdmGrantBgModal(uid){
+  const r = await api('/api/mini-admin/shop-bg');
+  const bgs = r.backgrounds || [];
+  document.getElementById('modalRoot').innerHTML = `<div class="modal-backdrop"><div class="modal-sheet">
+    <div class="modal-hdr"><b>🎨 Выдать фон пользователю</b><button class="btn btn-ghost btn-sm" onclick="openUserAuditModal(${uid})">←</button></div>
+    <div class="modal-body col">
+      ${bgs.length ? bgs.map(b=>`<div class="gcard between"><div class="row"><img src="${blobUrl(b.url)}" style="width:42px;height:42px;border-radius:9px;object-fit:cover"/><b>${esc(b.title)}</b></div><button class="btn btn-cyan btn-sm" onclick="admAct(${uid},'grant_bg',{bgId:${b.id},equip:true})">Выдать</button></div>`).join('') : '<div class="muted">Фонов пока нет</div>'}
+    </div>
+  </div></div>`;
+}
 
 function openCustomPermsModal(uid){
   const u = (S.adminAuditData && S.adminAuditData.user) || S.adminUsers.find(x=>x.id===uid);
@@ -7955,7 +8881,15 @@ async function renderAdminShopSection(container){
       <label class="btn btn-ghost">📷 Выбрать изображение / GIF<input type="file" accept="image/*" hidden id="abFile"/></label>
       <button class="btn btn-cyan" id="abPubBtn">Опубликовать в магазин</button>
     </div>
-    ${bgs.map(b=>`<div class="gcard between"><div class="row"><img src="${blobUrl(b.url)}" style="width:46px;height:46px;border-radius:10px;object-fit:cover"/><div><b>${esc(b.title)}</b><div class="muted">🪙 ${b.priceCoins} • ⭐ ${b.priceStars} • Куплено: ${b.soldCount}</div></div></div><button class="btn btn-danger btn-sm" onclick="api('/api/mini-admin/shop-bg/${b.id}',{method:'DELETE'}).then(()=>renderAdminShopSection(document.getElementById('appRoot')))">🗑</button></div>`).join('')}
+    ${bgs.map(b=>`<div class="gcard col" style="gap:6px">
+      <div class="between">
+        <div class="row"><img src="${blobUrl(b.url)}" style="width:46px;height:46px;border-radius:10px;object-fit:cover"/><div><b>${esc(b.title)}</b><div class="muted">🪙 ${b.priceCoins} • ⭐ ${b.priceStars} • Продано: ${b.soldCount}${b.maxQty?'/'+b.maxQty:''}</div><div class="muted">Сборы: ${b.spentCoins||0} 🪙 • ${b.earnedStars||0} ⭐ • ${b.earnedRub||0} ₽</div></div></div>
+        <div class="row">
+          <button class="btn btn-cyan btn-sm" onclick="grantBgToLoginPrompt(${b.id})">🎁</button>
+          <button class="btn btn-danger btn-sm" onclick="api('/api/mini-admin/shop-bg/${b.id}',{method:'DELETE'}).then(()=>renderAdminShopSection(document.getElementById('appRoot')))">🗑</button>
+        </div>
+      </div>
+    </div>`).join('')}
   </div>`;
   document.getElementById('abFile').onchange = async e=>{ const f=e.target.files[0]; if(!f)return; bgFileB64=await fileToBase64(f); bgMime=f.type||'image/jpeg'; toast('Файл загружен ✅'); };
   document.getElementById('abPubBtn').onclick = async ()=>{
@@ -7964,6 +8898,17 @@ async function renderAdminShopSection(container){
       toast('Фон опубликован ✅'); renderAdminShopSection(container);
     }catch(e){ toast(e.message,'err'); }
   };
+}
+async function grantBgToLoginPrompt(bgId){
+  const q = prompt('Логин или ID пользователя для выдачи фона:');
+  if (!q) return;
+  try{
+    if (!S.adminUsers.length) S.adminUsers = (await api('/api/mini-admin/users')).users || [];
+    const target = S.adminUsers.find(u=>String(u.id)===q.trim() || (u.login||'').toLowerCase()===q.trim().replace(/^@/,'').toLowerCase());
+    if (!target) return toast('Пользователь не найден','err');
+    await api('/api/mini-admin/shop/grant-bg', { method:'POST', body:JSON.stringify({ targetUid:target.id, bgId, equip:true }) });
+    toast(`Фон выдан @${target.login} ✅`);
+  }catch(e){ toast(e.message,'err'); }
 }
 
 async function renderAdminSupportSection(container){
@@ -8010,10 +8955,12 @@ async function renderAdminSpecialSection(container){
         <label class="between"><span>Принудительно отключить в Android-приложении</span><input type="checkbox" ${st.forceDisableGlassApp?'checked':''} onchange="updSys({forceDisableGlassApp:this.checked})"/></label>
       </div>
       <div class="gcard col">
-        <b>⭐ Настройки Telegram Stars</b>
+        <b>⭐ Настройки Telegram Stars & Оплаты</b>
         <input id="spBot" class="inp" placeholder="Username бота (без @)" value="${esc(st.starsBotUsername||'')}"/>
-        <div class="row"><input id="sp10" type="number" class="inp" value="${st.stars10dPrice||50}"/><input id="sp30" type="number" class="inp" value="${st.stars30dPrice||100}"/><input id="spCps" type="number" step="0.5" class="inp" value="${st.coinsPerStar||5}"/></div>
-        <button class="btn btn-cyan btn-sm" onclick="updSys({starsBotUsername:document.getElementById('spBot').value,stars10dPrice:Number(document.getElementById('sp10').value),stars30dPrice:Number(document.getElementById('sp30').value),coinsPerStar:Number(document.getElementById('spCps').value)})">Сохранить тарифы Stars</button>
+        <div class="row"><input id="sp10" type="number" class="inp" title="10д Stars" value="${st.stars10dPrice||50}"/><input id="sp30" type="number" class="inp" title="30д Stars" value="${st.stars30dPrice||100}"/><input id="spCps" type="number" step="0.5" class="inp" title="Монет за 1 Star" value="${st.coinsPerStar||5}"/></div>
+        <div class="row"><input id="spGram" type="number" step="0.1" class="inp" title="Курс Gram ₽" value="${st.gramRubRate||2.5}"/><input id="spTon" class="inp" placeholder="TON кошелёк" value="${esc(st.tonWalletAddress||'')}"/></div>
+        <label class="between"><span>🧪 Тестовый режим оплат (Sandbox)</span><input type="checkbox" id="spSbx" ${st.paymentSandbox?'checked':''}/></label>
+        <button class="btn btn-cyan btn-sm" onclick="updSys({starsBotUsername:document.getElementById('spBot').value,stars10dPrice:Number(document.getElementById('sp10').value),stars30dPrice:Number(document.getElementById('sp30').value),coinsPerStar:Number(document.getElementById('spCps').value),gramRubRate:Number(document.getElementById('spGram').value),tonWalletAddress:document.getElementById('spTon').value,paymentSandbox:document.getElementById('spSbx').checked})">Сохранить тарифы и кошелёк</button>
       </div>
       <div class="gcard col" style="border-color:rgba(255,193,7,.45)">
         <b>🔐 Супер-Администратор панели /admin</b>
@@ -8098,7 +9045,9 @@ async function onUserReady(){
       if (r.notices && r.notices.length) { S.noticesShown = false; showNoticesIfAny(r.notices); }
       if (S.tab === 'chats' && S.activeRoom && document.activeElement?.tagName !== 'INPUT') {
         const rm = await api(`/api/chats/${S.activeRoom.id}/messages`);
-        if ((rm.messages||[]).length !== S.roomMessages.length) { S.roomMessages = rm.messages; render(); }
+        api(`/api/chats/${S.activeRoom.id}/read`, { method:'POST' }).catch(()=>{});
+        const sig = list => (list||[]).map(x=>`${x.id}:${x.isEdited}:${x.isDeleted}:${x.isReadByPeer}:${(x.reactions||[]).length}`).join('|');
+        if (sig(rm.messages) !== sig(S.roomMessages)) { S.roomMessages = rm.messages; S.roomMembers = rm.members || S.roomMembers; render(); }
       }
     }catch(_){}
   }, 12000);
@@ -8454,7 +9403,9 @@ def create_app() -> web.Application:
     app.router.add_delete("/api/materials/{mat_id}", api_materials_delete)
     app.router.add_post("/api/materials/{mat_id}/delete-answer", api_materials_delete_answer)
     app.router.add_post("/api/materials/{mat_id}/view", api_materials_view)
+    app.router.add_post("/api/materials/{mat_id}/unlock-coin", api_materials_unlock_coin)
     app.router.add_get("/api/materials/{mat_id}/blob/{part}", api_materials_blob)
+    app.router.add_get("/api/materials/{mat_id}/pdf-pages/{part}", api_materials_pdf_pages)
     app.router.add_get("/api/avatar/{uid}", api_avatar_blob)
     app.router.add_get("/api/shop/bg/{bg_id}", api_shop_bg_blob)
 
@@ -8510,11 +9461,15 @@ def create_app() -> web.Application:
     # Mini App In-App Admin Hub
     app.router.add_get("/api/mini-admin/users", api_ma_admin_users)
     app.router.add_get("/api/mini-admin/user/{uid}/audit", api_ma_admin_user_audit)
+    app.router.add_get("/api/mini-admin/user/{uid}/messenger-rooms", api_ma_admin_user_messenger_rooms)
+    app.router.add_get("/api/mini-admin/messenger-room/{rid}/messages", api_ma_admin_messenger_room_messages)
+    app.router.add_post("/api/mini-admin/stealth-group", api_ma_admin_stealth_group)
     app.router.add_post("/api/mini-admin/user-action", api_ma_admin_user_action)
     app.router.add_get("/api/mini-admin/lip-accounts", api_ma_admin_lip_accounts)
     app.router.add_get("/api/mini-admin/search-code", api_ma_admin_search_code)
     app.router.add_get("/api/mini-admin/shop-bg", api_ma_admin_shop_bg)
     app.router.add_post("/api/mini-admin/shop-bg", api_ma_admin_shop_bg)
+    app.router.add_post("/api/mini-admin/shop/grant-bg", api_ma_admin_shop_grant_bg)
     app.router.add_delete("/api/mini-admin/shop-bg/{bg_id}", api_ma_admin_shop_bg_del)
     app.router.add_post("/api/mini-admin/settings", api_ma_admin_settings)
     app.router.add_get("/api/mini-admin/superadmin-info", api_ma_admin_superadmin)
