@@ -29,6 +29,7 @@ import os
 import re
 import secrets
 import signal
+import struct
 import sys
 import time
 import urllib.parse
@@ -78,7 +79,13 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 BOT_USERNAME = os.environ.get("BOT_USERNAME", "").strip().lstrip("@")
 OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
 OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "nvidia/nemotron-3.5-super-vl:free").strip()
-PUBLIC_URL = os.environ.get("RENDER_EXTERNAL_URL", os.environ.get("PUBLIC_URL", "")).strip().rstrip("/")
+PUBLIC_URL = (
+    os.environ.get("RENDER_EXTERNAL_URL")
+    or os.environ.get("PUBLIC_URL")
+    or os.environ.get("WEB_APP_URL")
+    or (f"https://{os.environ['RAILWAY_PUBLIC_DOMAIN']}" if os.environ.get("RAILWAY_PUBLIC_DOMAIN") else "")
+    or (f"https://{os.environ['FLY_APP_NAME']}.fly.dev" if os.environ.get("FLY_APP_NAME") else "")
+).strip().rstrip("/")
 ENABLE_BOT_POLLING = os.environ.get("ENABLE_BOT_POLLING", "true").strip().lower() in ("1", "true", "yes", "on")
 USE_WEBHOOK = os.environ.get("USE_WEBHOOK", "false").strip().lower() in ("1", "true", "yes", "on")
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip() or hashlib.sha256((BOT_TOKEN or "gdzgo").encode()).hexdigest()[:24]
@@ -782,6 +789,7 @@ def init_bot_tables() -> None:
                     resolved_at TIMESTAMP NULL,
                     created_stamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 );
+                ALTER TABLE banka_tg_auth_requests ADD COLUMN IF NOT EXISTS push_sent BOOLEAN DEFAULT FALSE;
 
                 CREATE TABLE IF NOT EXISTS banka_tg_login_alerts (
                     alert_uid SERIAL PRIMARY KEY,
@@ -981,6 +989,71 @@ def is_same_ton_addr(a: str, b: str) -> bool:
     na = normalize_ton_addr_raw(a)
     nb = normalize_ton_addr_raw(b)
     return bool(na and na == nb)
+
+
+GRAM_WALLET_PLAY_STORE = "https://play.google.com/store/apps/details?id=io.gramwallet.app"
+GRAM_WALLET_DOWNLOAD_HUB = "https://gramwallet.io"
+
+
+def encode_ton_comment_boc(comment_text: str) -> str:
+    txt = (comment_text or "").strip().encode("utf-8")[:123]
+    cell_data = b"\x00\x00\x00\x00" + txt
+    d1 = 0x00
+    d2 = len(cell_data) * 2
+    tot_cells_size = 2 + len(cell_data)
+    boc = (
+        b"\xb5\xee\x9c\x72"
+        + bytes([0x01, 0x01, 0x01, 0x01, 0x00, tot_cells_size, 0x00, d1, d2])
+        + cell_data
+    )
+    return base64.b64encode(boc).decode("ascii")
+
+
+def sign_gram_order(order_uid: int) -> str:
+    key = (BOT_TOKEN or WEBHOOK_SECRET or "gdzgo-gram").encode("utf-8")
+    return hmac.new(key, f"gram:{int(order_uid)}".encode("utf-8"), hashlib.sha256).hexdigest()[:24]
+
+
+def verify_gram_order_sig(order_uid: int, sig: str) -> bool:
+    if order_uid <= 0 or not sig:
+        return False
+    return hmac.compare_digest(sign_gram_order(order_uid), sig.strip())
+
+
+def build_tiny_png_icon() -> bytes:
+    w, h = 64, 64
+    rows = []
+    for y in range(h):
+        row = bytearray([0])
+        for x in range(w):
+            dx = x - 31.5
+            dy = y - 31.5
+            dist = math.sqrt(dx * dx + dy * dy)
+            if dist <= 29:
+                row.extend((14, 165, 233, 255))
+            else:
+                row.extend((7, 10, 17, 255))
+        rows.append(bytes(row))
+    raw = b"".join(rows)
+
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    idat = zlib.compress(raw, 9)
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+
+
+TINY_PNG_ICON = build_tiny_png_icon()
+
+
+def req_public_origin(request: web.Request) -> str:
+    if PUBLIC_URL.startswith(("http://", "https://")):
+        return PUBLIC_URL
+    proto = (request.headers.get("X-Forwarded-Proto") or request.scheme or "https").split(",")[0].strip()
+    host = (request.headers.get("X-Forwarded-Host") or request.host or "localhost").split(",")[0].strip()
+    return f"{proto}://{host}".rstrip("/")
 
 
 def decode_raw_b64(raw: str) -> bytes:
@@ -2891,10 +2964,374 @@ def fulfill_stars_order_sync(conn: psycopg.Connection, pay_code: str, tg_uid: in
         return {"ok": True, "already": False, "order": updated_order}
 
 
-def _miniapp_keyboard() -> Optional[dict[str, Any]]:
-    if not PUBLIC_URL:
-        return None
-    return {"inline_keyboard": [[{"text": "🚀 Открыть GDZgo", "web_app": {"url": PUBLIC_URL}}]]}
+BOT2_STATES: dict[int, dict[str, Any]] = {}
+
+
+def _miniapp_keyboard() -> dict[str, Any]:
+    rows: list[list[dict[str, Any]]] = []
+    if PUBLIC_URL:
+        rows.append([{"text": "🚀 Открыть GDZgo", "web_app": {"url": PUBLIC_URL}}])
+    rows.append([{"text": "💎 Магазин (GRAM / @wallet / Stars)", "callback_data": "bot_shop:menu"}])
+    return {"inline_keyboard": rows}
+
+
+def _bot2_get_linked_gdz_user(conn: psycopg.Connection, tg_uid: int) -> Optional[dict[str, Any]]:
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT {USER_SELECT_SQL}
+            FROM banka_profiles_vault
+            WHERE tg_user_id=%s
+            ORDER BY CASE WHEN LOWER(entry_tag) LIKE 'tg\\_%' THEN 1 ELSE 0 END ASC, rec_uid ASC
+            LIMIT 1
+            """,
+            (tg_uid,),
+        )
+        row = cur.fetchone()
+        if row:
+            return row
+        cur.execute("SELECT gdz_user_id FROM banka_bot_users WHERE tg_user_id=%s", (tg_uid,))
+        bu = cur.fetchone()
+        gid = int((bu or {}).get("gdz_user_id") or 0)
+        if gid > 0:
+            cur.execute(f"SELECT {USER_SELECT_SQL} FROM banka_profiles_vault WHERE rec_uid=%s LIMIT 1", (gid,))
+            return cur.fetchone()
+    return None
+
+
+def _bot2_describe_gram_order(row: dict[str, Any]) -> str:
+    kind = str(row.get("order_kind") or "PREMIUM").upper()
+    if kind == "COINS":
+        return f"🪙 {int(row.get('coins_amount') or 0)} монет GDZgo"
+    if kind == "BACKGROUND":
+        bg_title = str(row.get("bg_title") or f"Фон #{int(row.get('target_bg_id') or 0)}")
+        return f"🎨 Фон «{bg_title}»"
+    days = max(1, int(row.get("plan_days") or 30))
+    return f"👑 GDZgo Premium ({days} дн.)"
+
+
+def _bot2_get_shop_pricing(conn: psycopg.Connection) -> dict[str, Any]:
+    with conn.cursor() as cur:
+        cur.execute("SELECT * FROM banka_system_config WHERE cfg_uid=1")
+        cfg = cur.fetchone() or {}
+    disc = max(0, min(99, int(cfg.get("prem_discount_pct") or 0)))
+    rate = float(cfg.get("gram_rub_rate") or DEFAULT_GRAM_RUB_RATE)
+    if rate <= 1e-8:
+        rate = DEFAULT_GRAM_RUB_RATE
+    cpr = float(cfg.get("coins_per_rub") or DEFAULT_COINS_PER_RUB)
+    if cpr <= 1e-8:
+        cpr = DEFAULT_COINS_PER_RUB
+    cps = float(cfg.get("coins_per_star") or DEFAULT_COINS_PER_STAR)
+    if cps <= 1e-8:
+        cps = DEFAULT_COINS_PER_STAR
+    r10 = effective_prem_rub(cfg, 10)
+    r30 = effective_prem_rub(cfg, 30)
+    g10 = effective_prem_gram(cfg, 10)
+    g30 = effective_prem_gram(cfg, 30)
+    s10 = effective_stars_price(int(cfg.get("stars_10d_price") or DEFAULT_10D_STARS), disc)
+    s30 = effective_stars_price(int(cfg.get("stars_30d_price") or DEFAULT_30D_STARS), disc)
+    return {
+        "discount_pct": disc,
+        "gram_rub_rate": rate,
+        "coins_per_rub": cpr,
+        "coins_per_star": cps,
+        "rub_10d": r10,
+        "rub_30d": r30,
+        "gram_10d": g10,
+        "gram_30d": g30,
+        "stars_10d": s10,
+        "stars_30d": s30,
+        "is_sandbox": bool(cfg.get("payment_sandbox_flag")),
+    }
+
+
+def _bot2_create_stars_order(
+    conn: psycopg.Connection,
+    gdz_user: dict[str, Any],
+    tg_uid: int,
+    item_kind: str,
+    coins_req: int = 0,
+    target_bg_id: int = 0,
+) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    kind = item_kind.upper()
+    with conn.cursor() as cur:
+        cur.execute("SELECT * FROM banka_system_config WHERE cfg_uid=1")
+        cfg = cur.fetchone() or {}
+        cps = float(cfg.get("coins_per_star") or DEFAULT_COINS_PER_STAR)
+        if cps <= 0:
+            cps = DEFAULT_COINS_PER_STAR
+        bg_title = ""
+        if kind == "BACKGROUND":
+            cur.execute("SELECT title_txt, price_stars FROM banka_shop_backgrounds WHERE bg_uid=%s", (target_bg_id,))
+            bg = cur.fetchone()
+            if not bg or int(bg.get("price_stars") or 0) <= 0:
+                return None, "Фон не продаётся за Stars"
+            stars = int(bg["price_stars"])
+            bg_title = bg["title_txt"]
+            plan_days, coins_amt = 0, 0
+        elif kind == "COINS":
+            stars = max(1, math.ceil(max(1, int(coins_req)) / cps))
+            coins_amt = round(stars * cps)
+            plan_days = 0
+        elif kind == "PREMIUM_10":
+            plan_days, coins_amt = 10, 0
+            disc = int(cfg.get("prem_discount_pct") or 0)
+            stars = effective_stars_price(int(cfg.get("stars_10d_price") or DEFAULT_10D_STARS), disc)
+        else:
+            kind = "PREMIUM_30"
+            plan_days, coins_amt = 30, 0
+            disc = int(cfg.get("prem_discount_pct") or 0)
+            stars = effective_stars_price(int(cfg.get("stars_30d_price") or DEFAULT_30D_STARS), disc)
+
+        pay_code = secrets.token_hex(4).upper()
+        cur.execute(
+            """
+            INSERT INTO banka_stars_orders
+                (pay_code, buyer_uid, buyer_login, item_kind, plan_days, coins_amount, target_bg_id, stars_amount, telegram_user_id, status_tag, created_ms)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'PENDING',%s)
+            RETURNING *
+            """,
+            (pay_code, int(gdz_user["rec_uid"]), gdz_user["entry_tag"], kind, plan_days, coins_amt, target_bg_id, stars, tg_uid, now_ms()),
+        )
+        ord_row = cur.fetchone()
+        if ord_row and bg_title:
+            ord_row["bg_title"] = bg_title
+        return ord_row, None
+
+
+def _bot2_create_gram_order(
+    conn: psycopg.Connection,
+    gdz_user: dict[str, Any],
+    order_kind: str,
+    plan_days: int = 0,
+    coins_amount: int = 0,
+    target_bg_id: int = 0,
+) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    buyer_uid = int(gdz_user["rec_uid"])
+    clean_kind = order_kind.upper()
+    with conn.cursor() as cur:
+        cur.execute("SELECT * FROM banka_system_config WHERE cfg_uid=1")
+        cfg = cur.fetchone() or {}
+        is_sandbox = bool(cfg.get("payment_sandbox_flag"))
+        rate = float(cfg.get("gram_rub_rate") or DEFAULT_GRAM_RUB_RATE)
+        if rate <= 1e-8:
+            rate = DEFAULT_GRAM_RUB_RATE
+        cpr = float(cfg.get("coins_per_rub") or DEFAULT_COINS_PER_RUB)
+        if cpr <= 1e-8:
+            cpr = DEFAULT_COINS_PER_RUB
+        disc = max(0, min(99, int(cfg.get("prem_discount_pct") or 0)))
+
+        safe_days = 10 if plan_days == 10 else 30
+        safe_coins = 0
+        safe_bg = 0
+        bg_title = ""
+
+        if clean_kind == "BACKGROUND" and target_bg_id > 0:
+            safe_bg = int(target_bg_id)
+            safe_days = 0
+            cur.execute("SELECT title_txt, price_rub, discount_pct FROM banka_shop_backgrounds WHERE bg_uid=%s", (safe_bg,))
+            bg = cur.fetchone()
+            if not bg or float(bg.get("price_rub") or 0) <= 0:
+                return None, "Этот фон не продаётся за GRAM (₽)"
+            bg_title = str(bg.get("title_txt") or f"Фон #{safe_bg}")
+            disc = max(0, min(99, int(bg.get("discount_pct") or 0)))
+            exp_rub = calc_discount_val(float(bg["price_rub"]), disc, MIN_TEST_RUB)
+            eff_gram = max(1e-9, exp_rub / rate)
+        elif clean_kind == "COINS":
+            safe_coins = max(1, int(coins_amount or 50))
+            safe_days = 0
+            disc = 0
+            exp_rub = max(MIN_TEST_RUB, safe_coins / cpr)
+            eff_gram = max(1e-9, exp_rub / rate)
+        else:
+            clean_kind = "PREMIUM"
+            exp_rub = effective_prem_rub(cfg, safe_days)
+            eff_gram = effective_prem_gram(cfg, safe_days)
+
+        wallet = SANDBOX_WALLET_ADDR if is_sandbox else (str(cfg.get("ton_wallet_addr") or DEFAULT_ADMIN_WALLET).strip() or DEFAULT_ADMIN_WALLET)
+        if not wallet:
+            return None, "Кошелёк GRAM не настроен администратором"
+
+        base_nano = nano_from_gram(eff_gram)
+        ms_now = now_ms()
+        expires_ms = ms_now + 30 * 86_400_000
+
+        if safe_bg > 0:
+            cur.execute(
+                "SELECT * FROM banka_crypto_orders WHERE buyer_uid=%s AND COALESCE(target_bg_id,0)=%s AND COALESCE(order_kind,'PREMIUM')='BACKGROUND' AND COALESCE(is_sandbox,FALSE)=%s AND status_tag='PENDING' ORDER BY order_uid DESC LIMIT 1",
+                (buyer_uid, safe_bg, is_sandbox),
+            )
+        else:
+            cur.execute(
+                "SELECT * FROM banka_crypto_orders WHERE buyer_uid=%s AND COALESCE(payment_request_id,0)=0 AND COALESCE(order_kind,'PREMIUM')=%s AND plan_days=%s AND COALESCE(is_sandbox,FALSE)=%s AND status_tag='PENDING' ORDER BY order_uid DESC LIMIT 1",
+                (buyer_uid, clean_kind, safe_days, is_sandbox),
+            )
+        existing = cur.fetchone()
+        if existing:
+            old_nano = int(existing.get("amount_gram_nano") or 1)
+            ratio = base_nano / old_nano if old_nano > 0 else 1.0
+            changed = (
+                not is_same_ton_addr(str(existing.get("wallet_addr") or ""), wallet)
+                or int(existing.get("discount_pct") or 0) != disc
+                or int(existing.get("coins_amount") or 0) != safe_coins
+                or abs(float(existing.get("expected_rub") or 0) - exp_rub) > 0.0001
+                or ratio < 0.70 or ratio > 1.40
+            )
+            if not changed:
+                if bg_title:
+                    existing["bg_title"] = bg_title
+                return existing, None
+            cur.execute(
+                """
+                UPDATE banka_crypto_orders
+                SET wallet_addr=%s, amount_gram_nano=%s, expected_rub=%s, discount_pct=%s, coins_amount=%s, expires_ms=%s
+                WHERE order_uid=%s AND status_tag='PENDING'
+                RETURNING *
+                """,
+                (wallet, base_nano, exp_rub, disc, safe_coins, expires_ms, existing["order_uid"]),
+            )
+            upd = cur.fetchone() or existing
+            if bg_title:
+                upd["bg_title"] = bg_title
+            return upd, None
+
+        pfx = "SBX" if is_sandbox else "GDZ"
+        unique_memo = ""
+        for _ in range(25):
+            cand = f"{pfx}{buyer_uid}-{secrets.randbelow(900000) + 100000}"
+            cur.execute("SELECT 1 FROM banka_crypto_orders WHERE memo_tag=%s LIMIT 1", (cand,))
+            if not cur.fetchone():
+                unique_memo = cand
+                break
+        if not unique_memo:
+            unique_memo = f"{pfx}{buyer_uid}-{ms_now % 10_000_000}"
+
+        cur.execute("SELECT amount_gram_nano FROM banka_crypto_orders WHERE status_tag='PENDING' AND COALESCE(is_sandbox,FALSE)=%s", (is_sandbox,))
+        busy = {int(r["amount_gram_nano"]) for r in cur.fetchall() if r.get("amount_gram_nano") is not None}
+        unique_nano = base_nano
+        offset = 1
+        while unique_nano in busy and offset < 1000:
+            unique_nano = base_nano + offset
+            offset += 1
+
+        cur.execute(
+            """
+            INSERT INTO banka_crypto_orders
+                (buyer_uid, beneficiary_uid, payment_request_id, plan_days, order_kind, coins_amount, target_bg_id,
+                 wallet_addr, amount_gram_nano, expected_rub, discount_pct, memo_tag, status_tag, is_sandbox, created_ms, expires_ms)
+            VALUES (%s,%s,0,%s,%s,%s,%s,%s,%s,%s,%s,%s,'PENDING',%s,%s,%s)
+            RETURNING *
+            """,
+            (buyer_uid, buyer_uid, safe_days, clean_kind, safe_coins, safe_bg, wallet, unique_nano, exp_rub, disc, unique_memo, is_sandbox, ms_now, expires_ms),
+        )
+        row = cur.fetchone()
+        if row and bg_title:
+            row["bg_title"] = bg_title
+        return row, None
+
+
+async def _bot2_send_need_link(chat_id: int) -> None:
+    rows = [
+        [{"text": "✨ Войти / создать TG-профиль сейчас", "callback_data": "bot_shop:auto_tg"}],
+    ]
+    if PUBLIC_URL:
+        rows.append([{"text": "🚀 Открыть GDZgo Mini App", "web_app": {"url": PUBLIC_URL}}])
+    await tg_send_text(
+        chat_id,
+        "🔗 <b>Сначала привяжите аккаунт GDZgo</b>\n\n"
+        "Отправьте команду <code>/link ваш_логин ваш_пароль</code>, либо нажмите кнопку ниже чтобы войти/создать профиль через Telegram:",
+        reply_markup={"inline_keyboard": rows},
+    )
+
+
+async def _bot2_send_shop_menu(chat_id: int, gdz_user: dict[str, Any]) -> None:
+    pr = await run_db(_bot2_get_shop_pricing)
+    disc_txt = f" (скидка -{pr['discount_pct']}%)" if pr["discount_pct"] > 0 else ""
+    text = (
+        f"🛒 <b>Магазин GDZgo</b>\n"
+        f"Аккаунт: <code>@{html_lib.escape(str(gdz_user['entry_tag']))}</code> • Баланс: <b>{int(gdz_user.get('vault_tokens') or 0)} 🪙</b>\n\n"
+        f"Выберите способ оплаты{disc_txt}:"
+    )
+    kb = {
+        "inline_keyboard": [
+            [{"text": "💎 Оплата GRAM (Gram Wallet / @wallet)", "callback_data": "bot_shop:gram"}],
+            [{"text": f"⭐ Premium 10 дн. — {pr['stars_10d']} Stars", "callback_data": "bot_buy:stars:prem10"}],
+            [{"text": f"👑 Premium 30 дн. — {pr['stars_30d']} Stars", "callback_data": "bot_buy:stars:prem30"}],
+            [{"text": f"🪙 Купить монеты за Stars ({pr['coins_per_star']:g} 🪙/⭐)", "callback_data": "bot_shop:stars_coins"}],
+            [{"text": "🎨 Фоны профиля за Stars", "callback_data": "bot_shop:stars_bgs"}],
+        ]
+    }
+    await tg_send_text(chat_id, text, reply_markup=kb)
+
+
+async def _bot2_send_gram_menu(chat_id: int, gdz_user: dict[str, Any]) -> None:
+    pr = await run_db(_bot2_get_shop_pricing)
+    disc_txt = f" (скидка -{pr['discount_pct']}%)" if pr["discount_pct"] > 0 else ""
+    sbx_txt = "\n🧪 <b>Режим Sandbox (тестовая оплата)</b>" if pr["is_sandbox"] else ""
+    text = (
+        f"💎 <b>Оплата в GRAM (TON)</b>{sbx_txt}\n"
+        f"Аккаунт: <code>@{html_lib.escape(str(gdz_user['entry_tag']))}</code>\n"
+        f"Курс: <b>1 GRAM ≈ {pr['gram_rub_rate']:g} ₽</b>{disc_txt}\n\n"
+        f"• <b>Gram Wallet</b> — сразу откроет приложение с готовым переводом (или перекинет на скачивание)\n"
+        f"• <b>Telegram @wallet</b> — откроет встроенный кошелёк Telegram с уже заполненной суммой"
+    )
+    kb = {
+        "inline_keyboard": [
+            [{"text": f"👑 Premium 10 дн. — {gram_str_from_nano(nano_from_gram(pr['gram_10d']))} GRAM (~{pr['rub_10d']:.2f} ₽)", "callback_data": "bot_buy:gram:prem10"}],
+            [{"text": f"👑 Premium 30 дн. — {gram_str_from_nano(nano_from_gram(pr['gram_30d']))} GRAM (~{pr['rub_30d']:.2f} ₽)", "callback_data": "bot_buy:gram:prem30"}],
+            [{"text": f"🪙 Монеты за GRAM ({pr['coins_per_rub']:g} 🪙/₽)", "callback_data": "bot_shop:gram_coins"}],
+            [{"text": "🎨 Фоны профиля за GRAM", "callback_data": "bot_shop:gram_bgs"}],
+            [{"text": "⬅️ Назад в магазин", "callback_data": "bot_shop:menu"}],
+        ]
+    }
+    await tg_send_text(chat_id, text, reply_markup=kb)
+
+
+async def _bot2_send_gram_invoice(chat_id: int, order: dict[str, Any]) -> None:
+    oid = int(order["order_uid"])
+    nano = int(order["amount_gram_nano"])
+    gram_txt = gram_str_from_nano(nano)
+    wallet = str(order["wallet_addr"]).strip()
+    memo = str(order["memo_tag"]).strip()
+    exp_rub = float(order.get("expected_rub") or 0.0)
+    is_sbx = bool(order.get("is_sandbox"))
+    item_title = _bot2_describe_gram_order(order)
+
+    q_w = urllib.parse.quote(wallet, safe="")
+    q_m = urllib.parse.quote(memo, safe="")
+    tk_url = f"https://app.tonkeeper.com/transfer/{q_w}?amount={nano}&text={q_m}"
+    if PUBLIC_URL.startswith("https://"):
+        gw_url = f"{PUBLIC_URL}/gram-open?w={q_w}&a={nano}&m={q_m}"
+        sig = sign_gram_order(oid)
+        walt_btn: dict[str, Any] = {"text": "👛 Оплатить через @wallet (Telegram)", "web_app": {"url": f"{PUBLIC_URL}/tg-wallet-pay?order_id={oid}&sig={sig}"}}
+    elif PUBLIC_URL.startswith("http://"):
+        gw_url = f"{PUBLIC_URL}/gram-open?w={q_w}&a={nano}&m={q_m}"
+        walt_btn = {"text": "👛 Оплатить через @wallet (Telegram)", "url": "https://t.me/wallet"}
+    else:
+        gw_url = GRAM_WALLET_DOWNLOAD_HUB
+        walt_btn = {"text": "👛 Оплатить через @wallet (Telegram)", "url": "https://t.me/wallet"}
+
+    rows: list[list[dict[str, Any]]] = [
+        [{"text": "📲 Оплатить в Gram Wallet", "url": gw_url}],
+        [walt_btn],
+        [{"text": "💎 Открыть Tonkeeper", "url": tk_url}],
+        [{"text": "🔍 Проверить оплату", "callback_data": f"gram_check:{oid}"}],
+    ]
+    if is_sbx:
+        rows.append([{"text": "🧪 Оплатить мгновенно (Sandbox)", "callback_data": f"gram_sbx:{oid}"}])
+    rows.append([{"text": "❌ Отменить заказ", "callback_data": f"gram_cancel:{oid}"}])
+
+    sbx_badge = " 🧪 [SANDBOX]" if is_sbx else ""
+    msg_text = (
+        f"💎 <b>Счёт на оплату в GRAM (TON){sbx_badge}</b>\n\n"
+        f"Товар: <b>{html_lib.escape(item_title)}</b>\n"
+        f"Точная сумма: <code>{gram_txt}</code> GRAM (~{exp_rub:.2f} ₽)\n"
+        f"Кошелёк: <code>{html_lib.escape(wallet)}</code>\n"
+        f"Комментарий (Memo): <code>{html_lib.escape(memo)}</code>\n\n"
+        f"• <b>Оплатить в Gram Wallet</b> — сразу откроет приложение с готовым переводом (или перекинет на скачивание).\n"
+        f"• <b>Оплатить через @wallet (Telegram)</b> — откроет встроенный кошелёк Telegram с заполненными полями!"
+    )
+    await tg_send_text(chat_id, msg_text, reply_markup={"inline_keyboard": rows})
 
 
 async def handle_telegram_update(update: dict[str, Any]) -> None:
@@ -2957,10 +3394,66 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
                         return "not_found", None, None
                     if (req_row.get("status_tag") or "").upper() != "PENDING":
                         return "already", req_row, None
+                    req_mode = (req_row.get("mode") or "AUTO").upper()
                     created_ms = int(req_row.get("created_ms") or 0)
                     if created_ms > 0 and (now_ms() - created_ms) > 600_000:
                         cur.execute("UPDATE banka_tg_auth_requests SET status_tag='EXPIRED' WHERE token=%s", (tok,))
                         return "expired", req_row, None
+                    if req_mode == "BIND":
+                        target_uid = int(req_row.get("gdz_user_id") or 0)
+                        cur.execute(f"SELECT {USER_SELECT_SQL} FROM banka_profiles_vault WHERE rec_uid=%s FOR UPDATE", (target_uid,))
+                        u_row = cur.fetchone()
+                        if not u_row:
+                            return "not_found", req_row, None
+                        cur.execute("UPDATE banka_profiles_vault SET tg_user_id=NULL WHERE tg_user_id=%s AND rec_uid<>%s", (cb_tg_uid, target_uid))
+                        cur.execute("UPDATE banka_profiles_vault SET tg_user_id=%s WHERE rec_uid=%s", (cb_tg_uid, target_uid))
+                        cur.execute(
+                            """
+                            UPDATE banka_tg_auth_requests
+                            SET status_tag='CONFIRMED', tg_user_id=%s, tg_username=%s,
+                                gdz_user_id=%s, gdz_login=%s, resolved_at=CURRENT_TIMESTAMP
+                            WHERE token=%s
+                            """,
+                            (cb_tg_uid, cb_tg_uname[:120], int(u_row["rec_uid"]), u_row["entry_tag"], tok),
+                        )
+                        cur.execute(
+                            "UPDATE banka_bot_users SET gdz_user_id=%s, gdz_login=%s, last_active_at=CURRENT_TIMESTAMP WHERE tg_user_id=%s",
+                            (u_row["rec_uid"], u_row["entry_tag"], cb_tg_uid),
+                        )
+                        return "ok_bind", req_row, u_row
+                    if req_mode == "LOGIN_PINNED":
+                        expected_tg = int(req_row.get("tg_user_id") or 0)
+                        target_uid = int(req_row.get("gdz_user_id") or 0)
+                        if expected_tg <= 0 or expected_tg != cb_tg_uid:
+                            return "wrong_tg", req_row, None
+                        cur.execute(f"SELECT {USER_SELECT_SQL} FROM banka_profiles_vault WHERE rec_uid=%s LIMIT 1", (target_uid,))
+                        u_row = cur.fetchone()
+                        if not u_row or int(u_row.get("tg_user_id") or 0) != cb_tg_uid:
+                            return "wrong_tg", req_row, None
+                        cur.execute(
+                            """
+                            UPDATE banka_tg_auth_requests
+                            SET status_tag='CONFIRMED', tg_user_id=%s, tg_username=%s,
+                                gdz_user_id=%s, gdz_login=%s, resolved_at=CURRENT_TIMESTAMP
+                            WHERE token=%s
+                            """,
+                            (cb_tg_uid, cb_tg_uname[:120], int(u_row["rec_uid"]), u_row["entry_tag"], tok),
+                        )
+                        cur.execute(
+                            "UPDATE banka_bot_users SET gdz_user_id=%s, gdz_login=%s, last_active_at=CURRENT_TIMESTAMP WHERE tg_user_id=%s",
+                            (u_row["rec_uid"], u_row["entry_tag"], cb_tg_uid),
+                        )
+                        queue_login_alert(
+                            conn,
+                            int(u_row["rec_uid"]),
+                            u_row["entry_tag"],
+                            "ВХОД",
+                            req_row.get("device_model") or "Устройство",
+                            req_row.get("source_app") or "MiniApp",
+                            cb_tg_uid,
+                        )
+                        return "ok", req_row, u_row
+
                     u_row, is_new = _find_or_create_miniapp_user_for_tg(conn, cb_from)
                     cur.execute(
                         """
@@ -2989,7 +3482,16 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
                     return "ok", req_row, u_row
 
             st_auth, req_row, u_row = await run_db(_confirm_auth)
-            if st_auth == "ok" and u_row:
+            if st_auth == "ok_bind" and u_row:
+                await tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "🔗 Аккаунт закреплён за Telegram!"})
+                if chat_id and msg_id:
+                    await tg_api("editMessageReplyMarkup", {"chat_id": chat_id, "message_id": msg_id, "reply_markup": {"inline_keyboard": []}})
+                if chat_id:
+                    await tg_send_text(
+                        int(chat_id),
+                        f"🔗 <b>Аккаунт @{html_lib.escape(u_row['entry_tag'])} закреплён за вашим Telegram!</b>\nТеперь вы можете входить в него в 1 клик без пароля.",
+                    )
+            elif st_auth == "ok" and u_row:
                 await tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "✅ Вход подтверждён!"})
                 if chat_id and msg_id:
                     await tg_api("editMessageReplyMarkup", {"chat_id": chat_id, "message_id": msg_id, "reply_markup": {"inline_keyboard": []}})
@@ -2998,6 +3500,8 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
                         int(chat_id),
                         f"✅ <b>Вход в аккаунт @{html_lib.escape(u_row['entry_tag'])} подтверждён!</b>\nВернитесь в приложение — авторизация завершится автоматически.",
                     )
+            elif st_auth == "wrong_tg":
+                await tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "⛔ Этот аккаунт закреплён за другим Telegram", "show_alert": True})
             elif st_auth == "expired":
                 await tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "⏰ Срок действия запроса истёк"})
             else:
@@ -3015,6 +3519,227 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
             if rejected and chat_id and msg_id:
                 await tg_api("editMessageReplyMarkup", {"chat_id": chat_id, "message_id": msg_id, "reply_markup": {"inline_keyboard": []}})
                 await tg_send_text(int(chat_id), "❌ <b>Запрос на вход в GDZgo отклонён.</b>")
+        elif data == "bot_shop:auto_tg":
+            def _auto_link(conn):
+                upsert_bot_user(conn, cb_from)
+                u_row, _ = _find_or_create_miniapp_user_for_tg(conn, cb_from)
+                with conn.cursor() as cur:
+                    cur.execute("UPDATE banka_bot_users SET gdz_user_id=%s, gdz_login=%s WHERE tg_user_id=%s", (u_row["rec_uid"], u_row["entry_tag"], cb_tg_uid))
+                return u_row
+            u_row = await run_db(_auto_link)
+            await tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": f"Профиль @{u_row['entry_tag']} подключён!"})
+            if chat_id:
+                await _bot2_send_shop_menu(int(chat_id), u_row)
+        elif data.startswith(("bot_shop:", "bot_buy:")):
+            await tg_api("answerCallbackQuery", {"callback_query_id": cb_id})
+            gdz_u = await run_db(lambda c: _bot2_get_linked_gdz_user(c, cb_tg_uid))
+            if not gdz_u:
+                if chat_id:
+                    await _bot2_send_need_link(int(chat_id))
+                return
+            cid_num = int(chat_id or cb_tg_uid)
+            if data == "bot_shop:menu":
+                BOT2_STATES.pop(cb_tg_uid, None)
+                await _bot2_send_shop_menu(cid_num, gdz_u)
+            elif data == "bot_shop:gram":
+                BOT2_STATES.pop(cb_tg_uid, None)
+                await _bot2_send_gram_menu(cid_num, gdz_u)
+            elif data == "bot_shop:stars_coins":
+                pr = await run_db(_bot2_get_shop_pricing)
+                kb = {"inline_keyboard": [
+                    [{"text": "🪙 50 монет", "callback_data": "bot_buy:stars:coins:50"}, {"text": "🪙 100 монет", "callback_data": "bot_buy:stars:coins:100"}],
+                    [{"text": "🪙 250 монет", "callback_data": "bot_buy:stars:coins:250"}, {"text": "🪙 500 монет", "callback_data": "bot_buy:stars:coins:500"}],
+                    [{"text": "✏️ Своё количество", "callback_data": "bot_shop:stars_coins_custom"}],
+                    [{"text": "⬅️ Назад", "callback_data": "bot_shop:menu"}],
+                ]}
+                await tg_send_text(cid_num, f"🪙 <b>Монеты за Stars</b> (1 ⭐ = {pr['coins_per_star']:g} 🪙):", reply_markup=kb)
+            elif data == "bot_shop:stars_coins_custom":
+                BOT2_STATES[cb_tg_uid] = {"step": "WAIT_COINS_STARS"}
+                await tg_send_text(cid_num, "✏️ Введите количество монет (числом):")
+            elif data == "bot_shop:stars_bgs":
+                def _load_sbgs(conn):
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT bg_uid, title_txt, price_stars FROM banka_shop_backgrounds WHERE COALESCE(price_stars,0)>0 ORDER BY bg_uid DESC LIMIT 20")
+                        return cur.fetchall()
+                bgs = await run_db(_load_sbgs)
+                if not bgs:
+                    await tg_send_text(cid_num, "🎨 Нет фонов за Stars.")
+                else:
+                    rows_kb = [[{"text": f"🎨 {b['title_txt']} — {int(b['price_stars'])} ⭐", "callback_data": f"bot_buy:stars:bg:{int(b['bg_uid'])}"}] for b in bgs]
+                    rows_kb.append([{"text": "⬅️ Назад", "callback_data": "bot_shop:menu"}])
+                    await tg_send_text(cid_num, "🎨 <b>Фоны профиля за Stars</b>:", reply_markup={"inline_keyboard": rows_kb})
+            elif data == "bot_shop:gram_coins":
+                pr = await run_db(_bot2_get_shop_pricing)
+                cpr = pr["coins_per_rub"]
+                rate = pr["gram_rub_rate"]
+                def _glbl(c):
+                    r = max(MIN_TEST_RUB, c / cpr)
+                    return f"🪙 {c} ({gram_str_from_nano(nano_from_gram(max(1e-9, r / rate)))} GRAM)"
+                kb = {"inline_keyboard": [
+                    [{"text": _glbl(50), "callback_data": "bot_buy:gram:coins:50"}, {"text": _glbl(100), "callback_data": "bot_buy:gram:coins:100"}],
+                    [{"text": _glbl(250), "callback_data": "bot_buy:gram:coins:250"}, {"text": _glbl(500), "callback_data": "bot_buy:gram:coins:500"}],
+                    [{"text": "✏️ Своё количество", "callback_data": "bot_shop:gram_coins_custom"}],
+                    [{"text": "⬅️ Назад", "callback_data": "bot_shop:gram"}],
+                ]}
+                await tg_send_text(cid_num, f"🪙 <b>Монеты за GRAM</b> ({cpr:g} 🪙 / ₽):", reply_markup=kb)
+            elif data == "bot_shop:gram_coins_custom":
+                BOT2_STATES[cb_tg_uid] = {"step": "WAIT_COINS_GRAM"}
+                await tg_send_text(cid_num, "✏️ Введите желаемое количество монет для оплаты в GRAM:")
+            elif data == "bot_shop:gram_bgs":
+                def _load_gbgs(conn):
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT bg_uid, title_txt, price_rub, discount_pct FROM banka_shop_backgrounds WHERE COALESCE(price_rub,0)>0 ORDER BY bg_uid DESC LIMIT 20")
+                        return cur.fetchall()
+                pr = await run_db(_bot2_get_shop_pricing)
+                bgs = await run_db(_load_gbgs)
+                if not bgs:
+                    await tg_send_text(cid_num, "🎨 Нет фонов за GRAM.")
+                else:
+                    rows_kb = []
+                    for b in bgs:
+                        rub = calc_discount_val(float(b["price_rub"]), int(b.get("discount_pct") or 0), MIN_TEST_RUB)
+                        g_txt = gram_str_from_nano(nano_from_gram(max(1e-9, rub / pr["gram_rub_rate"])))
+                        rows_kb.append([{"text": f"🎨 {b['title_txt']} — {g_txt} GRAM", "callback_data": f"bot_buy:gram:bg:{int(b['bg_uid'])}"}])
+                    rows_kb.append([{"text": "⬅️ Назад", "callback_data": "bot_shop:gram"}])
+                    await tg_send_text(cid_num, "🎨 <b>Фоны профиля за GRAM</b>:", reply_markup={"inline_keyboard": rows_kb})
+            elif data.startswith("bot_buy:stars:"):
+                sub = data[len("bot_buy:stars:"):]
+                if sub == "prem10":
+                    ord_r, err = await run_db(lambda c: _bot2_create_stars_order(c, gdz_u, cb_tg_uid, "PREMIUM_10"))
+                elif sub == "prem30":
+                    ord_r, err = await run_db(lambda c: _bot2_create_stars_order(c, gdz_u, cb_tg_uid, "PREMIUM_30"))
+                elif sub.startswith("coins:"):
+                    ord_r, err = await run_db(lambda c: _bot2_create_stars_order(c, gdz_u, cb_tg_uid, "COINS", coins_req=int(sub.split(":", 1)[1])))
+                elif sub.startswith("bg:"):
+                    ord_r, err = await run_db(lambda c: _bot2_create_stars_order(c, gdz_u, cb_tg_uid, "BACKGROUND", target_bg_id=int(sub.split(":", 1)[1])))
+                else:
+                    ord_r, err = None, "Неизвестный товар"
+                if err or not ord_r:
+                    await tg_send_text(cid_num, f"⚠️ {html_lib.escape(err or 'Ошибка создания заказа')}")
+                else:
+                    await tg_send_stars_invoice(cid_num, ord_r)
+            elif data.startswith("bot_buy:gram:"):
+                sub = data[len("bot_buy:gram:"):]
+                if sub == "prem10":
+                    ord_r, err = await run_db(lambda c: _bot2_create_gram_order(c, gdz_u, "PREMIUM", plan_days=10))
+                elif sub == "prem30":
+                    ord_r, err = await run_db(lambda c: _bot2_create_gram_order(c, gdz_u, "PREMIUM", plan_days=30))
+                elif sub.startswith("coins:"):
+                    ord_r, err = await run_db(lambda c: _bot2_create_gram_order(c, gdz_u, "COINS", coins_amount=int(sub.split(":", 1)[1])))
+                elif sub.startswith("bg:"):
+                    ord_r, err = await run_db(lambda c: _bot2_create_gram_order(c, gdz_u, "BACKGROUND", target_bg_id=int(sub.split(":", 1)[1])))
+                else:
+                    ord_r, err = None, "Неизвестный товар"
+                if err or not ord_r:
+                    await tg_send_text(cid_num, f"⚠️ {html_lib.escape(err or 'Ошибка создания заказа')}")
+                else:
+                    await _bot2_send_gram_invoice(cid_num, ord_r)
+        elif data.startswith("gram_check:"):
+            try:
+                oid = int(data.split(":", 1)[1].strip())
+            except Exception:
+                oid = 0
+            gdz_u = await run_db(lambda c: _bot2_get_linked_gdz_user(c, cb_tg_uid))
+            if not gdz_u or oid <= 0:
+                await tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Заказ не найден", "show_alert": True})
+                return
+
+            def _load_o(conn):
+                with conn.cursor() as cur:
+                    cur.execute("SELECT o.*, COALESCE(b.title_txt,'') AS bg_title FROM banka_crypto_orders o LEFT JOIN banka_shop_backgrounds b ON b.bg_uid=o.target_bg_id WHERE o.order_uid=%s AND o.buyer_uid=%s", (oid, int(gdz_u["rec_uid"])))
+                    return cur.fetchone()
+
+            ord_row = await run_db(_load_o)
+            if not ord_row:
+                await tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Заказ не найден", "show_alert": True})
+                return
+            if (ord_row.get("status_tag") or "").upper() == "PAID":
+                await tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "✅ Уже оплачено!"})
+                return
+            if bool(ord_row.get("is_sandbox")):
+                def _lsbx(conn):
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT event_json FROM banka_ton_sandbox_txs WHERE status_tag='ok' ORDER BY tx_uid DESC LIMIT 50")
+                        out = []
+                        for sr in cur.fetchall():
+                            out.extend(_parse_tonapi_events_json(sr["event_json"], str(ord_row["wallet_addr"])))
+                        return out
+                txs = await run_db(_lsbx)
+            else:
+                txs = await _fetch_ton_incoming_txs(str(ord_row["wallet_addr"]), str(ord_row.get("user_tx_hash") or ""))
+            matched = _match_crypto_order_tx(ord_row, txs)
+            if not matched:
+                await tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Платёж пока не найден в TON. Попробуйте через 10–15 сек.", "show_alert": True})
+                return
+            res, err = await run_db(lambda c: fulfill_crypto_order_sync(c, oid, matched["txHash"], matched.get("senderAddress") or ""))
+            if err:
+                await tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": err[:180], "show_alert": True})
+                return
+            await tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "✅ Оплата GRAM подтверждена!"})
+            if chat_id:
+                if msg_id:
+                    await tg_api("editMessageReplyMarkup", {"chat_id": chat_id, "message_id": msg_id, "reply_markup": {"inline_keyboard": []}})
+                await tg_send_text(int(chat_id), f"✅ <b>Оплата GRAM подтверждена!</b>\n{html_lib.escape(_bot2_describe_gram_order(ord_row))}\nАккаунт: <code>@{html_lib.escape(str(gdz_u['entry_tag']))}</code>", reply_markup=_miniapp_keyboard())
+        elif data.startswith("gram_sbx:"):
+            try:
+                oid = int(data.split(":", 1)[1].strip())
+            except Exception:
+                oid = 0
+            gdz_u = await run_db(lambda c: _bot2_get_linked_gdz_user(c, cb_tg_uid))
+            if not gdz_u or oid <= 0:
+                await tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Заказ не найден", "show_alert": True})
+                return
+
+            def _sbx_bot(conn):
+                with conn.cursor() as cur:
+                    cur.execute("SELECT payment_sandbox_flag FROM banka_system_config WHERE cfg_uid=1")
+                    cfg = cur.fetchone() or {}
+                    if not bool(cfg.get("payment_sandbox_flag")):
+                        return None, "Режим Sandbox выключен"
+                    cur.execute("SELECT o.*, COALESCE(b.title_txt,'') AS bg_title FROM banka_crypto_orders o LEFT JOIN banka_shop_backgrounds b ON b.bg_uid=o.target_bg_id WHERE o.order_uid=%s AND o.buyer_uid=%s FOR UPDATE", (oid, int(gdz_u["rec_uid"])))
+                    ord_row = cur.fetchone()
+                    if not ord_row or not bool(ord_row.get("is_sandbox")):
+                        return None, "Sandbox-заказ не найден"
+                    if (ord_row.get("status_tag") or "").upper() == "PAID":
+                        return {"ord": ord_row}, None
+                    ev_id = "sbx_" + secrets.token_hex(16)
+                    ts_sec = int(time.time())
+                    rcpt_raw = normalize_ton_addr_raw(ord_row["wallet_addr"]) or str(ord_row["wallet_addr"])
+                    nano = int(ord_row["amount_gram_nano"])
+                    memo = str(ord_row.get("memo_tag") or "").strip()
+                    ev_json = json.dumps({"events": [{"event_id": ev_id, "timestamp": ts_sec, "in_progress": False, "actions": [{"type": "TonTransfer", "status": "ok", "TonTransfer": {"sender": {"address": SANDBOX_SENDER_ADDR}, "recipient": {"address": rcpt_raw}, "amount": str(nano), "comment": memo}}]}]}, ensure_ascii=False)
+                    cur.execute("INSERT INTO banka_ton_sandbox_txs (event_id, recipient_addr, sender_addr, amount_nano, comment_txt, status_tag, event_json, created_sec) VALUES (%s,%s,%s,%s,%s,'ok',%s,%s)", (ev_id, rcpt_raw, SANDBOX_SENDER_ADDR, nano, memo, ev_json, ts_sec))
+                r_f, err_f = fulfill_crypto_order_sync(conn, oid, ev_id, SANDBOX_SENDER_ADDR)
+                if err_f:
+                    return None, err_f
+                return {"ord": ord_row}, None
+
+            res_s, err_s = await run_db(_sbx_bot)
+            if err_s:
+                await tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": err_s[:180], "show_alert": True})
+                return
+            await tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "✅ Sandbox-оплата выполнена!"})
+            if chat_id:
+                if msg_id:
+                    await tg_api("editMessageReplyMarkup", {"chat_id": chat_id, "message_id": msg_id, "reply_markup": {"inline_keyboard": []}})
+                await tg_send_text(int(chat_id), f"✅ <b>Sandbox-оплата GRAM выполнена!</b>\n{html_lib.escape(_bot2_describe_gram_order(res_s['ord']))}\nАккаунт: <code>@{html_lib.escape(str(gdz_u['entry_tag']))}</code>", reply_markup=_miniapp_keyboard())
+        elif data.startswith("gram_cancel:"):
+            try:
+                oid = int(data.split(":", 1)[1].strip())
+            except Exception:
+                oid = 0
+            gdz_u = await run_db(lambda c: _bot2_get_linked_gdz_user(c, cb_tg_uid))
+            def _cancel_gram(conn):
+                if not gdz_u or oid <= 0:
+                    return False
+                with conn.cursor() as cur:
+                    cur.execute("UPDATE banka_crypto_orders SET status_tag='CANCELLED' WHERE order_uid=%s AND buyer_uid=%s AND status_tag='PENDING' RETURNING order_uid", (oid, int(gdz_u["rec_uid"])))
+                    return cur.fetchone() is not None
+            cancelled = await run_db(_cancel_gram)
+            await tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Заказ отменён" if cancelled else "Нельзя отменить"})
+            if cancelled and chat_id and msg_id:
+                await tg_api("deleteMessage", {"chat_id": chat_id, "message_id": msg_id})
+                await tg_send_text(int(chat_id), "❌ Заказ GRAM отменён.")
         else:
             await tg_api("answerCallbackQuery", {"callback_query_id": cb_id})
         return
@@ -3069,6 +3794,8 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
                         if created_ms > 0 and (now_ms() - created_ms) > 600_000:
                             cur.execute("UPDATE banka_tg_auth_requests SET status_tag='EXPIRED' WHERE token=%s", (tok,))
                             r["status_tag"] = "EXPIRED"
+                        else:
+                            cur.execute("UPDATE banka_tg_auth_requests SET push_sent=TRUE WHERE token=%s", (tok,))
                     return r
 
             req_row = await run_db(_load_auth)
@@ -3076,27 +3803,10 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
                 await tg_send_text(chat_id, "❌ Запрос на вход не найден или устарел.")
             elif (req_row.get("status_tag") or "").upper() != "PENDING":
                 await tg_send_text(chat_id, f"ℹ️ Запрос уже обработан ({html_lib.escape(str(req_row.get('status_tag')))}).")
+            elif (req_row.get("mode") or "AUTO").upper() == "LOGIN_PINNED" and int(req_row.get("tg_user_id") or 0) > 0 and int(req_row.get("tg_user_id") or 0) != tg_uid:
+                await tg_send_text(chat_id, "⛔ Этот аккаунт закреплён за другим Telegram-профилем. Подтвердить вход может только владелец.")
             else:
-                dev = html_lib.escape(req_row.get("device_model") or "Устройство")
-                src = html_lib.escape(req_row.get("source_app") or "GDZgo")
-                c1 = html_lib.escape(str(req_row.get("code1") or ""))
-                c2 = html_lib.escape(str(req_row.get("code2") or ""))
-                kb = {
-                    "inline_keyboard": [
-                        [{"text": f"✅ Подтвердить вход ({c2})", "callback_data": f"tgauth_ok:{tok}"}],
-                        [{"text": "❌ Отклонить", "callback_data": f"tgauth_no:{tok}"}],
-                    ]
-                }
-                await tg_send_text(
-                    chat_id,
-                    (
-                        "🔐 <b>Подтверждение входа в GDZgo</b>\n\n"
-                        f"📱 Устройство: <b>{dev}</b> ({src})\n"
-                        f"🔢 Код проверки (сверьте с экраном): <code>{c1}</code>\n\n"
-                        "Если коды совпадают и это вы, нажмите кнопку ниже:"
-                    ),
-                    reply_markup=kb,
-                )
+                await _send_bot2_tg_auth_prompt(chat_id, req_row)
             return
 
         if arg.startswith("pay_"):
@@ -3124,12 +3834,26 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
             "Открывай приложение прямо в Telegram (Mini App):\n"
             "• Каталог материалов, фото и PDF с масштабированием\n"
             "• Умный ИИ-репетитор (Формулы, Python-чертежи, Атлас, Русский)\n"
-            "• Мессенджер, классовые чаты и Telegram Stars\n\n"
+            "• Мессенджер, классовые чаты, Telegram Stars и оплата GRAM\n\n"
             "Команды:\n"
-            "<code>/link логин пароль</code> — привязать свой аккаунт из Android-версии\n"
+            "<code>/shop</code> — магазин (Stars, GRAM Wallet, @wallet)\n"
+            "<code>/gram</code> — оплата в GRAM (Gram Wallet и @wallet)\n"
+            "<code>/link логин пароль</code> — закрепить аккаунт за Telegram для входа без пароля\n"
+            "<code>/unlink</code> — открепить аккаунт от Telegram\n"
             "<code>/pay КОД</code> — оплатить заказ Telegram Stars"
         )
         await tg_send_text(chat_id, welcome, reply_markup=_miniapp_keyboard())
+        return
+
+    if text.startswith("/shop") or text.startswith("/gram"):
+        BOT2_STATES.pop(tg_uid, None)
+        gdz_u = await run_db(lambda c: _bot2_get_linked_gdz_user(c, tg_uid))
+        if not gdz_u:
+            await _bot2_send_need_link(chat_id)
+        elif text.startswith("/gram"):
+            await _bot2_send_gram_menu(chat_id, gdz_u)
+        else:
+            await _bot2_send_shop_menu(chat_id, gdz_u)
         return
 
     if text.startswith("/link"):
@@ -3137,7 +3861,7 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
         if len(tokens) < 3:
             await tg_send_text(chat_id, "Использование: <code>/link ваш_логин ваш_пароль</code>")
             return
-        login_in, pass_in = tokens[1].strip(), tokens[2].strip()
+        login_in, pass_in = tokens[1].strip().lstrip("@"), tokens[2].strip()
 
         def _link(conn):
             with conn.cursor() as cur:
@@ -3145,15 +3869,25 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
                 u = cur.fetchone()
                 if not u or not verify_password(pass_in, u["cipher_key"]):
                     return None
+                cur.execute("UPDATE banka_profiles_vault SET tg_user_id=NULL WHERE tg_user_id=%s AND rec_uid<>%s", (tg_uid, u["rec_uid"]))
                 cur.execute("UPDATE banka_profiles_vault SET tg_user_id=%s WHERE rec_uid=%s", (tg_uid, u["rec_uid"]))
                 cur.execute("UPDATE banka_bot_users SET gdz_user_id=%s, gdz_login=%s WHERE tg_user_id=%s", (u["rec_uid"], u["entry_tag"], tg_uid))
                 return u
 
         linked = await run_db(_link)
         if linked:
-            await tg_send_text(chat_id, f"✅ Аккаунт <b>@{html_lib.escape(linked['entry_tag'])}</b> ({html_lib.escape(linked['title_first'])} {html_lib.escape(linked['title_last'])}) привязан к вашему Telegram!", reply_markup=_miniapp_keyboard())
+            await tg_send_text(chat_id, f"✅ Аккаунт <b>@{html_lib.escape(linked['entry_tag'])}</b> ({html_lib.escape(linked['title_first'])} {html_lib.escape(linked['title_last'])}) закреплён за вашим Telegram! Теперь в него можно входить без пароля.", reply_markup=_miniapp_keyboard())
         else:
             await tg_send_text(chat_id, "❌ Неверный логин или пароль аккаунта GDZgo.")
+        return
+
+    if text.startswith("/unlink"):
+        def _unlink(conn):
+            with conn.cursor() as cur:
+                cur.execute("UPDATE banka_profiles_vault SET tg_user_id=NULL WHERE tg_user_id=%s", (tg_uid,))
+                cur.execute("UPDATE banka_bot_users SET gdz_user_id=0, gdz_login='' WHERE tg_user_id=%s", (tg_uid,))
+        await run_db(_unlink)
+        await tg_send_text(chat_id, "🔓 Закрепление аккаунта GDZgo за вашим Telegram снято.", reply_markup=_miniapp_keyboard())
         return
 
     if text.startswith("/pay"):
@@ -3175,7 +3909,36 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
             await tg_send_stars_invoice(chat_id, ord_row)
         return
 
-    reply = "Нажми кнопку ниже, чтобы открыть GDZgo Mini App, или отправь <code>/link логин пароль</code> для привязки существующего профиля."
+    st = BOT2_STATES.get(tg_uid)
+    if st and st.get("step") in ("WAIT_COINS_STARS", "WAIT_COINS_GRAM"):
+        try:
+            amt = int(text)
+            if amt < 1 or amt > 1_000_000:
+                raise ValueError
+        except Exception:
+            await tg_send_text(chat_id, "⚠️ Введите целое положительное число от 1 до 1 000 000:")
+            return
+        step = st["step"]
+        BOT2_STATES.pop(tg_uid, None)
+        gdz_u = await run_db(lambda c: _bot2_get_linked_gdz_user(c, tg_uid))
+        if not gdz_u:
+            await _bot2_send_need_link(chat_id)
+            return
+        if step == "WAIT_COINS_GRAM":
+            ord_r, err = await run_db(lambda c: _bot2_create_gram_order(c, gdz_u, "COINS", coins_amount=amt))
+            if err or not ord_r:
+                await tg_send_text(chat_id, f"⚠️ {html_lib.escape(err or 'Ошибка')}")
+            else:
+                await _bot2_send_gram_invoice(chat_id, ord_r)
+        else:
+            ord_r, err = await run_db(lambda c: _bot2_create_stars_order(c, gdz_u, tg_uid, "COINS", coins_req=amt))
+            if err or not ord_r:
+                await tg_send_text(chat_id, f"⚠️ {html_lib.escape(err or 'Ошибка')}")
+            else:
+                await tg_send_stars_invoice(chat_id, ord_r)
+        return
+
+    reply = "Нажмите кнопку ниже, чтобы открыть GDZgo Mini App или магазин (GRAM / @wallet / Stars), либо отправьте <code>/link логин пароль</code>."
     await tg_send_text(chat_id, reply, reply_markup=_miniapp_keyboard())
 
 
@@ -3479,13 +4242,58 @@ async def get_web_admin_session(request: web.Request) -> Optional[dict[str, Any]
     }
 
 
+async def _send_bot2_tg_auth_prompt(chat_id: int, req_row: dict[str, Any]) -> dict[str, Any]:
+    tok = str(req_row.get("token") or "").strip()
+    mode = (req_row.get("mode") or "AUTO").upper()
+    dev = html_lib.escape(req_row.get("device_model") or "Устройство")
+    src = html_lib.escape(req_row.get("source_app") or "GDZgo")
+    c1 = html_lib.escape(str(req_row.get("code1") or ""))
+    c2 = html_lib.escape(str(req_row.get("code2") or ""))
+    gdz_login = html_lib.escape(str(req_row.get("gdz_login") or "").lstrip("@"))
+    if mode == "BIND":
+        header = "🔗 <b>Закрепление аккаунта GDZgo за Telegram</b>"
+        acc_line = f"👤 Аккаунт: <b>@{gdz_login}</b>\n" if gdz_login else ""
+        btn_txt = f"🔗 Закрепить @{gdz_login} ({c2})" if gdz_login else f"🔗 Закрепить аккаунт ({c2})"
+        desc = "Нажмите кнопку ниже, чтобы закрепить этот аккаунт за вашим Telegram для входа по 1 кнопке без пароля:"
+    elif mode == "LOGIN_PINNED":
+        header = "⚡ <b>Вход в закреплённый аккаунт (без пароля)</b>"
+        acc_line = f"👤 Аккаунт: <b>@{gdz_login}</b>\n" if gdz_login else ""
+        btn_txt = f"✅ Войти в @{gdz_login} ({c2})" if gdz_login else f"✅ Подтвердить вход ({c2})"
+        desc = "Если это вы входите без пароля, нажмите кнопку ниже для мгновенного входа:"
+    else:
+        header = "🔐 <b>Подтверждение входа в GDZgo</b>"
+        acc_line = ""
+        btn_txt = f"✅ Подтвердить вход ({c2})"
+        desc = "Если коды совпадают и это вы, нажмите кнопку ниже:"
+    kb = {
+        "inline_keyboard": [
+            [{"text": btn_txt, "callback_data": f"tgauth_ok:{tok}"}],
+            [{"text": "❌ Отклонить", "callback_data": f"tgauth_no:{tok}"}],
+        ]
+    }
+    return await tg_send_text(
+        chat_id,
+        (
+            f"{header}\n\n"
+            f"{acc_line}"
+            f"📱 Устройство: <b>{dev}</b> ({src})\n"
+            f"🔢 Код проверки (сверьте с экраном): <code>{c1}</code>\n\n"
+            f"{desc}"
+        ),
+        reply_markup=kb,
+    )
+
+
 def _find_or_create_miniapp_user_for_tg(conn: psycopg.Connection, tg_user: dict[str, Any]) -> tuple[dict[str, Any], bool]:
     tg_uid = int(tg_user.get("id") or 0)
     uname = (tg_user.get("username") or "").strip()
     fname = (tg_user.get("first_name") or "").strip() or "Ученик"
     lname = (tg_user.get("last_name") or "").strip() or "GDZgo"
     with conn.cursor() as cur:
-        cur.execute(f"SELECT {USER_SELECT_SQL} FROM banka_profiles_vault WHERE tg_user_id=%s ORDER BY rec_uid ASC LIMIT 1", (tg_uid,))
+        cur.execute(
+            f"SELECT {USER_SELECT_SQL} FROM banka_profiles_vault WHERE tg_user_id=%s ORDER BY CASE WHEN LOWER(entry_tag) LIKE 'tg\\_%' THEN 1 ELSE 0 END ASC, rec_uid ASC LIMIT 1",
+            (tg_uid,),
+        )
         existing = cur.fetchone()
         if existing:
             return existing, False
@@ -3534,7 +4342,28 @@ async def login_alerts_worker() -> None:
     while True:
         try:
             def _claim(conn):
+                ts_now = now_ms()
                 with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT req_uid, token, code1, code2, mode, device_model, source_app, tg_user_id, gdz_user_id, gdz_login
+                        FROM banka_tg_auth_requests
+                        WHERE status_tag = 'PENDING'
+                          AND mode IN ('LOGIN_PINNED', 'BIND')
+                          AND COALESCE(push_sent, FALSE) = FALSE
+                          AND COALESCE(tg_user_id, 0) > 0
+                          AND (%s - created_ms) <= 600000
+                        ORDER BY req_uid ASC
+                        LIMIT 10
+                        FOR UPDATE SKIP LOCKED
+                        """,
+                        (ts_now,),
+                    )
+                    prompts = cur.fetchall()
+                    if prompts:
+                        pids = [int(r["req_uid"]) for r in prompts]
+                        cur.execute("UPDATE banka_tg_auth_requests SET push_sent=TRUE WHERE req_uid = ANY(%s)", (pids,))
+
                     cur.execute(
                         """
                         SELECT alert_uid, user_uid, tg_user_id, user_login, event_kind, device_model, source_app, event_time_msk
@@ -3546,13 +4375,17 @@ async def login_alerts_worker() -> None:
                         """
                     )
                     rows = cur.fetchall()
-                    if not rows:
-                        return []
-                    ids = [int(r["alert_uid"]) for r in rows]
-                    cur.execute("UPDATE banka_tg_login_alerts SET status_tag='SENDING' WHERE alert_uid = ANY(%s)", (ids,))
-                    return rows
+                    if rows:
+                        ids = [int(r["alert_uid"]) for r in rows]
+                        cur.execute("UPDATE banka_tg_login_alerts SET status_tag='SENDING' WHERE alert_uid = ANY(%s)", (ids,))
+                    return prompts, rows
 
-            pending = await run_db(_claim)
+            pending_prompts, pending = await run_db(_claim)
+            for req in pending_prompts:
+                try:
+                    await _send_bot2_tg_auth_prompt(int(req["tg_user_id"]), req)
+                except Exception:
+                    pass
             for al in pending:
                 aid = int(al["alert_uid"])
                 tg_id = int(al["tg_user_id"])
@@ -3583,7 +4416,7 @@ async def login_alerts_worker() -> None:
             raise
         except Exception as e:
             log.warning("login_alerts_worker error: %s", e)
-        await asyncio.sleep(4)
+        await asyncio.sleep(3)
 
 
 # ---------- AiPromptRouter Python Port (Exact 4-Domain + Blind Photo Routing) ----------
@@ -3720,28 +4553,36 @@ async def api_bootstrap(request: web.Request) -> web.Response:
 
     tg_info = verify_telegram_init_data(init_data)
     cur_user = await get_current_miniapp_user(request)
-    dev_str = parse_device_from_request(request, str(dev_info.get("model") or ""))
 
     def _work(conn):
         with conn.cursor() as cur:
             cur.execute("SELECT * FROM banka_system_config WHERE cfg_uid=1")
             cfg_row = cur.fetchone() or {}
-        u_row = None
+        tg_pinned_hint = None
         if tg_info and tg_info.get("user"):
             tg_user = tg_info["user"]
             upsert_bot_user(conn, tg_user)
-            u_row, is_new_tg = _find_or_create_miniapp_user_for_tg(conn, tg_user)
-            if not cur_user and u_row:
-                queue_login_alert(
-                    conn,
-                    int(u_row["rec_uid"]),
-                    u_row.get("entry_tag") or "",
-                    "РЕГИСТРАЦИЯ" if is_new_tg else "ВХОД",
-                    dev_str,
-                    "MiniApp",
-                    int(tg_user.get("id") or 0),
-                )
-        elif cur_user:
+            tg_uid_val = int(tg_user.get("id") or 0)
+            if tg_uid_val > 0 and not cur_user:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT rec_uid, entry_tag, title_first, title_last
+                        FROM banka_profiles_vault
+                        WHERE tg_user_id=%s
+                        ORDER BY CASE WHEN LOWER(entry_tag) LIKE 'tg\\_%' THEN 1 ELSE 0 END ASC, rec_uid ASC
+                        LIMIT 1
+                        """,
+                        (tg_uid_val,),
+                    )
+                    pinned = cur.fetchone()
+                    if pinned:
+                        tg_pinned_hint = {
+                            "login": pinned["entry_tag"],
+                            "fullName": f"{pinned.get('title_first') or ''} {pinned.get('title_last') or ''}".strip() or pinned["entry_tag"],
+                        }
+        u_row = None
+        if cur_user:
             with conn.cursor() as cur:
                 cur.execute(f"SELECT {USER_SELECT_SQL} FROM banka_profiles_vault WHERE rec_uid=%s", (cur_user["id"],))
                 u_row = cur.fetchone()
@@ -3802,12 +4643,17 @@ async def api_bootstrap(request: web.Request) -> web.Response:
                         "bgTitle": co.get("bg_title") or "",
                         "starsAmount": int(co.get("stars_amount") or 0),
                     }
-        return cfg_row, u_row, notices, unseen_notice_count, celebrate_order
+        return cfg_row, u_row, notices, unseen_notice_count, celebrate_order, tg_pinned_hint
 
-    cfg_row, u_row, notices, unseen_notice_count, celebrate_order = await run_db(_work)
+    cfg_row, u_row, notices, unseen_notice_count, celebrate_order, tg_pinned_hint = await run_db(_work)
     settings_obj = serialize_settings(cfg_row)
     if not u_row:
-        return web.json_response({"authenticated": False, "settings": settings_obj, "tgReady": bool(tg_info)})
+        return web.json_response({
+            "authenticated": False,
+            "settings": settings_obj,
+            "tgReady": bool(tg_info),
+            "tgPinnedHint": tg_pinned_hint,
+        })
 
     u_ser = serialize_user(u_row, viewer_is_admin=(u_row.get("rank_badge") or "").upper() == "ADMIN", viewer_is_self=True)
     tok = sign_miniapp_token(u_ser["id"], u_ser.get("tgUserId") or 0)
@@ -3841,13 +4687,7 @@ async def api_miniapp_login(request: web.Request) -> web.Response:
             if not u or not verify_password(pwd_str, u["cipher_key"]):
                 return None, {}
             if tg_info and tg_info.get("user"):
-                tg_uid = int(tg_info["user"].get("id") or 0)
-                if tg_uid > 0:
-                    upsert_bot_user(conn, tg_info["user"])
-                    cur.execute("UPDATE banka_profiles_vault SET tg_user_id=%s WHERE rec_uid=%s", (tg_uid, u["rec_uid"]))
-                    cur.execute("UPDATE banka_bot_users SET gdz_user_id=%s, gdz_login=%s WHERE tg_user_id=%s", (u["rec_uid"], u["entry_tag"], tg_uid))
-                    cur.execute(f"SELECT {USER_SELECT_SQL} FROM banka_profiles_vault WHERE rec_uid=%s", (u["rec_uid"],))
-                    u = cur.fetchone()
+                upsert_bot_user(conn, tg_info["user"])
             queue_login_alert(conn, int(u["rec_uid"]), u["entry_tag"], "ВХОД", dev_str, "MiniApp")
             cur.execute("SELECT * FROM banka_system_config WHERE cfg_uid=1")
             cfg = cur.fetchone() or {}
@@ -3889,23 +4729,19 @@ async def api_miniapp_register(request: web.Request) -> web.Response:
                 rr = cur.fetchone()
                 if rr:
                     ref_by = int(rr["rec_uid"])
-            tg_uid = int(tg_info["user"].get("id") or 0) if (tg_info and tg_info.get("user")) else None
             if tg_info and tg_info.get("user"):
                 upsert_bot_user(conn, tg_info["user"])
             cur.execute(
                 f"""
                 INSERT INTO banka_profiles_vault (
                     entry_tag, cipher_key, title_first, title_last, cohort_code, rank_badge,
-                    guard_code, referral_code, referred_by_uid, referred_at, tg_user_id, online_flag, last_seen_at
-                ) VALUES (%s,%s,%s,%s,%s,'STUDENT',%s,%s,%s, CASE WHEN %s IS NOT NULL THEN CURRENT_TIMESTAMP ELSE NULL END, %s, TRUE, CURRENT_TIMESTAMP)
+                    guard_code, referral_code, referred_by_uid, referred_at, online_flag, last_seen_at
+                ) VALUES (%s,%s,%s,%s,%s,'STUDENT',%s,%s,%s, CASE WHEN %s IS NOT NULL THEN CURRENT_TIMESTAMP ELSE NULL END, TRUE, CURRENT_TIMESTAMP)
                 RETURNING {USER_SELECT_SQL}
                 """,
-                (login_str, hash_password_pbkdf2(pwd_str), first[:80], last[:80], sclass[:40], random_guard_code(), random_referral_code(), ref_by, ref_by, tg_uid),
+                (login_str, hash_password_pbkdf2(pwd_str), first[:80], last[:80], sclass[:40], random_guard_code(), random_referral_code(), ref_by, ref_by),
             )
             u_row = cur.fetchone()
-            if tg_uid:
-                cur.execute("UPDATE banka_bot_users SET gdz_user_id=%s, gdz_login=%s WHERE tg_user_id=%s", (u_row["rec_uid"], login_str, tg_uid))
-                queue_login_alert(conn, int(u_row["rec_uid"]), login_str, "РЕГИСТРАЦИЯ", dev_str, "MiniApp", tg_uid)
             cur.execute("SELECT * FROM banka_system_config WHERE cfg_uid=1")
             cfg = cur.fetchone() or {}
             return (u_row, cfg), None
@@ -3921,13 +4757,57 @@ async def api_miniapp_register(request: web.Request) -> web.Response:
     return resp
 
 
+async def api_miniapp_logout(request: web.Request) -> web.Response:
+    resp = web.json_response({"ok": True})
+    resp.del_cookie("gdz_ma_token", path="/")
+    return resp
+
+
+async def api_tg_unbind(request: web.Request) -> web.Response:
+    cur_user = await get_current_miniapp_user(request)
+    if not cur_user:
+        return web.json_response({"error": "Unauthorized"}, status=401)
+    uid = int(cur_user["id"])
+
+    def _work(conn):
+        with conn.cursor() as cur:
+            cur.execute("SELECT tg_user_id FROM banka_profiles_vault WHERE rec_uid=%s", (uid,))
+            row = cur.fetchone()
+            old_tg = int((row or {}).get("tg_user_id") or 0)
+            cur.execute("UPDATE banka_profiles_vault SET tg_user_id=NULL WHERE rec_uid=%s", (uid,))
+            if old_tg > 0:
+                cur.execute(
+                    "UPDATE banka_bot_users SET gdz_user_id=0, gdz_login='' WHERE tg_user_id=%s AND COALESCE(gdz_user_id,0)=%s",
+                    (old_tg, uid),
+                )
+            cur.execute(f"SELECT {USER_SELECT_SQL} FROM banka_profiles_vault WHERE rec_uid=%s", (uid,))
+            return cur.fetchone()
+
+    u_row = await run_db(_work)
+    u_ser = serialize_user(u_row, viewer_is_admin=(u_row.get("rank_badge") or "").upper() == "ADMIN", viewer_is_self=True)
+    return web.json_response({"ok": True, "user": u_ser})
+
+
 async def api_tg_auth_start(request: web.Request) -> web.Response:
     try:
         body = await request.json()
     except Exception:
         body = {}
+    req_mode = (body.get("mode") or "AUTO").strip().upper()
+    if req_mode not in ("AUTO", "LOGIN_PINNED", "BIND"):
+        req_mode = "AUTO"
+    login_hint = (body.get("login") or "").strip().lstrip("@")
+    init_data = (body.get("initData") or "").strip()
+    tg_info = verify_telegram_init_data(init_data)
     dev_str = parse_device_from_request(request, str(body.get("deviceModel") or ""))
     src_app = (body.get("sourceApp") or "MiniApp")[:20]
+
+    cur_user = None
+    if req_mode == "BIND":
+        cur_user = await get_current_miniapp_user(request)
+        if not cur_user:
+            return web.json_response({"error": "Требуется авторизация"}, status=401)
+
     token = secrets.token_hex(12)
     matching_code = str(100_000 + secrets.randbelow(900_000))
     ms_now = now_ms()
@@ -3936,25 +4816,74 @@ async def api_tg_auth_start(request: web.Request) -> web.Response:
         with conn.cursor() as cur:
             cur.execute("SELECT stars_bot_username FROM banka_system_config WHERE cfg_uid=1")
             cfg = cur.fetchone() or {}
+            target_tg_uid = 0
+            target_gdz_uid = 0
+            target_gdz_login = ""
+
+            if req_mode == "BIND" and cur_user:
+                target_gdz_uid = int(cur_user["id"])
+                target_gdz_login = str(cur_user["login"] or "")
+                if tg_info and tg_info.get("user"):
+                    target_tg_uid = int(tg_info["user"].get("id") or 0)
+            elif req_mode == "LOGIN_PINNED":
+                u_pin = None
+                if login_hint:
+                    cur.execute(
+                        "SELECT rec_uid, entry_tag, COALESCE(tg_user_id,0) AS tg_user_id FROM banka_profiles_vault WHERE LOWER(entry_tag)=LOWER(%s) OR LOWER(chat_username)=LOWER(%s) LIMIT 1",
+                        (login_hint, login_hint),
+                    )
+                    u_pin = cur.fetchone()
+                    if not u_pin:
+                        return None, f"Аккаунт @{login_hint} не найден"
+                    if int(u_pin.get("tg_user_id") or 0) <= 0:
+                        return None, f"К аккаунту @{u_pin['entry_tag']} не закреплён Telegram. Войдите по паролю и закрепите его в настройках."
+                elif tg_info and tg_info.get("user"):
+                    tg_uid_val = int(tg_info["user"].get("id") or 0)
+                    if tg_uid_val > 0:
+                        cur.execute(
+                            """
+                            SELECT rec_uid, entry_tag, COALESCE(tg_user_id,0) AS tg_user_id
+                            FROM banka_profiles_vault
+                            WHERE tg_user_id=%s
+                            ORDER BY CASE WHEN LOWER(entry_tag) LIKE 'tg\\_%' THEN 1 ELSE 0 END ASC, rec_uid ASC
+                            LIMIT 1
+                            """,
+                            (tg_uid_val,),
+                        )
+                        u_pin = cur.fetchone()
+                    if not u_pin:
+                        return None, "За вашим Telegram ещё не закреплён аккаунт. Войдите вручную или зарегистрируйтесь."
+                else:
+                    return None, "Введите логин аккаунта для входа без пароля через Telegram"
+
+                target_gdz_uid = int(u_pin["rec_uid"])
+                target_gdz_login = str(u_pin["entry_tag"])
+                target_tg_uid = int(u_pin["tg_user_id"])
+
             cur.execute(
                 """
                 INSERT INTO banka_tg_auth_requests
-                    (token, code1, code2, mode, device_model, source_app, status_tag, created_ms)
-                VALUES (%s, %s, %s, 'AUTO', %s, %s, 'PENDING', %s)
+                    (token, code1, code2, mode, device_model, source_app, status_tag, tg_user_id, gdz_user_id, gdz_login, created_ms, push_sent)
+                VALUES (%s, %s, %s, %s, %s, %s, 'PENDING', %s, %s, %s, %s, FALSE)
                 RETURNING req_uid
                 """,
-                (token, matching_code, matching_code, dev_str[:155], src_app, ms_now),
+                (token, matching_code, matching_code, req_mode, dev_str[:155], src_app, target_tg_uid, target_gdz_uid, target_gdz_login[:100], ms_now),
             )
             rid = int(cur.fetchone()["req_uid"])
             bot_u = (cfg.get("stars_bot_username") or BOT_ME_USERNAME or BOT_USERNAME or "").strip().lstrip("@")
-            return rid, bot_u
+            return (rid, bot_u, target_gdz_login), None
 
-    rid, bot_u = await run_db(_ins)
+    data_res, err_msg = await run_db(_ins)
+    if err_msg:
+        return web.json_response({"error": err_msg}, status=400)
+    rid, bot_u, gdz_login_res = data_res
     bot_link = f"https://t.me/{bot_u}?start=tgauth_{token}" if bot_u else ""
     return web.json_response({
         "ok": True,
         "id": rid,
         "token": token,
+        "mode": req_mode,
+        "gdzLogin": gdz_login_res,
         "code1": matching_code,
         "code2": matching_code,
         "status": "PENDING",
@@ -3979,8 +4908,9 @@ async def api_tg_auth_poll(request: web.Request) -> web.Response:
             cur.execute("SELECT * FROM banka_tg_auth_requests WHERE token=%s LIMIT 1", (token,))
             r = cur.fetchone()
             if not r:
-                return None, None, {}
+                return None, None, {}, "AUTO"
             st = (r.get("status_tag") or "PENDING").upper()
+            req_mode = (r.get("mode") or "AUTO").upper()
             created_ms = int(r.get("created_ms") or 0)
             if st == "PENDING" and created_ms > 0 and (now_ms() - created_ms) > 600_000:
                 st = "EXPIRED"
@@ -3991,9 +4921,9 @@ async def api_tg_auth_poll(request: web.Request) -> web.Response:
                 u_row = cur.fetchone()
             cur.execute("SELECT * FROM banka_system_config WHERE cfg_uid=1")
             cfg = cur.fetchone() or {}
-            return st, u_row, cfg
+            return st, u_row, cfg, req_mode
 
-    st, u_row, cfg = await run_db(_poll)
+    st, u_row, cfg, req_mode = await run_db(_poll)
     if st is None:
         return web.json_response({"error": "Запрос не найден"}, status=404)
     if st == "CONFIRMED" and u_row:
@@ -4002,6 +4932,8 @@ async def api_tg_auth_poll(request: web.Request) -> web.Response:
         resp = web.json_response({
             "ok": True,
             "status": "CONFIRMED",
+            "mode": req_mode,
+            "bound": req_mode == "BIND",
             "authenticated": True,
             "token": tok,
             "user": u_ser,
@@ -4009,7 +4941,7 @@ async def api_tg_auth_poll(request: web.Request) -> web.Response:
         })
         set_miniapp_cookie(resp, tok, request)
         return resp
-    return web.json_response({"ok": True, "status": st, "authenticated": False})
+    return web.json_response({"ok": True, "status": st, "mode": req_mode, "authenticated": False})
 
 
 async def api_tg_auth_cancel(request: web.Request) -> web.Response:
@@ -6422,9 +7354,12 @@ def serialize_crypto_order(row: dict[str, Any]) -> dict[str, Any]:
     gram_str = gram_str_from_nano(nano)
     wallet = (row.get("wallet_addr") or "").strip()
     memo = (row.get("memo_tag") or "").strip()
-    q_memo = urllib.parse.quote(memo) if memo else ""
+    q_w = urllib.parse.quote(wallet, safe="")
+    q_memo = urllib.parse.quote(memo, safe="") if memo else ""
     ton_link = f"ton://transfer/{wallet}?amount={nano}" + (f"&text={q_memo}" if q_memo else "")
     tk_link = f"https://app.tonkeeper.com/transfer/{wallet}?amount={nano}" + (f"&text={q_memo}" if q_memo else "")
+    gw_rel = f"/gram-open?w={q_w}&a={nano}&m={q_memo}"
+    gw_launch = f"{PUBLIC_URL}{gw_rel}" if PUBLIC_URL else gw_rel
     return {
         "id": int(row["order_uid"]),
         "buyerUserId": int(row["buyer_uid"]),
@@ -6450,6 +7385,10 @@ def serialize_crypto_order(row: dict[str, Any]) -> dict[str, Any]:
         "expiresAtEpochMs": int(row.get("expires_ms") or 0),
         "tonDeepLink": ton_link,
         "tonkeeperDeepLink": tk_link,
+        "gramWalletLaunchUrl": gw_launch,
+        "gramWalletDownloadUrl": GRAM_WALLET_PLAY_STORE,
+        "gramWalletWebsiteUrl": GRAM_WALLET_DOWNLOAD_HUB,
+        "commentBoc": encode_ton_comment_boc(memo),
         "createdAt": format_msk_dt(row.get("created_stamp")),
     }
 
@@ -7126,6 +8065,401 @@ async def api_crypto_sandbox_pay(request: web.Request) -> web.Response:
     if err:
         return web.json_response({"error": err}, status=400)
     return web.json_response({"ok": True, "paid": True, "order": res["order"], "user": res["user"]})
+
+
+async def api_tonconnect_manifest(request: web.Request) -> web.Response:
+    origin = req_public_origin(request)
+    manifest = {
+        "url": origin,
+        "name": "GDZgo",
+        "iconUrl": f"{origin}/tonconnect-icon.png",
+    }
+    return web.json_response(
+        manifest,
+        headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=300"},
+    )
+
+
+async def api_tonconnect_icon(request: web.Request) -> web.Response:
+    return web.Response(
+        body=TINY_PNG_ICON,
+        content_type="image/png",
+        headers={"Cache-Control": "public, max-age=86400", "Access-Control-Allow-Origin": "*"},
+    )
+
+
+async def api_gram_open_page(request: web.Request) -> web.Response:
+    q = request.query
+    wallet = (q.get("w") or DEFAULT_ADMIN_WALLET).strip()
+    try:
+        nano = max(1, int(q.get("a") or "1000000000"))
+    except Exception:
+        nano = 1_000_000_000
+    memo = (q.get("m") or "").strip()
+    gram_txt = gram_str_from_nano(nano)
+    q_w = urllib.parse.quote(wallet, safe="")
+    q_m = urllib.parse.quote(memo, safe="")
+    ton_uri = f"ton://transfer/{q_w}?amount={nano}" + (f"&text={q_m}" if q_m else "")
+    fb_enc = urllib.parse.quote(GRAM_WALLET_PLAY_STORE, safe="")
+    intent_uri = (
+        f"intent://transfer/{q_w}?amount={nano}"
+        + (f"&text={q_m}" if q_m else "")
+        + f"#Intent;scheme=ton;package=io.gramwallet.app;S.browser_fallback_url={fb_enc};end"
+    )
+    page_html = f"""<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Открытие Gram Wallet — GDZgo</title>
+<style>
+body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:18px;background:#070b14;color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}}
+.card{{max-width:440px;width:100%;background:rgba(15,23,42,.92);border:1px solid rgba(56,189,248,.35);border-radius:20px;padding:20px;box-sizing:border-box}}
+.btn{{display:block;width:100%;text-align:center;text-decoration:none;padding:13px 16px;border-radius:12px;font-weight:700;margin-top:10px;box-sizing:border-box}}
+.pri{{background:linear-gradient(135deg,#22d3ee,#38bdf8);color:#04101d}}
+.sec{{background:rgba(148,163,184,.16);color:#f8fafc;border:1px solid rgba(148,163,184,.3)}}
+.mono{{font-family:monospace;font-size:12px;word-break:break-all;background:rgba(0,0,0,.35);padding:9px;border-radius:10px;margin:10px 0}}
+</style></head><body>
+<div class="card">
+  <h2 style="margin:0 0 8px">📲 Открываем Gram Wallet...</h2>
+  <p style="margin:0 0 12px;color:#94a3b8;font-size:14px">Если приложение <b>Gram Wallet</b> установлено, откроется готовый перевод. Если не установлено — сейчас автоматически откроется ссылка для скачивания.</p>
+  <div class="mono">Сумма: <b>{html_lib.escape(gram_txt)} GRAM</b><br/>Memo: <b>{html_lib.escape(memo or '—')}</b><br/>Кошелёк: {html_lib.escape(wallet)}</div>
+  <a class="btn pri" id="openBtn" href="{html_lib.escape(ton_uri)}">📲 Открыть Gram Wallet</a>
+  <a class="btn sec" id="dlBtn" href="{html_lib.escape(GRAM_WALLET_DOWNLOAD_HUB)}">⬇️ Скачать Gram Wallet</a>
+</div>
+<script>
+(function(){{
+  var ua = navigator.userAgent || '';
+  var isAndroid = /Android/i.test(ua);
+  var isIOS = /iPhone|iPad|iPod/i.test(ua);
+  var tonUri = {json.dumps(ton_uri)};
+  var intentUri = {json.dumps(intent_uri)};
+  var playUrl = {json.dumps(GRAM_WALLET_PLAY_STORE)};
+  var hubUrl = {json.dumps(GRAM_WALLET_DOWNLOAD_HUB)};
+  var dlUrl = isAndroid ? playUrl : hubUrl;
+  var openBtn = document.getElementById('openBtn');
+  var dlBtn = document.getElementById('dlBtn');
+  if (openBtn) openBtn.href = isAndroid ? intentUri : tonUri;
+  if (dlBtn) dlBtn.href = dlUrl;
+  var leftApp = false;
+  document.addEventListener('visibilitychange', function(){{ if (document.hidden) leftApp = true; }});
+  window.addEventListener('pagehide', function(){{ leftApp = true; }});
+  try {{
+    window.location.href = isAndroid ? intentUri : tonUri;
+  }} catch (e) {{}}
+  setTimeout(function(){{
+    if (!leftApp && !isIOS) {{ window.location.replace(dlUrl); }}
+    else if (!leftApp && isIOS) {{ window.location.href = dlUrl; }}
+  }}, 1700);
+}})();
+</script></body></html>"""
+    return web.Response(text=page_html, content_type="text/html", charset="utf-8")
+
+
+async def api_tg_wallet_pay_page(request: web.Request) -> web.Response:
+    q = request.query
+    try:
+        oid = int(q.get("order_id") or 0)
+    except Exception:
+        oid = 0
+    sig = (q.get("sig") or "").strip()
+    if not verify_gram_order_sig(oid, sig):
+        return web.Response(text="<h3>⛔ Недействительная или устаревшая ссылка оплаты.</h3>", content_type="text/html", charset="utf-8", status=403)
+
+    def _load(conn):
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT o.*, COALESCE(b.title_txt,'') AS bg_title FROM banka_crypto_orders o LEFT JOIN banka_shop_backgrounds b ON b.bg_uid=o.target_bg_id WHERE o.order_uid=%s",
+                (oid,),
+            )
+            return cur.fetchone()
+
+    ord_row = await run_db(_load)
+    if not ord_row:
+        return web.Response(text="<h3>❌ Заказ не найден.</h3>", content_type="text/html", charset="utf-8", status=404)
+
+    nano = int(ord_row["amount_gram_nano"])
+    gram_txt = gram_str_from_nano(nano)
+    wallet = str(ord_row["wallet_addr"]).strip()
+    memo = str(ord_row["memo_tag"]).strip()
+    exp_rub = float(ord_row.get("expected_rub") or 0.0)
+    is_sbx = bool(ord_row.get("is_sandbox"))
+    status_tag = str(ord_row.get("status_tag") or "PENDING").upper()
+    comment_boc = encode_ton_comment_boc(memo)
+    origin = req_public_origin(request)
+    item_title = _bot2_describe_gram_order(ord_row)
+    page_html = f"""<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1"/>
+<title>Оплата GRAM через @wallet — GDZgo</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script src="https://unpkg.com/@tonconnect/ui@2.0.9/dist/tonconnect-ui.min.js"></script>
+<style>
+body{{margin:0;min-height:100vh;padding:16px;background:var(--tg-theme-bg-color,#070b14);color:var(--tg-theme-text-color,#f8fafc);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;box-sizing:border-box}}
+.card{{max-width:460px;margin:0 auto;background:rgba(15,23,42,.92);border:1px solid rgba(56,189,248,.35);border-radius:20px;padding:18px}}
+.row{{display:flex;justify-content:space-between;gap:8px;margin:6px 0;font-size:13.5px}}
+.mono{{font-family:monospace;font-size:12px;word-break:break-all;background:rgba(0,0,0,.35);padding:9px;border-radius:10px;margin:8px 0}}
+.btn{{display:block;width:100%;text-align:center;text-decoration:none;padding:13px 16px;border-radius:13px;font-weight:700;margin-top:10px;box-sizing:border-box;cursor:pointer;border:0;font-size:14.5px}}
+.pri{{background:linear-gradient(135deg,#22d3ee,#38bdf8);color:#04101d}}
+.ok{{background:linear-gradient(135deg,#10b981,#34d399);color:#04101d}}
+.gold{{background:linear-gradient(135deg,#f59e0b,#fbbf24);color:#04101d}}
+.sec{{background:rgba(148,163,184,.18);color:#f8fafc;border:1px solid rgba(148,163,184,.3)}}
+.badge{{display:inline-block;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:700;background:rgba(56,189,248,.2);color:#38bdf8}}
+</style></head><body>
+<div class="card">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+    <h2 style="margin:0;font-size:18px">👛 Telegram @wallet</h2>
+    <span class="badge">{'✅ Оплачено' if status_tag == 'PAID' else ('🧪 Sandbox' if is_sbx else 'GRAM / TON')}</span>
+  </div>
+  <p id="statusBox" style="color:#94a3b8;font-size:13.5px;margin:8px 0 12px">{'Заказ уже оплачен и активирован!' if status_tag == 'PAID' else 'Подключаем внутренний кошелёк Telegram (@wallet) и открываем счёт на оплату...'}</p>
+  <div class="row"><span>Товар:</span><b>{html_lib.escape(item_title)}</b></div>
+  <div class="row"><span>Сумма:</span><b style="color:#22d3ee">{html_lib.escape(gram_txt)} GRAM (~{exp_rub:.2f} ₽)</b></div>
+  <div class="row"><span>Memo:</span><b style="color:#fbbf24">{html_lib.escape(memo)}</b></div>
+  <div class="mono">{html_lib.escape(wallet)}</div>
+  <button class="btn pri" id="payWalletBtn" onclick="payViaTelegramWallet()">👛 Открыть @wallet и оплатить</button>
+  <button class="btn ok" id="chkBtn" onclick="checkOrderStatus(false)">🔍 Проверить оплату</button>
+  {'<button class="btn gold" id="sbxBtn" onclick="paySandbox()">🧪 Оплатить в Sandbox</button>' if is_sbx else ''}
+  <a class="btn sec" href="https://t.me/wallet" target="_blank">↗️ Открыть @wallet вручную</a>
+</div>
+<script>
+const tg = window.Telegram && window.Telegram.WebApp;
+if (tg) {{ try {{ tg.ready(); tg.expand(); }} catch(e){{}} }}
+const ORDER_ID = {oid};
+const ORDER_SIG = {json.dumps(sig)};
+const WALLET_ADDR = {json.dumps(wallet)};
+const AMOUNT_NANO = {json.dumps(str(nano))};
+const COMMENT_BOC = {json.dumps(comment_boc)};
+const MANIFEST_URL = {json.dumps(origin + '/tonconnect-manifest.json')};
+const IS_SANDBOX = {'true' if is_sbx else 'false'};
+let ALREADY_PAID = {'true' if status_tag == 'PAID' else 'false'};
+let tcUi = null;
+let autoTxTriggered = false;
+let pollTimer = null;
+
+function setStatus(txt) {{
+  document.getElementById('statusBox').textContent = txt;
+}}
+
+function ensureTc() {{
+  if (!tcUi && window.TON_CONNECT_UI && window.TON_CONNECT_UI.TonConnectUI) {{
+    tcUi = new window.TON_CONNECT_UI.TonConnectUI({{ manifestUrl: MANIFEST_URL }});
+    tcUi.onStatusChange((w) => {{
+      if (w && !autoTxTriggered && !ALREADY_PAID) {{
+        autoTxTriggered = true;
+        sendTxNow();
+      }}
+    }});
+  }}
+  return tcUi;
+}}
+
+async function sendTxNow() {{
+  const ui = ensureTc();
+  if (!ui) return;
+  try {{
+    setStatus('Открываем подтверждение оплаты в @wallet — нажмите «Оплатить»...');
+    await ui.sendTransaction({{
+      validUntil: Math.floor(Date.now() / 1000) + 600,
+      messages: [{{
+        address: WALLET_ADDR,
+        amount: AMOUNT_NANO,
+        payload: COMMENT_BOC
+      }}]
+    }});
+    setStatus('Транзакция отправлена! Проверяем подтверждение в сети TON...');
+    if (!pollTimer) pollTimer = setInterval(() => checkOrderStatus(true), 4000);
+    setTimeout(() => checkOrderStatus(true), 2500);
+  }} catch (e) {{
+    autoTxTriggered = false;
+    setStatus('Нажмите кнопку «Открыть @wallet и оплатить» для повтора.');
+  }}
+}}
+
+async function payViaTelegramWallet() {{
+  if (ALREADY_PAID) return;
+  if (IS_SANDBOX) {{
+    setStatus('Для тестового Sandbox-заказа используйте кнопку «Оплатить в Sandbox» ниже.');
+    return;
+  }}
+  const ui = ensureTc();
+  if (!ui) {{
+    setStatus('Загрузка TON Connect... Если @wallet не открылся, нажмите ссылку ниже.');
+    return;
+  }}
+  if (ui.connected) {{
+    autoTxTriggered = true;
+    await sendTxNow();
+  }} else {{
+    try {{
+      autoTxTriggered = false;
+      setStatus('Подключаем внутренний Telegram @wallet...');
+      await ui.openSingleWalletModal('telegram-wallet');
+    }} catch (err) {{
+      try {{ await ui.openModal(); }} catch (e2) {{}}
+    }}
+  }}
+}}
+
+async function checkOrderStatus(silent) {{
+  const btn = document.getElementById('chkBtn');
+  if (!silent && btn) {{ btn.disabled = true; btn.textContent = 'Проверяем TON...'; }}
+  try {{
+    const r = await fetch('/api/bot-gram/check', {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify({{ order_id: ORDER_ID, sig: ORDER_SIG }})
+    }});
+    const d = await r.json();
+    if (d.paid) {{
+      ALREADY_PAID = true;
+      if (pollTimer) {{ clearInterval(pollTimer); pollTimer = null; }}
+      setStatus('✅ Оплата подтверждена! Покупка уже активирована на вашем аккаунте GDZgo.');
+      if (tg) {{ try {{ tg.showAlert('✅ Оплата GRAM подтверждена!'); }} catch(e){{}} }}
+      return;
+    }}
+    if (!silent) setStatus(d.message || 'Платёж ещё не найден, попробуйте через 10 секунд.');
+  }} catch (e) {{
+    if (!silent) setStatus('Ошибка проверки сети.');
+  }} finally {{
+    if (btn) {{ btn.disabled = false; btn.textContent = '🔍 Проверить оплату'; }}
+  }}
+}}
+
+async function paySandbox() {{
+  const btn = document.getElementById('sbxBtn');
+  if (btn) btn.disabled = true;
+  try {{
+    const r = await fetch('/api/bot-gram/sandbox', {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify({{ order_id: ORDER_ID, sig: ORDER_SIG }})
+    }});
+    const d = await r.json();
+    if (d.paid) {{
+      ALREADY_PAID = true;
+      setStatus('✅ Sandbox-оплата выполнена! Покупка активирована.');
+      if (tg) {{ try {{ tg.showAlert('✅ Sandbox-оплата выполнена!'); }} catch(e){{}} }}
+    }} else {{
+      setStatus(d.message || 'Ошибка Sandbox.');
+    }}
+  }} catch (e) {{
+    setStatus('Ошибка Sandbox.');
+  }} finally {{
+    if (btn) btn.disabled = false;
+  }}
+}}
+
+if (!ALREADY_PAID && !IS_SANDBOX) {{
+  setTimeout(payViaTelegramWallet, 350);
+}}
+</script></body></html>"""
+    return web.Response(text=page_html, content_type="text/html", charset="utf-8")
+
+
+async def api_bot_gram_check(request: web.Request) -> web.Response:
+    body = await request.json() if request.can_read_body else {}
+    try:
+        oid = int(body.get("order_id") or 0)
+    except Exception:
+        oid = 0
+    sig = str(body.get("sig") or "").strip()
+    if not verify_gram_order_sig(oid, sig):
+        return web.json_response({"error": "Неверная подпись заказа"}, status=403)
+
+    def _load(conn):
+        with conn.cursor() as cur:
+            cur.execute("SELECT o.*, COALESCE(b.title_txt,'') AS bg_title FROM banka_crypto_orders o LEFT JOIN banka_shop_backgrounds b ON b.bg_uid=o.target_bg_id WHERE o.order_uid=%s", (oid,))
+            return cur.fetchone()
+
+    ord_row = await run_db(_load)
+    if not ord_row:
+        return web.json_response({"ok": True, "paid": False, "message": "Заказ не найден"})
+    if (ord_row.get("status_tag") or "").upper() == "PAID":
+        return web.json_response({"ok": True, "paid": True, "message": "Заказ уже оплачен!"})
+
+    if bool(ord_row.get("is_sandbox")):
+        def _lsbx(conn):
+            with conn.cursor() as cur:
+                cur.execute("SELECT event_json FROM banka_ton_sandbox_txs WHERE status_tag='ok' ORDER BY tx_uid DESC LIMIT 50")
+                out = []
+                for sr in cur.fetchall():
+                    out.extend(_parse_tonapi_events_json(sr["event_json"], str(ord_row["wallet_addr"])))
+                return out
+        txs = await run_db(_lsbx)
+    else:
+        txs = await _fetch_ton_incoming_txs(str(ord_row["wallet_addr"]), str(ord_row.get("user_tx_hash") or ""))
+
+    matched = _match_crypto_order_tx(ord_row, txs)
+    if not matched:
+        return web.json_response({"ok": True, "paid": False, "message": "Платёж пока не найден в TON. Попробуйте через 10–15 сек."})
+
+    res, err = await run_db(lambda c: fulfill_crypto_order_sync(c, oid, matched["txHash"], matched.get("senderAddress") or ""))
+    if err:
+        return web.json_response({"ok": True, "paid": False, "message": err})
+
+    def _get_tg(conn):
+        with conn.cursor() as cur:
+            cur.execute("SELECT COALESCE(tg_user_id,0) AS tg_user_id, entry_tag FROM banka_profiles_vault WHERE rec_uid=%s", (int(ord_row["buyer_uid"]),))
+            return cur.fetchone()
+    u_tg = await run_db(_get_tg)
+    if u_tg and int(u_tg.get("tg_user_id") or 0) > 0:
+        await tg_send_text(
+            int(u_tg["tg_user_id"]),
+            f"✅ <b>Оплата GRAM подтверждена!</b>\n{html_lib.escape(_bot2_describe_gram_order(ord_row))}\nАккаунт GDZgo: <code>@{html_lib.escape(str(u_tg.get('entry_tag') or ''))}</code>",
+            reply_markup=_miniapp_keyboard(),
+        )
+    return web.json_response({"ok": True, "paid": True, "message": "Оплата GRAM подтверждена!"})
+
+
+async def api_bot_gram_sandbox(request: web.Request) -> web.Response:
+    body = await request.json() if request.can_read_body else {}
+    try:
+        oid = int(body.get("order_id") or 0)
+    except Exception:
+        oid = 0
+    sig = str(body.get("sig") or "").strip()
+    if not verify_gram_order_sig(oid, sig):
+        return web.json_response({"error": "Неверная подпись заказа"}, status=403)
+
+    def _sbx(conn):
+        with conn.cursor() as cur:
+            cur.execute("SELECT payment_sandbox_flag FROM banka_system_config WHERE cfg_uid=1")
+            cfg = cur.fetchone() or {}
+            if not bool(cfg.get("payment_sandbox_flag")):
+                return None, "Режим Sandbox выключен"
+            cur.execute("SELECT o.*, COALESCE(b.title_txt,'') AS bg_title FROM banka_crypto_orders o LEFT JOIN banka_shop_backgrounds b ON b.bg_uid=o.target_bg_id WHERE o.order_uid=%s FOR UPDATE", (oid,))
+            ord_row = cur.fetchone()
+            if not ord_row:
+                return None, "Заказ не найден"
+            if (ord_row.get("status_tag") or "").upper() == "PAID":
+                return {"ord": ord_row, "already": True}, None
+            if not bool(ord_row.get("is_sandbox")):
+                return None, "Заказ не в Sandbox-режиме"
+            ev_id = "sbx_" + secrets.token_hex(16)
+            ts_sec = int(time.time())
+            rcpt_raw = normalize_ton_addr_raw(ord_row["wallet_addr"]) or str(ord_row["wallet_addr"])
+            nano = int(ord_row["amount_gram_nano"])
+            memo = str(ord_row.get("memo_tag") or "").strip()
+            ev_json = json.dumps({"events": [{"event_id": ev_id, "timestamp": ts_sec, "in_progress": False, "actions": [{"type": "TonTransfer", "status": "ok", "TonTransfer": {"sender": {"address": SANDBOX_SENDER_ADDR}, "recipient": {"address": rcpt_raw}, "amount": str(nano), "comment": memo}}]}]}, ensure_ascii=False)
+            cur.execute("INSERT INTO banka_ton_sandbox_txs (event_id, recipient_addr, sender_addr, amount_nano, comment_txt, status_tag, event_json, created_sec) VALUES (%s,%s,%s,%s,%s,'ok',%s,%s)", (ev_id, rcpt_raw, SANDBOX_SENDER_ADDR, nano, memo, ev_json, ts_sec))
+        res_f, err_f = fulfill_crypto_order_sync(conn, oid, ev_id, SANDBOX_SENDER_ADDR)
+        if err_f:
+            return None, err_f
+        return {"ord": ord_row, "already": False}, None
+
+    res, err = await run_db(_sbx)
+    if err:
+        return web.json_response({"ok": False, "paid": False, "message": err})
+    ord_row = res["ord"]
+    if not res.get("already"):
+        def _get_tg(conn):
+            with conn.cursor() as cur:
+                cur.execute("SELECT COALESCE(tg_user_id,0) AS tg_user_id, entry_tag FROM banka_profiles_vault WHERE rec_uid=%s", (int(ord_row["buyer_uid"]),))
+                return cur.fetchone()
+        u_tg = await run_db(_get_tg)
+        if u_tg and int(u_tg.get("tg_user_id") or 0) > 0:
+            await tg_send_text(
+                int(u_tg["tg_user_id"]),
+                f"✅ <b>Sandbox-оплата GRAM выполнена!</b>\n{html_lib.escape(_bot2_describe_gram_order(ord_row))}\nАккаунт GDZgo: <code>@{html_lib.escape(str(u_tg.get('entry_tag') or ''))}</code>",
+                reply_markup=_miniapp_keyboard(),
+            )
+    return web.json_response({"ok": True, "paid": True, "message": "Sandbox-оплата выполнена!"})
 
 
 async def api_support_list(request: web.Request) -> web.Response:
@@ -9269,8 +10603,47 @@ function renderAuthGate(){
   const root = document.getElementById('appRoot');
   let mode = 'login';
   let tgSession = null;
+  const startTgFlow = async (flowMode, loginVal='')=>{
+    try{
+      const res = await api('/api/auth/tg/start', {
+        method:'POST',
+        body:JSON.stringify({
+          mode: flowMode,
+          login: loginVal,
+          initData: tgApp ? tgApp.initData : '',
+          sourceApp: tgApp ? 'MiniApp' : 'Web',
+          deviceModel: navigator.userAgent,
+        })
+      });
+      tgSession = res;
+      draw();
+      if (res.botLink){
+        try{ if (tgApp && tgApp.openTelegramLink) tgApp.openTelegramLink(res.botLink); else window.open(res.botLink, '_blank'); }catch(_){}
+      }
+      _stopTgAuthPoll();
+      _tgAuthTimer = setInterval(async ()=>{
+        if (!tgSession) return _stopTgAuthPoll();
+        try{
+          const pr = await api('/api/auth/tg/poll?token=' + encodeURIComponent(tgSession.token));
+          if (pr.status === 'CONFIRMED' && pr.token && pr.user){
+            _stopTgAuthPoll(); tgSession = null;
+            S.token = pr.token; localStorage.setItem('gdz_ma_token', S.token);
+            S.user = pr.user; S.settings = pr.settings || S.settings;
+            toast('Вход через Telegram выполнен ✅','gold');
+            onUserReady();
+          } else if (pr.status === 'REJECTED' || pr.status === 'CANCELLED' || pr.status === 'EXPIRED'){
+            _stopTgAuthPoll();
+            const lbl = pr.status === 'REJECTED' ? 'Запрос отклонён в боте' : (pr.status === 'EXPIRED' ? 'Время кода истекло' : 'Запрос отменён');
+            tgSession = null; draw(); toast(lbl, 'err');
+          }
+        }catch(_){}
+      }, 2000);
+    }catch(e){ toast(e.message,'err'); }
+  };
+
   const draw = ()=>{
     const isReg = mode === 'reg';
+    const pinnedHint = S.tgPinnedHint || null;
     root.innerHTML = `<div class="screen-scroll screen-anim" style="display:flex;flex-direction:column;justify-content:center;max-width:440px;margin:0 auto">
       <div class="gcard col" style="padding:22px;gap:13px">
         <div class="row">
@@ -9279,8 +10652,8 @@ function renderAuthGate(){
         </div>
         ${tgSession ? `
           <div class="gcard col" style="border-color:rgba(34,211,238,.55);gap:10px;text-align:center">
-            <div style="font-weight:800;font-size:15px">🔐 Подтверждение через Telegram</div>
-            <div class="muted" style="line-height:1.4">Откройте бота и сравните оба одинаковых кода на экране с кнопкой подтверждения:</div>
+            <div style="font-weight:800;font-size:15px">${tgSession.mode==='LOGIN_PINNED' && tgSession.gdzLogin ? '⚡ Вход без пароля в @'+esc(tgSession.gdzLogin) : '🔐 Подтверждение через Telegram'}</div>
+            <div class="muted" style="line-height:1.4">Откройте бота и подтвердите вход (сверьте оба одинаковых кода на экране):</div>
             <div class="row" style="justify-content:center;gap:10px">
               <div class="gcard" style="flex:1;padding:10px;border-color:var(--cyan)"><div class="muted" style="font-size:10.5px">КОД 1</div><div style="font-size:22px;font-weight:900;letter-spacing:2px;color:var(--cyan)">${esc(tgSession.code1)}</div></div>
               <div class="gcard" style="flex:1;padding:10px;border-color:var(--cyan)"><div class="muted" style="font-size:10.5px">КОД 2</div><div style="font-size:22px;font-weight:900;letter-spacing:2px;color:var(--cyan)">${esc(tgSession.code2)}</div></div>
@@ -9305,8 +10678,13 @@ function renderAuthGate(){
             </div>
           `:''}
           <button class="btn btn-cyan" id="aSubmitBtn">${isReg?'Создать аккаунт':'Войти в GDZgo'}</button>
-          <button class="btn btn-ghost" id="aTgCodeBtn">🔐 Войти / Регистрация через Telegram (2 кода)</button>
-          ${tgApp&&tgApp.initData?`<button class="btn btn-ghost" onclick="bootstrapApp()">⚡ Войти через Telegram автоматически</button>`:''}
+          ${!isReg ? `
+            ${pinnedHint ? `<button class="btn btn-ghost" id="aTgPinnedHintBtn" style="border-color:rgba(34,211,238,.55);color:var(--cyan)">⚡ Войти в @${esc(pinnedHint.login)} без пароля</button>` : ''}
+            <button class="btn btn-ghost" id="aTgPinnedByLoginBtn">🔑 Войти без пароля через Telegram</button>
+            <button class="btn btn-ghost" id="aTgCodeBtn">🔐 Войти / Регистрация через Telegram (2 кода)</button>
+          ` : `
+            <button class="btn btn-ghost" id="aTgCodeBtn">🔐 Зарегистрироваться через Telegram (2 кода)</button>
+          `}
         `}
       </div>
     </div>`;
@@ -9320,35 +10698,17 @@ function renderAuthGate(){
       return;
     }
     window._setAuthMode = m => { mode = m; draw(); };
-    const tgBtn = document.getElementById('aTgCodeBtn');
-    if (tgBtn) tgBtn.onclick = async ()=>{
-      try{
-        const res = await api('/api/auth/tg/start', { method:'POST', body:JSON.stringify({ sourceApp: tgApp?'MiniApp':'Web', deviceModel: navigator.userAgent }) });
-        tgSession = res;
-        draw();
-        if (res.botLink){
-          try{ if (tgApp && tgApp.openTelegramLink) tgApp.openTelegramLink(res.botLink); else window.open(res.botLink, '_blank'); }catch(_){}
-        }
-        _stopTgAuthPoll();
-        _tgAuthTimer = setInterval(async ()=>{
-          if (!tgSession) return _stopTgAuthPoll();
-          try{
-            const pr = await api('/api/auth/tg/poll?token=' + encodeURIComponent(tgSession.token));
-            if (pr.status === 'CONFIRMED' && pr.token && pr.user){
-              _stopTgAuthPoll(); tgSession = null;
-              S.token = pr.token; localStorage.setItem('gdz_ma_token', S.token);
-              S.user = pr.user; S.settings = pr.settings || S.settings;
-              toast('Вход через Telegram выполнен ✅','gold');
-              onUserReady();
-            } else if (pr.status === 'REJECTED' || pr.status === 'CANCELLED' || pr.status === 'EXPIRED'){
-              _stopTgAuthPoll();
-              const lbl = pr.status === 'REJECTED' ? 'Запрос отклонён в боте' : (pr.status === 'EXPIRED' ? 'Время кода истекло' : 'Запрос отменён');
-              tgSession = null; draw(); toast(lbl, 'err');
-            }
-          }catch(_){}
-        }, 2000);
-      }catch(e){ toast(e.message,'err'); }
+    const pinnedHintBtn = document.getElementById('aTgPinnedHintBtn');
+    if (pinnedHintBtn && pinnedHint) pinnedHintBtn.onclick = ()=> startTgFlow('LOGIN_PINNED', pinnedHint.login);
+    const pinnedByLoginBtn = document.getElementById('aTgPinnedByLoginBtn');
+    if (pinnedByLoginBtn) pinnedByLoginBtn.onclick = ()=>{
+      const typedLogin = (document.getElementById('aLogin') ? document.getElementById('aLogin').value.trim() : '');
+      if (typedLogin) return startTgFlow('LOGIN_PINNED', typedLogin);
+      if (pinnedHint) return startTgFlow('LOGIN_PINNED', pinnedHint.login);
+      startTgFlow('AUTO');
     };
+    const tgBtn = document.getElementById('aTgCodeBtn');
+    if (tgBtn) tgBtn.onclick = ()=> startTgFlow('AUTO');
     document.getElementById('aSubmitBtn').onclick = async ()=>{
       try{
         const login = document.getElementById('aLogin').value.trim();
@@ -9552,6 +10912,86 @@ function openPremiumStoreModal(){
     </div>
   </div>`);
 }
+let _tcUiPromise = null;
+let _tcUiInst = null;
+function ensureTonConnectUI(){
+  if (_tcUiInst) return Promise.resolve(_tcUiInst);
+  if (_tcUiPromise) return _tcUiPromise;
+  _tcUiPromise = new Promise((resolve, reject)=>{
+    const initTc = ()=>{
+      try{
+        if (!window.TON_CONNECT_UI || !window.TON_CONNECT_UI.TonConnectUI) return reject(new Error('TON Connect SDK недоступен'));
+        _tcUiInst = new window.TON_CONNECT_UI.TonConnectUI({ manifestUrl: window.location.origin + '/tonconnect-manifest.json' });
+        resolve(_tcUiInst);
+      }catch(e){ reject(e); }
+    };
+    if (window.TON_CONNECT_UI && window.TON_CONNECT_UI.TonConnectUI){ initTc(); return; }
+    const sc = document.createElement('script');
+    sc.src = 'https://unpkg.com/@tonconnect/ui@2.0.9/dist/tonconnect-ui.min.js';
+    sc.onload = initTc;
+    sc.onerror = ()=>reject(new Error('Не удалось загрузить TON Connect UI'));
+    document.head.appendChild(sc);
+  });
+  return _tcUiPromise;
+}
+
+function launchGramWallet(o){
+  try{
+    const absUrl = new URL(o.gramWalletLaunchUrl || ('/gram-open?w=' + encodeURIComponent(o.walletAddress||'') + '&a=' + encodeURIComponent(String(o.amountGramNano||0)) + '&m=' + encodeURIComponent(o.memoTag||'')), window.location.origin).href;
+    if (tgApp && typeof tgApp.openLink === 'function'){
+      tgApp.openLink(absUrl);
+    } else {
+      window.open(absUrl, '_blank') || (window.location.href = absUrl);
+    }
+  }catch(_){
+    window.open(o.gramWalletWebsiteUrl || 'https://gramwallet.io', '_blank');
+  }
+}
+
+async function payWithTelegramWallet(o, paymentRequestId=0){
+  if (o.isSandbox){
+    toast('Для тестового режима используйте кнопку Sandbox ниже', '');
+    return;
+  }
+  const btn = document.getElementById('gramTgWalletBtn');
+  if (btn){ btn.disabled = true; btn.textContent = 'Подключаем @wallet...'; }
+  try{
+    const tc = await ensureTonConnectUI();
+    if (!tc.connected){
+      await new Promise((resolve, reject)=>{
+        let done = false;
+        const unsub = tc.onStatusChange(w=>{
+          if (w && !done){ done = true; try{ unsub(); }catch(_){} resolve(w); }
+        });
+        Promise.resolve(tc.openSingleWalletModal('telegram-wallet')).catch(err=>{
+          if (!done){ done = true; try{ unsub(); }catch(_){} reject(err); }
+        });
+        setTimeout(()=>{
+          if (!done && !tc.connected){ done = true; try{ unsub(); }catch(_){} resolve(null); }
+        }, 45000);
+      });
+    }
+    if (!tc.connected) throw new Error('Подключение к @wallet не завершено');
+    if (btn) btn.textContent = 'Подтвердите в @wallet...';
+    await tc.sendTransaction({
+      validUntil: Math.floor(Date.now()/1000) + 600,
+      messages: [{
+        address: o.walletAddress,
+        amount: String(o.amountGramNano),
+        payload: o.commentBoc || ''
+      }]
+    });
+    toast('Транзакция отправлена в @wallet! Проверяем блокчейн...', 'gold');
+    const chkBtn = document.getElementById('gramCheckBtn');
+    if (chkBtn) setTimeout(()=>chkBtn.click(), 3000);
+  }catch(e){
+    const msg = (e && e.message) ? e.message : 'Не удалось открыть @wallet';
+    if (!/cancel|reject/i.test(msg)) toast(msg, 'err');
+  }finally{
+    if (btn){ btn.disabled = false; btn.textContent = '👛 @wallet (Telegram)'; }
+  }
+}
+
 async function openGramPaymentModal(orderKind='PREMIUM', planDays=30, coinsAmount=0, targetBgId=0, paymentRequestId=0){
   try{
     const res = await api('/api/crypto/orders/create', {
@@ -9559,6 +10999,7 @@ async function openGramPaymentModal(orderKind='PREMIUM', planDays=30, coinsAmoun
       body: JSON.stringify({ orderKind, planDays, coinsAmount, targetBgId, paymentRequestId }),
     });
     const ord = res.order;
+    const isInsideTelegram = Boolean(tgApp && (tgApp.initData || (tgApp.platform && tgApp.platform !== 'unknown')));
     const drawOrder = o => {
       openModal(`<div class="modal-sheet">
         <div class="sheet-handle"></div>
@@ -9573,9 +11014,13 @@ async function openGramPaymentModal(orderKind='PREMIUM', planDays=30, coinsAmoun
             <div class="muted" style="margin-top:4px">Комментарий (Memo): <b style="color:var(--gold)">${esc(o.memoTag)}</b></div>
             <button class="btn btn-ghost btn-sm" onclick="navigator.clipboard?.writeText('${esc(o.memoTag)}');toast('Memo скопирован ✅')">📋 Скопировать Memo</button>
           </div>
-          <div class="row">
-            <button class="btn btn-cyan" style="flex:1" onclick="window.open('${esc(o.tonkeeperDeepLink)}','_blank')">💎 Tonkeeper</button>
-            <button class="btn btn-ghost" style="flex:1" onclick="window.location.href='${esc(o.tonDeepLink)}'">🔗 ton://</button>
+          <div class="col" style="gap:8px">
+            <button class="btn btn-cyan" id="gramWalletBtn">📲 Оплатить в Gram Wallet</button>
+            ${isInsideTelegram ? `<button class="btn btn-gold" id="gramTgWalletBtn">👛 @wallet (Telegram)</button>` : ''}
+            <div class="row">
+              <button class="btn btn-ghost" style="flex:1" onclick="window.open('${esc(o.tonkeeperDeepLink)}','_blank')">💎 Tonkeeper</button>
+              <button class="btn btn-ghost" style="flex:1" onclick="window.location.href='${esc(o.tonDeepLink)}'">🔗 ton://</button>
+            </div>
           </div>
           <div class="gcard col" style="gap:6px">
             <div class="muted" style="font-size:11.5px">Если перевод с биржи/без Memo — укажите свой адрес или хэш транзакции:</div>
@@ -9586,6 +11031,10 @@ async function openGramPaymentModal(orderKind='PREMIUM', planDays=30, coinsAmoun
           ${o.isSandbox ? `<button class="btn btn-gold" id="gramSbxPayBtn">🧪 Оплатить мгновенно (Sandbox)</button>` : ''}
         </div>
       </div>`);
+      const gwBtn = document.getElementById('gramWalletBtn');
+      if (gwBtn) gwBtn.onclick = ()=>launchGramWallet(o);
+      const tgwBtn = document.getElementById('gramTgWalletBtn');
+      if (tgwBtn) tgwBtn.onclick = ()=>payWithTelegramWallet(o, paymentRequestId);
       const chkBtn = document.getElementById('gramCheckBtn');
       if (chkBtn) chkBtn.onclick = async ()=>{
         chkBtn.disabled = true; chkBtn.textContent = 'Проверяем блокчейн...';
@@ -11196,21 +12645,76 @@ function openAppearanceModal(){
 }
 
 function openAccountModal(){
-  const u = S.user;
-  openModal(`<div class="modal-sheet">
-    <div class="sheet-handle"></div>
-    <div class="modal-hdr"><b>👤 Аккаунт</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
-    <div class="modal-body col">
-      <div class="gcard col" style="gap:5px">
-        <div>Логин: <b>@${esc(u.login)}</b></div>
-        <div>Класс: <b>${esc(u.schoolClass)}</b></div>
-        <div>Telegram ID: <b>${u.tgUserId||'не привязан'}</b></div>
-        <div>Код безопасности: <b style="color:var(--cyan);font-family:monospace">${esc(u.securityCode||'—')}</b></div>
+  _stopTgAuthPoll();
+  let bindSess = null;
+  const renderModal = ()=>{
+    const u = S.user;
+    openModal(`<div class="modal-sheet">
+      <div class="sheet-handle"></div>
+      <div class="modal-hdr"><b>👤 Аккаунт</b><button class="btn btn-ghost btn-sm" onclick="_stopTgAuthPoll();closeModal()">✕</button></div>
+      <div class="modal-body col" style="gap:10px">
+        <div class="gcard col" style="gap:5px">
+          <div>Логин: <b>@${esc(u.login)}</b></div>
+          <div>Класс: <b>${esc(u.schoolClass)}</b></div>
+          <div>Telegram: <b>${u.tgUserId ? '✅ Закреплён (ID '+u.tgUserId+')' : 'не закреплён'}</b></div>
+          <div>Код безопасности: <b style="color:var(--cyan);font-family:monospace">${esc(u.securityCode||'—')}</b></div>
+        </div>
+        ${bindSess ? `
+          <div class="gcard col" style="border-color:rgba(34,211,238,.55);gap:8px;text-align:center">
+            <b>🔗 Закрепление аккаунта за Telegram</b>
+            <div class="muted">Откройте бота и подтвердите закрепление (коды на экране):</div>
+            <div class="row" style="justify-content:center;gap:8px">
+              <div class="gcard" style="flex:1;padding:8px"><div class="muted" style="font-size:10px">КОД 1</div><b style="color:var(--cyan);font-size:18px">${esc(bindSess.code1)}</b></div>
+              <div class="gcard" style="flex:1;padding:8px"><div class="muted" style="font-size:10px">КОД 2</div><b style="color:var(--cyan);font-size:18px">${esc(bindSess.code2)}</b></div>
+            </div>
+            ${bindSess.botLink ? `<button class="btn btn-cyan btn-sm" onclick="tgApp&&tgApp.openTelegramLink?tgApp.openTelegramLink('${esc(bindSess.botLink)}'):window.open('${esc(bindSess.botLink)}','_blank')">✈️ Открыть Telegram бота</button>` : ''}
+            <div class="muted">⏳ Ожидаем подтверждения в боте...</div>
+            <button class="btn btn-ghost btn-sm" id="bindCancelBtn">✕ Отменить</button>
+          </div>
+        ` : `
+          <button class="btn btn-cyan" id="bindTgBtn">${u.tgUserId ? '🔄 Перезакрепить аккаунт за другим Telegram' : '🔗 Закрепить аккаунт за Telegram'}</button>
+          ${u.tgUserId ? `<button class="btn btn-ghost" id="unbindTgBtn">🔓 Открепить Telegram</button>` : ''}
+        `}
+        <button class="btn btn-ghost" onclick="_stopTgAuthPoll();openEditNameModal()">✏️ Изменить имя, класс и био</button>
+        <button class="btn btn-danger" onclick="_stopTgAuthPoll();closeModal(true);logoutMiniApp()">Выйти из аккаунта</button>
       </div>
-      <button class="btn btn-ghost" onclick="openEditNameModal()">✏️ Изменить имя, класс и био</button>
-      <button class="btn btn-danger" onclick="closeModal(true);logoutMiniApp()">Войти в другой аккаунт GDZgo</button>
-    </div>
-  </div>`);
+    </div>`);
+    const bc = document.getElementById('bindCancelBtn');
+    if (bc && bindSess) bc.onclick = async ()=>{
+      const tk = bindSess.token; _stopTgAuthPoll(); bindSess = null; renderModal();
+      try{ await api('/api/auth/tg/cancel', { method:'POST', body:JSON.stringify({ token:tk }) }); }catch(_){}
+    };
+    const bb = document.getElementById('bindTgBtn');
+    if (bb) bb.onclick = async ()=>{
+      try{
+        const r = await api('/api/auth/tg/start', { method:'POST', body:JSON.stringify({ mode:'BIND', initData:tgApp?tgApp.initData:'', sourceApp:tgApp?'MiniApp':'Web', deviceModel:navigator.userAgent }) });
+        bindSess = r; renderModal();
+        if (r.botLink){ try{ if (tgApp && tgApp.openTelegramLink) tgApp.openTelegramLink(r.botLink); else window.open(r.botLink, '_blank'); }catch(_){} }
+        _stopTgAuthPoll();
+        _tgAuthTimer = setInterval(async ()=>{
+          if (!bindSess) return _stopTgAuthPoll();
+          try{
+            const pr = await api('/api/auth/tg/poll?token='+encodeURIComponent(bindSess.token));
+            if (pr.status === 'CONFIRMED' && pr.user){
+              _stopTgAuthPoll(); bindSess = null;
+              S.user = pr.user; toast('Аккаунт закреплён за Telegram ✅','gold');
+              renderModal();
+            } else if (pr.status === 'CANCELLED' || pr.status === 'EXPIRED' || pr.status === 'REJECTED'){
+              _stopTgAuthPoll(); bindSess = null; renderModal(); toast('Закрепление отменено', 'err');
+            }
+          }catch(_){}
+        }, 2000);
+      }catch(e){ toast(e.message,'err'); }
+    };
+    const ub = document.getElementById('unbindTgBtn');
+    if (ub) ub.onclick = async ()=>{
+      try{
+        const r = await api('/api/auth/tg/unbind', { method:'POST' });
+        S.user = r.user; toast('Telegram откреплён'); renderModal();
+      }catch(e){ toast(e.message,'err'); }
+    };
+  };
+  renderModal();
 }
 
 async function openPrivacyModal(){
@@ -11316,7 +12820,12 @@ async function openSupportModal(preselectWarnId=null){
     }catch(e){ toast(e.message,'err'); }
   };
 }
-function logoutMiniApp(){ localStorage.removeItem('gdz_ma_token'); S.token=''; S.user=null; render(); }
+async function logoutMiniApp(){
+  localStorage.removeItem('gdz_ma_token');
+  S.token=''; S.user=null;
+  try{ await api('/api/auth/logout', { method:'POST' }); }catch(_){}
+  bootstrapApp();
+}
 
 // ============================================================================
 // SCREEN 5: FULL IN-APP ADMIN HUB (ROUNDED FULLSCREEN SUBSCREENS + 7-TAB AUDIT + 3-TAB PERMS)
@@ -11958,6 +13467,7 @@ async function bootstrapApp(){
     const initData = tgApp ? tgApp.initData : '';
     const r = await api('/api/bootstrap', { method:'POST', body:JSON.stringify({ initData, device:{ model:navigator.platform, os:'Telegram Mini App' } }) });
     S.settings = r.settings || {};
+    S.tgPinnedHint = r.tgPinnedHint || null;
     applyThemeAndGlass();
     startSeasonalRenderer();
     if (!r.authenticated){ S.user = null; render(); return; }
@@ -12293,16 +13803,24 @@ def create_app() -> web.Application:
     app.router.add_get("/", handle_miniapp_page)
     app.router.add_get("/admin", handle_admin_page)
     app.router.add_get("/health", handle_health)
+    app.router.add_get("/tonconnect-manifest.json", api_tonconnect_manifest)
+    app.router.add_get("/tonconnect-icon.png", api_tonconnect_icon)
+    app.router.add_get("/gram-open", api_gram_open_page)
+    app.router.add_get("/tg-wallet-pay", api_tg_wallet_pay_page)
+    app.router.add_post("/api/bot-gram/check", api_bot_gram_check)
+    app.router.add_post("/api/bot-gram/sandbox", api_bot_gram_sandbox)
     app.router.add_post("/tg/webhook/{secret}", handle_tg_webhook)
 
     # Mini App Core & Auth
     app.router.add_post("/api/bootstrap", api_bootstrap)
     app.router.add_post("/api/auth/login", api_miniapp_login)
     app.router.add_post("/api/auth/register", api_miniapp_register)
+    app.router.add_post("/api/auth/logout", api_miniapp_logout)
     app.router.add_post("/api/auth/tg/start", api_tg_auth_start)
     app.router.add_get("/api/auth/tg/poll", api_tg_auth_poll)
     app.router.add_post("/api/auth/tg/poll", api_tg_auth_poll)
     app.router.add_post("/api/auth/tg/cancel", api_tg_auth_cancel)
+    app.router.add_post("/api/auth/tg/unbind", api_tg_unbind)
     app.router.add_post("/api/heartbeat", api_heartbeat)
 
     # Catalog & Blobs
