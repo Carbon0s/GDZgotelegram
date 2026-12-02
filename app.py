@@ -105,6 +105,7 @@ ALL_WEB_PERMS = ["view_dashboard", "view_users", "view_chats", "send_dm", "broad
 DB_POOL: Optional[ConnectionPool] = None
 HTTP_SESSION: Optional[aiohttp.ClientSession] = None
 BOT_POLL_TASK: Optional[asyncio.Task] = None
+LOGIN_ALERTS_TASK: Optional[asyncio.Task] = None
 BOT_ME_USERNAME: str = BOT_USERNAME
 
 # Embedded zlib+base64 compressed geo/world_vector.json (populated for 100% single-file portability)
@@ -710,6 +711,93 @@ def init_bot_tables() -> None:
                     PRIMARY KEY (mat_uid, buyer_uid)
                 );
 
+                CREATE TABLE IF NOT EXISTS banka_crypto_orders (
+                    order_uid SERIAL PRIMARY KEY,
+                    buyer_uid INT NOT NULL,
+                    beneficiary_uid INT DEFAULT 0,
+                    payment_request_id INT DEFAULT 0,
+                    plan_days INT NOT NULL,
+                    order_kind VARCHAR(24) DEFAULT 'PREMIUM',
+                    coins_amount INT DEFAULT 0,
+                    target_bg_id INT DEFAULT 0,
+                    wallet_addr VARCHAR(128) NOT NULL,
+                    amount_gram_nano BIGINT NOT NULL,
+                    expected_rub DOUBLE PRECISION DEFAULT 0,
+                    discount_pct INT DEFAULT 0,
+                    memo_tag VARCHAR(64) UNIQUE NOT NULL,
+                    status_tag VARCHAR(24) DEFAULT 'PENDING',
+                    tx_hash VARCHAR(128) UNIQUE NULL,
+                    sender_addr VARCHAR(128) DEFAULT '',
+                    expected_sender_addr VARCHAR(128) DEFAULT '',
+                    user_tx_hash VARCHAR(128) DEFAULT '',
+                    is_sandbox BOOLEAN DEFAULT FALSE,
+                    created_ms BIGINT NOT NULL,
+                    expires_ms BIGINT NOT NULL,
+                    created_stamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    confirmed_stamp TIMESTAMP NULL
+                );
+                ALTER TABLE banka_crypto_orders ADD COLUMN IF NOT EXISTS order_kind VARCHAR(24) DEFAULT 'PREMIUM';
+                ALTER TABLE banka_crypto_orders ADD COLUMN IF NOT EXISTS coins_amount INT DEFAULT 0;
+                ALTER TABLE banka_crypto_orders ADD COLUMN IF NOT EXISTS expected_sender_addr VARCHAR(128) DEFAULT '';
+                ALTER TABLE banka_crypto_orders ADD COLUMN IF NOT EXISTS user_tx_hash VARCHAR(128) DEFAULT '';
+                ALTER TABLE banka_crypto_orders ADD COLUMN IF NOT EXISTS is_sandbox BOOLEAN DEFAULT FALSE;
+                ALTER TABLE banka_crypto_orders ADD COLUMN IF NOT EXISTS beneficiary_uid INT DEFAULT 0;
+                ALTER TABLE banka_crypto_orders ADD COLUMN IF NOT EXISTS payment_request_id INT DEFAULT 0;
+                ALTER TABLE banka_crypto_orders ADD COLUMN IF NOT EXISTS target_bg_id INT DEFAULT 0;
+                CREATE INDEX IF NOT EXISTS idx_banka_crypto_orders_buyer ON banka_crypto_orders (buyer_uid, order_uid DESC);
+
+                CREATE TABLE IF NOT EXISTS banka_ton_sandbox_txs (
+                    tx_uid SERIAL PRIMARY KEY,
+                    event_id VARCHAR(128) UNIQUE NOT NULL,
+                    recipient_addr VARCHAR(128) NOT NULL,
+                    sender_addr VARCHAR(128) NOT NULL,
+                    amount_nano BIGINT NOT NULL,
+                    comment_txt VARCHAR(128) DEFAULT '',
+                    status_tag VARCHAR(24) DEFAULT 'ok',
+                    event_json TEXT NOT NULL,
+                    created_sec BIGINT NOT NULL,
+                    created_stamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE INDEX IF NOT EXISTS idx_banka_ton_sandbox_txs_rcpt ON banka_ton_sandbox_txs (recipient_addr, tx_uid DESC);
+
+                CREATE TABLE IF NOT EXISTS banka_tg_auth_requests (
+                    req_uid SERIAL PRIMARY KEY,
+                    token VARCHAR(64) UNIQUE NOT NULL,
+                    code1 VARCHAR(12) NOT NULL,
+                    code2 VARCHAR(12) NOT NULL,
+                    mode VARCHAR(24) NOT NULL DEFAULT 'AUTO',
+                    pending_login VARCHAR(100) DEFAULT '',
+                    pending_pass VARCHAR(255) DEFAULT '',
+                    pending_first VARCHAR(100) DEFAULT '',
+                    pending_last VARCHAR(100) DEFAULT '',
+                    pending_class VARCHAR(50) DEFAULT '',
+                    device_model VARCHAR(160) DEFAULT '',
+                    source_app VARCHAR(24) DEFAULT 'APK',
+                    status_tag VARCHAR(24) NOT NULL DEFAULT 'PENDING',
+                    tg_user_id BIGINT DEFAULT 0,
+                    tg_username VARCHAR(120) DEFAULT '',
+                    gdz_user_id INT DEFAULT 0,
+                    gdz_login VARCHAR(100) DEFAULT '',
+                    created_ms BIGINT NOT NULL,
+                    resolved_at TIMESTAMP NULL,
+                    created_stamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+
+                CREATE TABLE IF NOT EXISTS banka_tg_login_alerts (
+                    alert_uid SERIAL PRIMARY KEY,
+                    user_uid INT NOT NULL,
+                    tg_user_id BIGINT NOT NULL,
+                    user_login VARCHAR(100) DEFAULT '',
+                    event_kind VARCHAR(32) NOT NULL DEFAULT 'ВХОД',
+                    device_model VARCHAR(160) DEFAULT '',
+                    source_app VARCHAR(24) DEFAULT 'APK',
+                    event_time_msk VARCHAR(64) NOT NULL DEFAULT '',
+                    status_tag VARCHAR(20) NOT NULL DEFAULT 'PENDING',
+                    created_stamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    sent_stamp TIMESTAMP NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_banka_tg_login_alerts_pending ON banka_tg_login_alerts (status_tag, alert_uid ASC);
+
                 CREATE INDEX IF NOT EXISTS idx_study_archive_desc ON banka_study_archive (arc_uid DESC);
                 CREATE INDEX IF NOT EXISTS idx_chat_messages_room_msg ON banka_chat_messages (room_uid, msg_uid DESC);
                 CREATE INDEX IF NOT EXISTS idx_chat_members_member ON banka_chat_members (member_uid, room_uid);
@@ -751,6 +839,148 @@ def format_msk_dt(ts_val: Any) -> str:
         return datetime.fromtimestamp(msk_ts, tz=timezone.utc).strftime("%d.%m %H:%M МСК")
     except Exception:
         return str(ts_val)[:16]
+
+
+def now_msk_alert_str() -> str:
+    msk = datetime.fromtimestamp(time.time() + 3 * 3600, tz=timezone.utc)
+    return msk.strftime("%d.%m.%Y в %H:%M:%S МСК")
+
+
+def parse_device_from_request(request: Optional[web.Request], body_dev: str = "") -> str:
+    explicit = (body_dev or "").strip()
+    if explicit and explicit not in ("Web", "Unknown"):
+        return explicit[:155]
+    ua = (request.headers.get("User-Agent", "") if request else "").strip()
+    if not ua:
+        return explicit or "Telegram Mini App"
+    if "iPhone" in ua:
+        return "iPhone (Telegram Mini App)"
+    if "iPad" in ua:
+        return "iPad (Telegram Mini App)"
+    m = re.search(r"Android[^;]*;\s*([^;\)]+)", ua)
+    if m:
+        return f"{m.group(1).strip()[:80]} (Mini App)"
+    if "Windows" in ua:
+        return "Windows Browser"
+    if "Macintosh" in ua:
+        return "Mac Browser"
+    if "Linux" in ua:
+        return "Linux Browser"
+    return ua[:120]
+
+
+def queue_login_alert(
+    conn: psycopg.Connection,
+    user_uid: int,
+    user_login: str,
+    event_kind: str = "ВХОД",
+    device_model: str = "",
+    source_app: str = "MiniApp",
+    tg_user_id: Optional[int] = None,
+) -> None:
+    try:
+        with conn.cursor() as cur:
+            resolved_tg = int(tg_user_id or 0)
+            if resolved_tg <= 0:
+                cur.execute(
+                    """
+                    SELECT COALESCE(NULLIF(p.tg_user_id, 0),
+                        (SELECT b.tg_user_id FROM banka_bot_users b WHERE b.gdz_user_id = p.rec_uid ORDER BY b.last_active_at DESC LIMIT 1),
+                        0) AS resolved_tg
+                    FROM banka_profiles_vault p
+                    WHERE p.rec_uid = %s
+                    LIMIT 1
+                    """,
+                    (user_uid,),
+                )
+                row = cur.fetchone()
+                resolved_tg = int((row or {}).get("resolved_tg") or 0)
+            if resolved_tg <= 0:
+                return
+            cur.execute(
+                """
+                INSERT INTO banka_tg_login_alerts
+                    (user_uid, tg_user_id, user_login, event_kind, device_model, source_app, event_time_msk, status_tag)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, 'PENDING')
+                """,
+                (
+                    int(user_uid),
+                    resolved_tg,
+                    (user_login or "")[:95],
+                    (event_kind or "ВХОД")[:30],
+                    (device_model or "Mini App")[:155],
+                    (source_app or "MiniApp")[:20],
+                    now_msk_alert_str()[:60],
+                ),
+            )
+    except Exception:
+        pass
+
+
+MIN_TEST_RUB = 0.01
+NANO_PER_GRAM = 1_000_000_000
+
+
+def calc_discount_val(raw: float, discount_pct: int, floor_val: float = MIN_TEST_RUB) -> float:
+    disc = max(0, min(99, int(discount_pct or 0)))
+    return max(floor_val, float(raw) * (100 - disc) / 100.0)
+
+
+def effective_prem_rub(cfg: dict[str, Any], days: int) -> float:
+    raw = float(cfg.get("prem_10d_rub") or DEFAULT_10D_RUB) if days == 10 else float(cfg.get("prem_30d_rub") or DEFAULT_30D_RUB)
+    return calc_discount_val(raw, int(cfg.get("prem_discount_pct") or 0), MIN_TEST_RUB)
+
+
+def effective_prem_gram(cfg: dict[str, Any], days: int) -> float:
+    rate = float(cfg.get("gram_rub_rate") or DEFAULT_GRAM_RUB_RATE)
+    if rate <= 1e-8:
+        rate = DEFAULT_GRAM_RUB_RATE
+    g_raw = float(cfg.get("prem_10d_gram") or 0) if days == 10 else float(cfg.get("prem_30d_gram") or 0)
+    if g_raw <= 0.0:
+        r_raw = float(cfg.get("prem_10d_rub") or DEFAULT_10D_RUB) if days == 10 else float(cfg.get("prem_30d_rub") or DEFAULT_30D_RUB)
+        g_raw = r_raw / rate
+    return calc_discount_val(g_raw, int(cfg.get("prem_discount_pct") or 0), 1e-9)
+
+
+def effective_stars_price(raw_stars: int, discount_pct: int) -> int:
+    disc = max(0, min(99, int(discount_pct or 0)))
+    return max(1, math.ceil(max(1, int(raw_stars)) * (100 - disc) / 100.0))
+
+
+def nano_from_gram(gram: float) -> int:
+    return max(1, round(float(gram) * NANO_PER_GRAM))
+
+
+def gram_str_from_nano(nano: int) -> str:
+    s = f"{nano / NANO_PER_GRAM:.9f}".rstrip("0").rstrip(".")
+    return s or "0"
+
+
+def normalize_ton_addr_raw(addr: str) -> str:
+    clean = (addr or "").strip()
+    if not clean:
+        return ""
+    m = re.match(r"^(-?\d+):([0-9a-fA-F]{64})$", clean)
+    if m:
+        return f"{m.group(1)}:{m.group(2).lower()}"
+    try:
+        std = clean.replace("-", "+").replace("_", "/")
+        pad = len(std) % 4
+        if pad:
+            std += "=" * (4 - pad)
+        raw = base64.b64decode(std)
+        if len(raw) != 36:
+            return clean.lower()
+        wc = int.from_bytes(raw[1:2], "big", signed=True)
+        return f"{wc}:{raw[2:34].hex()}"
+    except Exception:
+        return clean.lower()
+
+
+def is_same_ton_addr(a: str, b: str) -> bool:
+    na = normalize_ton_addr_raw(a)
+    nb = normalize_ton_addr_raw(b)
+    return bool(na and na == nb)
 
 
 def decode_raw_b64(raw: str) -> bytes:
@@ -2693,6 +2923,9 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
         cb = update["callback_query"]
         cb_id = cb.get("id")
         data = cb.get("data") or ""
+        cb_from = cb.get("from") or {}
+        cb_tg_uid = int(cb_from.get("id") or 0)
+        cb_tg_uname = (cb_from.get("username") or "").strip()
         msg = cb.get("message") or {}
         chat_id = (msg.get("chat") or {}).get("id")
         msg_id = msg.get("message_id")
@@ -2712,6 +2945,76 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
             if cancelled and chat_id and msg_id:
                 await tg_api("deleteMessage", {"chat_id": chat_id, "message_id": msg_id})
                 await tg_send_text(int(chat_id), f"❌ Заказ <b>{html_lib.escape(code)}</b> отменён.")
+        elif data.startswith("tgauth_ok:"):
+            tok = data.split(":", 1)[1].strip()
+
+            def _confirm_auth(conn):
+                upsert_bot_user(conn, cb_from)
+                with conn.cursor() as cur:
+                    cur.execute("SELECT * FROM banka_tg_auth_requests WHERE token=%s FOR UPDATE", (tok,))
+                    req_row = cur.fetchone()
+                    if not req_row:
+                        return "not_found", None, None
+                    if (req_row.get("status_tag") or "").upper() != "PENDING":
+                        return "already", req_row, None
+                    created_ms = int(req_row.get("created_ms") or 0)
+                    if created_ms > 0 and (now_ms() - created_ms) > 600_000:
+                        cur.execute("UPDATE banka_tg_auth_requests SET status_tag='EXPIRED' WHERE token=%s", (tok,))
+                        return "expired", req_row, None
+                    u_row, is_new = _find_or_create_miniapp_user_for_tg(conn, cb_from)
+                    cur.execute(
+                        """
+                        UPDATE banka_tg_auth_requests
+                        SET status_tag='CONFIRMED',
+                            tg_user_id=%s,
+                            tg_username=%s,
+                            gdz_user_id=%s,
+                            gdz_login=%s,
+                            resolved_at=CURRENT_TIMESTAMP
+                        WHERE token=%s
+                        """,
+                        (cb_tg_uid, cb_tg_uname[:120], int(u_row["rec_uid"]), u_row["entry_tag"], tok),
+                    )
+                    cur.execute("UPDATE banka_bot_users SET gdz_user_id=%s, gdz_login=%s WHERE tg_user_id=%s", (u_row["rec_uid"], u_row["entry_tag"], cb_tg_uid))
+                    ev_kind = "РЕГИСТРАЦИЯ" if is_new else "ВХОД"
+                    queue_login_alert(
+                        conn,
+                        int(u_row["rec_uid"]),
+                        u_row["entry_tag"],
+                        ev_kind,
+                        req_row.get("device_model") or "Устройство",
+                        req_row.get("source_app") or "MiniApp",
+                        cb_tg_uid,
+                    )
+                    return "ok", req_row, u_row
+
+            st_auth, req_row, u_row = await run_db(_confirm_auth)
+            if st_auth == "ok" and u_row:
+                await tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "✅ Вход подтверждён!"})
+                if chat_id and msg_id:
+                    await tg_api("editMessageReplyMarkup", {"chat_id": chat_id, "message_id": msg_id, "reply_markup": {"inline_keyboard": []}})
+                if chat_id:
+                    await tg_send_text(
+                        int(chat_id),
+                        f"✅ <b>Вход в аккаунт @{html_lib.escape(u_row['entry_tag'])} подтверждён!</b>\nВернитесь в приложение — авторизация завершится автоматически.",
+                    )
+            elif st_auth == "expired":
+                await tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "⏰ Срок действия запроса истёк"})
+            else:
+                await tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Запрос уже обработан или не найден"})
+        elif data.startswith("tgauth_no:"):
+            tok = data.split(":", 1)[1].strip()
+
+            def _reject_auth(conn):
+                with conn.cursor() as cur:
+                    cur.execute("UPDATE banka_tg_auth_requests SET status_tag='CANCELLED', resolved_at=CURRENT_TIMESTAMP WHERE token=%s AND status_tag='PENDING' RETURNING token", (tok,))
+                    return cur.fetchone() is not None
+
+            rejected = await run_db(_reject_auth)
+            await tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Вход отклонён" if rejected else "Запрос не активен"})
+            if rejected and chat_id and msg_id:
+                await tg_api("editMessageReplyMarkup", {"chat_id": chat_id, "message_id": msg_id, "reply_markup": {"inline_keyboard": []}})
+                await tg_send_text(int(chat_id), "❌ <b>Запрос на вход в GDZgo отклонён.</b>")
         else:
             await tg_api("answerCallbackQuery", {"callback_query_id": cb_id})
         return
@@ -2754,6 +3057,48 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
     if text.startswith("/start"):
         parts = text.split(maxsplit=1)
         arg = parts[1].strip() if len(parts) > 1 else ""
+        if arg.startswith("tgauth_"):
+            tok = arg[7:].strip()
+
+            def _load_auth(conn):
+                with conn.cursor() as cur:
+                    cur.execute("SELECT * FROM banka_tg_auth_requests WHERE token=%s LIMIT 1", (tok,))
+                    r = cur.fetchone()
+                    if r and (r.get("status_tag") or "").upper() == "PENDING":
+                        created_ms = int(r.get("created_ms") or 0)
+                        if created_ms > 0 and (now_ms() - created_ms) > 600_000:
+                            cur.execute("UPDATE banka_tg_auth_requests SET status_tag='EXPIRED' WHERE token=%s", (tok,))
+                            r["status_tag"] = "EXPIRED"
+                    return r
+
+            req_row = await run_db(_load_auth)
+            if not req_row:
+                await tg_send_text(chat_id, "❌ Запрос на вход не найден или устарел.")
+            elif (req_row.get("status_tag") or "").upper() != "PENDING":
+                await tg_send_text(chat_id, f"ℹ️ Запрос уже обработан ({html_lib.escape(str(req_row.get('status_tag')))}).")
+            else:
+                dev = html_lib.escape(req_row.get("device_model") or "Устройство")
+                src = html_lib.escape(req_row.get("source_app") or "GDZgo")
+                c1 = html_lib.escape(str(req_row.get("code1") or ""))
+                c2 = html_lib.escape(str(req_row.get("code2") or ""))
+                kb = {
+                    "inline_keyboard": [
+                        [{"text": f"✅ Подтвердить вход ({c2})", "callback_data": f"tgauth_ok:{tok}"}],
+                        [{"text": "❌ Отклонить", "callback_data": f"tgauth_no:{tok}"}],
+                    ]
+                }
+                await tg_send_text(
+                    chat_id,
+                    (
+                        "🔐 <b>Подтверждение входа в GDZgo</b>\n\n"
+                        f"📱 Устройство: <b>{dev}</b> ({src})\n"
+                        f"🔢 Код проверки (сверьте с экраном): <code>{c1}</code>\n\n"
+                        "Если коды совпадают и это вы, нажмите кнопку ниже:"
+                    ),
+                    reply_markup=kb,
+                )
+            return
+
         if arg.startswith("pay_"):
             code = arg[4:].strip().upper()
 
@@ -3019,6 +3364,9 @@ def serialize_user(row: dict[str, Any], viewer_is_admin: bool = False, viewer_is
 
 def serialize_settings(row: dict[str, Any]) -> dict[str, Any]:
     sbot = (row.get("stars_bot_username") or BOT_ME_USERNAME or BOT_USERNAME or "").strip().lstrip("@")
+    disc = int(row.get("prem_discount_pct") or 0)
+    s10_raw = int(row.get("stars_10d_price") or DEFAULT_10D_STARS)
+    s30_raw = int(row.get("stars_30d_price") or DEFAULT_30D_STARS)
     return {
         "maintenanceEnabled": bool(row.get("maint_flag")),
         "maintenanceAllowModerators": bool(row.get("maint_mod_flag")),
@@ -3035,14 +3383,20 @@ def serialize_settings(row: dict[str, Any]) -> dict[str, Any]:
         "premium30dGram": float(row.get("prem_30d_gram") or 0),
         "premium10dRub": float(row.get("prem_10d_rub") or DEFAULT_10D_RUB),
         "premium10dGram": float(row.get("prem_10d_gram") or 0),
-        "premiumDiscountPercent": int(row.get("prem_discount_pct") or 0),
+        "premiumDiscountPercent": disc,
         "gramRubRate": float(row.get("gram_rub_rate") or DEFAULT_GRAM_RUB_RATE),
         "coinsPerRub": float(row.get("coins_per_rub") or DEFAULT_COINS_PER_RUB),
         "tonWalletAddress": row.get("ton_wallet_addr") or DEFAULT_ADMIN_WALLET,
         "paymentSandbox": bool(row.get("payment_sandbox_flag")),
         "starsBotUsername": sbot,
-        "stars10dPrice": int(row.get("stars_10d_price") or DEFAULT_10D_STARS),
-        "stars30dPrice": int(row.get("stars_30d_price") or DEFAULT_30D_STARS),
+        "stars10dPrice": s10_raw,
+        "stars30dPrice": s30_raw,
+        "effective10dRub": round(effective_prem_rub(row, 10), 4),
+        "effective30dRub": round(effective_prem_rub(row, 30), 4),
+        "effective10dGram": round(effective_prem_gram(row, 10), 6),
+        "effective30dGram": round(effective_prem_gram(row, 30), 6),
+        "effective10dStars": effective_stars_price(s10_raw, disc),
+        "effective30dStars": effective_stars_price(s30_raw, disc),
         "coinsPerStar": float(row.get("coins_per_star") or DEFAULT_COINS_PER_STAR),
         "forceDisableGlassApp": bool(row.get("force_disable_glass_app")),
         "forceDisableGlassMiniApp": bool(row.get("force_disable_glass_miniapp")),
@@ -3125,7 +3479,7 @@ async def get_web_admin_session(request: web.Request) -> Optional[dict[str, Any]
     }
 
 
-def _create_miniapp_user_for_tg(conn: psycopg.Connection, tg_user: dict[str, Any]) -> dict[str, Any]:
+def _find_or_create_miniapp_user_for_tg(conn: psycopg.Connection, tg_user: dict[str, Any]) -> tuple[dict[str, Any], bool]:
     tg_uid = int(tg_user.get("id") or 0)
     uname = (tg_user.get("username") or "").strip()
     fname = (tg_user.get("first_name") or "").strip() or "Ученик"
@@ -3134,14 +3488,14 @@ def _create_miniapp_user_for_tg(conn: psycopg.Connection, tg_user: dict[str, Any
         cur.execute(f"SELECT {USER_SELECT_SQL} FROM banka_profiles_vault WHERE tg_user_id=%s ORDER BY rec_uid ASC LIMIT 1", (tg_uid,))
         existing = cur.fetchone()
         if existing:
-            return existing
+            return existing, False
         base_login = f"tg_{tg_uid}"
         cur.execute(f"SELECT {USER_SELECT_SQL} FROM banka_profiles_vault WHERE LOWER(entry_tag)=LOWER(%s)", (base_login,))
         by_login = cur.fetchone()
         if by_login:
             cur.execute("UPDATE banka_profiles_vault SET tg_user_id=%s WHERE rec_uid=%s", (tg_uid, by_login["rec_uid"]))
             cur.execute(f"SELECT {USER_SELECT_SQL} FROM banka_profiles_vault WHERE rec_uid=%s", (by_login["rec_uid"],))
-            return cur.fetchone()
+            return cur.fetchone(), False
 
         pwd_hash = hash_password_pbkdf2(secrets.token_hex(16))
         gcode = random_guard_code()
@@ -3166,7 +3520,70 @@ def _create_miniapp_user_for_tg(conn: psycopg.Connection, tg_user: dict[str, Any
             """,
             (tg_uid, uname[:120], fname[:160], lname[:160], new_row["rec_uid"], base_login),
         )
-        return new_row
+        return new_row, True
+
+
+def _create_miniapp_user_for_tg(conn: psycopg.Connection, tg_user: dict[str, Any]) -> dict[str, Any]:
+    row, _ = _find_or_create_miniapp_user_for_tg(conn, tg_user)
+    return row
+
+
+async def login_alerts_worker() -> None:
+    if not BOT_TOKEN:
+        return
+    while True:
+        try:
+            def _claim(conn):
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT alert_uid, user_uid, tg_user_id, user_login, event_kind, device_model, source_app, event_time_msk
+                        FROM banka_tg_login_alerts
+                        WHERE status_tag = 'PENDING'
+                        ORDER BY alert_uid ASC
+                        LIMIT 15
+                        FOR UPDATE SKIP LOCKED
+                        """
+                    )
+                    rows = cur.fetchall()
+                    if not rows:
+                        return []
+                    ids = [int(r["alert_uid"]) for r in rows]
+                    cur.execute("UPDATE banka_tg_login_alerts SET status_tag='SENDING' WHERE alert_uid = ANY(%s)", (ids,))
+                    return rows
+
+            pending = await run_db(_claim)
+            for al in pending:
+                aid = int(al["alert_uid"])
+                tg_id = int(al["tg_user_id"])
+                u_login = html_lib.escape(al.get("user_login") or "")
+                ev = (al.get("event_kind") or "ВХОД").upper()
+                dev = html_lib.escape(al.get("device_model") or "Устройство")
+                src = html_lib.escape(al.get("source_app") or "GDZgo")
+                t_msk = html_lib.escape(al.get("event_time_msk") or now_msk_alert_str())
+                title = "🆕 <b>Регистрация в GDZgo</b>" if "РЕГ" in ev or "REG" in ev else "🔐 <b>Вход в аккаунт GDZgo</b>"
+                txt = (
+                    f"{title}\n\n"
+                    f"👤 Ник: <b>@{u_login}</b>\n"
+                    f"🕒 Время: <b>{t_msk}</b>\n"
+                    f"📱 Устройство: <b>{dev}</b> ({src})"
+                )
+                res_tg = await tg_send_text(tg_id, txt)
+                ok = bool(res_tg.get("ok"))
+
+                def _finish(conn, alert_id=aid, is_ok=ok):
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "UPDATE banka_tg_login_alerts SET status_tag=%s, sent_stamp=CURRENT_TIMESTAMP WHERE alert_uid=%s",
+                            ("SENT" if is_ok else "FAILED", alert_id),
+                        )
+
+                await run_db(_finish)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning("login_alerts_worker error: %s", e)
+        await asyncio.sleep(4)
 
 
 # ---------- AiPromptRouter Python Port (Exact 4-Domain + Blind Photo Routing) ----------
@@ -3303,6 +3720,7 @@ async def api_bootstrap(request: web.Request) -> web.Response:
 
     tg_info = verify_telegram_init_data(init_data)
     cur_user = await get_current_miniapp_user(request)
+    dev_str = parse_device_from_request(request, str(dev_info.get("model") or ""))
 
     def _work(conn):
         with conn.cursor() as cur:
@@ -3312,7 +3730,17 @@ async def api_bootstrap(request: web.Request) -> web.Response:
         if tg_info and tg_info.get("user"):
             tg_user = tg_info["user"]
             upsert_bot_user(conn, tg_user)
-            u_row = _create_miniapp_user_for_tg(conn, tg_user)
+            u_row, is_new_tg = _find_or_create_miniapp_user_for_tg(conn, tg_user)
+            if not cur_user and u_row:
+                queue_login_alert(
+                    conn,
+                    int(u_row["rec_uid"]),
+                    u_row.get("entry_tag") or "",
+                    "РЕГИСТРАЦИЯ" if is_new_tg else "ВХОД",
+                    dev_str,
+                    "MiniApp",
+                    int(tg_user.get("id") or 0),
+                )
         elif cur_user:
             with conn.cursor() as cur:
                 cur.execute(f"SELECT {USER_SELECT_SQL} FROM banka_profiles_vault WHERE rec_uid=%s", (cur_user["id"],))
@@ -3401,6 +3829,7 @@ async def api_miniapp_login(request: web.Request) -> web.Response:
     login_str = (body.get("login") or "").strip()
     pwd_str = (body.get("password") or "").strip()
     init_data = (body.get("initData") or "").strip()
+    dev_str = parse_device_from_request(request, str(body.get("deviceModel") or ""))
     tg_info = verify_telegram_init_data(init_data)
     if not login_str or not pwd_str:
         return web.json_response({"error": "Введите логин и пароль"}, status=400)
@@ -3419,6 +3848,7 @@ async def api_miniapp_login(request: web.Request) -> web.Response:
                     cur.execute("UPDATE banka_bot_users SET gdz_user_id=%s, gdz_login=%s WHERE tg_user_id=%s", (u["rec_uid"], u["entry_tag"], tg_uid))
                     cur.execute(f"SELECT {USER_SELECT_SQL} FROM banka_profiles_vault WHERE rec_uid=%s", (u["rec_uid"],))
                     u = cur.fetchone()
+            queue_login_alert(conn, int(u["rec_uid"]), u["entry_tag"], "ВХОД", dev_str, "MiniApp")
             cur.execute("SELECT * FROM banka_system_config WHERE cfg_uid=1")
             cfg = cur.fetchone() or {}
             return u, cfg
@@ -3442,6 +3872,7 @@ async def api_miniapp_register(request: web.Request) -> web.Response:
     sclass = (body.get("schoolClass") or "9А").strip() or "9А"
     ref_in = (body.get("referralCode") or "").strip()
     init_data = (body.get("initData") or "").strip()
+    dev_str = parse_device_from_request(request, str(body.get("deviceModel") or ""))
     tg_info = verify_telegram_init_data(init_data)
 
     if len(login_str) < 3 or len(pwd_str) < 4 or not first:
@@ -3474,6 +3905,7 @@ async def api_miniapp_register(request: web.Request) -> web.Response:
             u_row = cur.fetchone()
             if tg_uid:
                 cur.execute("UPDATE banka_bot_users SET gdz_user_id=%s, gdz_login=%s WHERE tg_user_id=%s", (u_row["rec_uid"], login_str, tg_uid))
+                queue_login_alert(conn, int(u_row["rec_uid"]), login_str, "РЕГИСТРАЦИЯ", dev_str, "MiniApp", tg_uid)
             cur.execute("SELECT * FROM banka_system_config WHERE cfg_uid=1")
             cfg = cur.fetchone() or {}
             return (u_row, cfg), None
@@ -3487,6 +3919,108 @@ async def api_miniapp_register(request: web.Request) -> web.Response:
     resp = web.json_response({"ok": True, "token": tok, "user": u_ser, "settings": serialize_settings(cfg_row)})
     set_miniapp_cookie(resp, tok, request)
     return resp
+
+
+async def api_tg_auth_start(request: web.Request) -> web.Response:
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    dev_str = parse_device_from_request(request, str(body.get("deviceModel") or ""))
+    src_app = (body.get("sourceApp") or "MiniApp")[:20]
+    token = secrets.token_hex(12)
+    matching_code = str(100_000 + secrets.randbelow(900_000))
+    ms_now = now_ms()
+
+    def _ins(conn):
+        with conn.cursor() as cur:
+            cur.execute("SELECT stars_bot_username FROM banka_system_config WHERE cfg_uid=1")
+            cfg = cur.fetchone() or {}
+            cur.execute(
+                """
+                INSERT INTO banka_tg_auth_requests
+                    (token, code1, code2, mode, device_model, source_app, status_tag, created_ms)
+                VALUES (%s, %s, %s, 'AUTO', %s, %s, 'PENDING', %s)
+                RETURNING req_uid
+                """,
+                (token, matching_code, matching_code, dev_str[:155], src_app, ms_now),
+            )
+            rid = int(cur.fetchone()["req_uid"])
+            bot_u = (cfg.get("stars_bot_username") or BOT_ME_USERNAME or BOT_USERNAME or "").strip().lstrip("@")
+            return rid, bot_u
+
+    rid, bot_u = await run_db(_ins)
+    bot_link = f"https://t.me/{bot_u}?start=tgauth_{token}" if bot_u else ""
+    return web.json_response({
+        "ok": True,
+        "id": rid,
+        "token": token,
+        "code1": matching_code,
+        "code2": matching_code,
+        "status": "PENDING",
+        "botUsername": bot_u,
+        "botLink": bot_link,
+    })
+
+
+async def api_tg_auth_poll(request: web.Request) -> web.Response:
+    token = (request.query.get("token") or "").strip()
+    if not token and request.can_read_body:
+        try:
+            b = await request.json()
+            token = (b.get("token") or "").strip()
+        except Exception:
+            pass
+    if not token:
+        return web.json_response({"error": "Missing token"}, status=400)
+
+    def _poll(conn):
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM banka_tg_auth_requests WHERE token=%s LIMIT 1", (token,))
+            r = cur.fetchone()
+            if not r:
+                return None, None, {}
+            st = (r.get("status_tag") or "PENDING").upper()
+            created_ms = int(r.get("created_ms") or 0)
+            if st == "PENDING" and created_ms > 0 and (now_ms() - created_ms) > 600_000:
+                st = "EXPIRED"
+                cur.execute("UPDATE banka_tg_auth_requests SET status_tag='EXPIRED' WHERE token=%s", (token,))
+            u_row = None
+            if st == "CONFIRMED" and int(r.get("gdz_user_id") or 0) > 0:
+                cur.execute(f"SELECT {USER_SELECT_SQL} FROM banka_profiles_vault WHERE rec_uid=%s LIMIT 1", (int(r["gdz_user_id"]),))
+                u_row = cur.fetchone()
+            cur.execute("SELECT * FROM banka_system_config WHERE cfg_uid=1")
+            cfg = cur.fetchone() or {}
+            return st, u_row, cfg
+
+    st, u_row, cfg = await run_db(_poll)
+    if st is None:
+        return web.json_response({"error": "Запрос не найден"}, status=404)
+    if st == "CONFIRMED" and u_row:
+        u_ser = serialize_user(u_row, viewer_is_admin=(u_row.get("rank_badge") or "").upper() == "ADMIN", viewer_is_self=True)
+        tok = sign_miniapp_token(u_ser["id"], u_ser.get("tgUserId") or 0)
+        resp = web.json_response({
+            "ok": True,
+            "status": "CONFIRMED",
+            "authenticated": True,
+            "token": tok,
+            "user": u_ser,
+            "settings": serialize_settings(cfg),
+        })
+        set_miniapp_cookie(resp, tok, request)
+        return resp
+    return web.json_response({"ok": True, "status": st, "authenticated": False})
+
+
+async def api_tg_auth_cancel(request: web.Request) -> web.Response:
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    token = (body.get("token") or "").strip()
+    if token:
+        await run_db(lambda c: c.cursor().execute("UPDATE banka_tg_auth_requests SET status_tag='CANCELLED' WHERE token=%s AND status_tag='PENDING'", (token,)))
+    return web.json_response({"ok": True})
 
 
 async def api_heartbeat(request: web.Request) -> web.Response:
@@ -4172,6 +4706,50 @@ async def api_geo_render(request: web.Request) -> web.Response:
 
 
 # ---------- AI TUTOR ENDPOINTS ----------
+def _normalize_ai_messages(msgs: list[dict[str, Any]], mode: str = "DETAILED") -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for m in (msgs or [])[-40:]:
+        if not isinstance(m, dict):
+            continue
+        raw_imgs: list[str] = []
+        data_imgs: list[str] = []
+        candidates: list[Any] = []
+        if m.get("imageBase64"):
+            candidates.append(m.get("imageBase64"))
+        if isinstance(m.get("extraImagesBase64"), list):
+            candidates.extend(m.get("extraImagesBase64") or [])
+        if isinstance(m.get("images"), list):
+            candidates.extend(m.get("images") or [])
+        for im in candidates:
+            s = str(im or "").strip()
+            if not s:
+                continue
+            b64 = clean_b64_for_storage(s) or ""
+            if not b64 or b64 in raw_imgs:
+                continue
+            raw_imgs.append(b64)
+            data_url = s if s.startswith("data:") else f"data:image/jpeg;base64,{b64}"
+            data_imgs.append(data_url)
+            if len(raw_imgs) >= 5:
+                break
+        item: dict[str, Any] = {
+            "id": str(m.get("id") or secrets.token_hex(8)),
+            "role": str(m.get("role") or "user"),
+            "content": str(m.get("content") or ""),
+            "modeUsed": str(m.get("modeUsed") or mode or "DETAILED").upper(),
+            "timestamp": str(m.get("timestamp") or ""),
+        }
+        if raw_imgs:
+            item["imageBase64"] = raw_imgs[0]
+            if len(raw_imgs) > 1:
+                item["extraImagesBase64"] = raw_imgs[1:]
+            item["images"] = data_imgs
+        else:
+            item["images"] = []
+        out.append(item)
+    return out
+
+
 async def api_ai_chats_list(request: web.Request) -> web.Response:
     user = await get_current_miniapp_user(request)
     if not user:
@@ -4185,11 +4763,12 @@ async def api_ai_chats_list(request: web.Request) -> web.Response:
     rows = await run_db(_load)
     chats = []
     for r in rows:
+        raw_msgs = parse_json_safe(r.get("payload_json"), [])
         chats.append({
             "id": r["chat_uid"],
             "title": r["title_txt"],
             "mode": r["mode_tag"],
-            "messages": parse_json_safe(r.get("payload_json"), []),
+            "messages": _normalize_ai_messages(raw_msgs if isinstance(raw_msgs, list) else [], str(r.get("mode_tag") or "DETAILED")),
             "updatedAt": r["updated_stamp"],
         })
     return web.json_response({"chats": chats})
@@ -4210,13 +4789,7 @@ async def api_ai_chat_delete(request: web.Request) -> web.Response:
 
 
 def _save_ai_chat_sync(conn: psycopg.Connection, chat_id: str, owner_uid: int, title: str, mode: str, msgs: list[dict[str, Any]]) -> None:
-    compact_msgs = []
-    for m in msgs[-30:]:
-        compact_msgs.append({
-            "role": m.get("role", "user"),
-            "content": m.get("content", ""),
-            "images": (m.get("images") or [])[:5],
-        })
+    compact_msgs = _normalize_ai_messages(msgs[-30:], mode)
     ts = datetime.now(timezone.utc).isoformat()
     with conn.cursor() as cur:
         cur.execute(
@@ -4362,12 +4935,16 @@ def _serialize_chat_msg(row: dict[str, Any], viewer_uid: int, reactions_map: dic
     if media_url and token_qs:
         media_url += f"?t={urllib.parse.quote(token_qs)}"
     pr = pay_req_map.get(int(row.get("payment_req_uid") or 0))
+    raw_grole = (row.get("sender_group_role") or ("ADMIN" if row.get("sender_is_group_admin") else "")).upper()
+    if row.get("sender_is_stealth_admin"):
+        raw_grole = ""
     return {
         "id": mid,
         "roomId": int(row["room_uid"]),
         "senderId": sender_uid,
         "senderName": row.get("sender_name") or row.get("sender_login") or f"User #{sender_uid}",
         "senderRole": (row.get("sender_role") or "STUDENT").upper(),
+        "senderGroupRole": raw_grole,
         "senderHidePrefix": bool(row.get("sender_hide_prefix")),
         "senderAvatarUrl": f"/api/avatar/{sender_uid}" if row.get("sender_has_avatar") else "",
         "senderAccent": row.get("sender_accent") or "cyan",
@@ -4584,18 +5161,17 @@ async def api_chats_users_search(request: web.Request) -> web.Response:
     user = await get_current_miniapp_user(request)
     if not user:
         return web.json_response({"error": "Unauthorized"}, status=401)
-    q = (request.query.get("q") or "").strip().lower()
+    q = (request.query.get("q") or "").strip().lower().lstrip("@")
+    if len(q) < 3:
+        return web.json_response({"users": [], "minLengthRequired": True})
 
     def _search(conn):
         with conn.cursor() as cur:
-            if q:
-                like = f"%{q}%"
-                cur.execute(
-                    f"SELECT {USER_SELECT_SQL} FROM banka_profiles_vault WHERE rec_uid<>%s AND (LOWER(entry_tag) LIKE %s OR LOWER(title_first||' '||title_last) LIKE %s OR LOWER(chat_username) LIKE %s) ORDER BY online_flag DESC, rec_uid DESC LIMIT 40",
-                    (user["id"], like, like, like),
-                )
-            else:
-                cur.execute(f"SELECT {USER_SELECT_SQL} FROM banka_profiles_vault WHERE rec_uid<>%s ORDER BY online_flag DESC, rec_uid DESC LIMIT 40", (user["id"],))
+            like = f"%{q}%"
+            cur.execute(
+                f"SELECT {USER_SELECT_SQL} FROM banka_profiles_vault WHERE rec_uid<>%s AND (LOWER(entry_tag) LIKE %s OR LOWER(title_first||' '||title_last) LIKE %s OR LOWER(chat_username) LIKE %s) ORDER BY online_flag DESC, rec_uid DESC LIMIT 40",
+                (user["id"], like, like, like),
+            )
             return cur.fetchall()
 
     rows = await run_db(_search)
@@ -4726,9 +5302,12 @@ async def api_room_messages(request: web.Request) -> web.Response:
                        p.entry_tag AS sender_login, (p.title_first||' '||p.title_last) AS sender_name,
                        p.rank_badge AS sender_role, p.hide_role_prefix AS sender_hide_prefix,
                        (CASE WHEN COALESCE(p.avatar_b64,'')<>'' THEN TRUE ELSE FALSE END) AS sender_has_avatar,
-                       p.avatar_accent AS sender_accent, p.nick_color_1 AS sender_nick1, p.nick_color_2 AS sender_nick2
+                       p.avatar_accent AS sender_accent, p.nick_color_1 AS sender_nick1, p.nick_color_2 AS sender_nick2,
+                       cm_s.group_role AS sender_group_role, cm_s.is_group_admin AS sender_is_group_admin,
+                       COALESCE(cm_s.is_stealth_admin, FALSE) AS sender_is_stealth_admin
                 FROM banka_chat_messages m
                 LEFT JOIN banka_profiles_vault p ON p.rec_uid = m.sender_uid
+                LEFT JOIN banka_chat_members cm_s ON cm_s.room_uid = m.room_uid AND cm_s.member_uid = m.sender_uid
                 WHERE m.room_uid=%s
                 ORDER BY m.msg_uid DESC LIMIT 120
                 """,
@@ -4839,7 +5418,8 @@ async def api_room_send_message(request: web.Request) -> web.Response:
         return web.json_response({"error": "Unauthorized"}, status=401)
     rid = int(request.match_info["room_id"])
     body = await request.json()
-    kind = (body.get("kind") or "TEXT").upper()
+    raw_kind = (body.get("kind") or "TEXT").upper()
+    kind = "SHARED_MATERIAL" if raw_kind == "MATERIAL" else ("SHARED_AI_CHAT" if raw_kind == "AI_CHAT" else raw_kind)
     text_body = (body.get("text") or "").strip()
     media_b64 = clean_b64_for_storage(body.get("mediaBase64"))
     media_name = (body.get("mediaName") or "")[:240]
@@ -4847,6 +5427,14 @@ async def api_room_send_message(request: web.Request) -> web.Response:
     coin_price = max(0, int(body.get("coinPrice") or 0))
     reply_id = int(body["replyToId"]) if body.get("replyToId") else None
     fwd_from = (body.get("forwardedFromName") or "")[:150]
+    shared_ai_json = body.get("sharedAiJson") or ""
+    if kind == "SHARED_AI_CHAT" and shared_ai_json:
+        try:
+            parsed_ai = json.loads(shared_ai_json)
+            if isinstance(parsed_ai, list):
+                shared_ai_json = json.dumps(_normalize_ai_messages(parsed_ai), ensure_ascii=False)
+        except Exception:
+            pass
 
     def _send(conn):
         uid = user["id"]
@@ -4886,7 +5474,7 @@ async def api_room_send_message(request: web.Request) -> web.Response:
                     fwd_from, media_name, media_b64 or "", voice_sec,
                     body.get("sharedMatId"), (body.get("sharedMatTitle") or "")[:240], (body.get("sharedMatSubject") or "")[:70],
                     (body.get("sharedMatClass") or "")[:40], bool(body.get("sharedMatPremium")),
-                    (body.get("sharedAiId") or "")[:70], (body.get("sharedAiTitle") or "")[:240], body.get("sharedAiJson") or "",
+                    (body.get("sharedAiId") or "")[:70], (body.get("sharedAiTitle") or "")[:240], shared_ai_json,
                     coin_price,
                 ),
             )
@@ -5231,6 +5819,34 @@ async def api_group_action(request: web.Request) -> web.Response:
                 if not can_mod:
                     return "Недостаточно прав модерации"
                 target = int(body.get("targetUid") or 0)
+                if target <= 0 or (target == uid and not user["isAdmin"]):
+                    return "Нельзя применить действие к этому пользователю"
+                cur.execute(
+                    """
+                    SELECT cm.group_role, cm.is_group_admin, cm.is_stealth_admin,
+                           p.rank_badge AS proj_role, r.creator_uid
+                    FROM banka_chat_members cm
+                    JOIN banka_profiles_vault p ON p.rec_uid = cm.member_uid
+                    JOIN banka_chat_rooms r ON r.room_uid = cm.room_uid
+                    WHERE cm.room_uid=%s AND cm.member_uid=%s
+                    """,
+                    (rid, target),
+                )
+                t_row = cur.fetchone()
+                if not t_row:
+                    return "Участник не найден в группе"
+                t_proj_adm = (t_row.get("proj_role") or "").upper() == "ADMIN"
+                t_grole = (t_row.get("group_role") or ("ADMIN" if t_row.get("is_group_admin") else "MEMBER")).upper()
+                if int(t_row.get("creator_uid") or 0) == target and t_grole not in ("CREATOR", "OWNER"):
+                    t_grole = "OWNER"
+                # Project ADMIN & stealth admin can moderate ANYONE (including group mods, admins, owners/creators)
+                if not user["isAdmin"]:
+                    if t_proj_adm:
+                        return "Нельзя модерировать администратора проекта"
+                    if t_grole in ("CREATOR", "OWNER"):
+                        return "Создателя группы может модерировать только администратор проекта"
+                    if t_grole == "ADMIN" and me_role not in ("CREATOR", "OWNER"):
+                        return "Только создатель группы или администратор проекта может управлять админом группы"
                 act = body.get("act") or ""
                 if act == "mute":
                     until_ms = body.get("untilMs")
@@ -5259,10 +5875,12 @@ async def api_group_action(request: web.Request) -> web.Response:
                     cur.execute("UPDATE banka_chat_members SET is_group_admin=FALSE, group_role='MEMBER', group_perms_json='' WHERE room_uid=%s AND member_uid=%s", (rid, target))
                 elif act == "set_role_perms":
                     grole = (body.get("groupRole") or "MEMBER").upper()
+                    if t_grole in ("CREATOR", "OWNER") and not user["isAdmin"]:
+                        grole = t_grole
                     gperms = body.get("permissions") or {}
                     cur.execute(
                         "UPDATE banka_chat_members SET is_group_admin=%s, group_role=%s, group_perms_json=%s WHERE room_uid=%s AND member_uid=%s",
-                        (grole == "ADMIN", grole, json.dumps(gperms, ensure_ascii=False), rid, target),
+                        (grole in ("ADMIN", "OWNER", "CREATOR"), grole, json.dumps(gperms, ensure_ascii=False), rid, target),
                     )
             else:
                 return "Неизвестное действие"
@@ -5707,11 +6325,13 @@ async def api_stars_create_order(request: web.Request) -> web.Response:
             elif kind == "PREMIUM_10":
                 plan_days = 10
                 coins_amt = 0
-                stars = max(1, int(cfg.get("stars_10d_price") or DEFAULT_10D_STARS))
+                disc = int(cfg.get("prem_discount_pct") or 0)
+                stars = effective_stars_price(int(cfg.get("stars_10d_price") or DEFAULT_10D_STARS), disc)
             else:
                 plan_days = 30
                 coins_amt = 0
-                stars = max(1, int(cfg.get("stars_30d_price") or DEFAULT_30D_STARS))
+                disc = int(cfg.get("prem_discount_pct") or 0)
+                stars = effective_stars_price(int(cfg.get("stars_30d_price") or DEFAULT_30D_STARS), disc)
 
             pay_code = secrets.token_hex(4).upper()
             ms_now = now_ms()
@@ -5790,6 +6410,722 @@ async def api_stars_ack_celebrated(request: web.Request) -> web.Response:
 
     await run_db(_ack)
     return web.json_response({"ok": True})
+
+
+SANDBOX_WALLET_ADDR = "0:53414e44424f5800000000000000000000000000000000000000000000000001"
+SANDBOX_SENDER_ADDR = "0:746573745f73656e646572000000000000000000000000000000000000000002"
+PAYER_GIFT_BONUS_COINS = 15
+
+
+def serialize_crypto_order(row: dict[str, Any]) -> dict[str, Any]:
+    nano = int(row.get("amount_gram_nano") or 0)
+    gram_str = gram_str_from_nano(nano)
+    wallet = (row.get("wallet_addr") or "").strip()
+    memo = (row.get("memo_tag") or "").strip()
+    q_memo = urllib.parse.quote(memo) if memo else ""
+    ton_link = f"ton://transfer/{wallet}?amount={nano}" + (f"&text={q_memo}" if q_memo else "")
+    tk_link = f"https://app.tonkeeper.com/transfer/{wallet}?amount={nano}" + (f"&text={q_memo}" if q_memo else "")
+    return {
+        "id": int(row["order_uid"]),
+        "buyerUserId": int(row["buyer_uid"]),
+        "beneficiaryUserId": int(row.get("beneficiary_uid") or 0),
+        "paymentRequestId": int(row.get("payment_request_id") or 0),
+        "planDays": int(row.get("plan_days") or 0),
+        "orderKind": (row.get("order_kind") or "PREMIUM").upper(),
+        "coinsAmount": int(row.get("coins_amount") or 0),
+        "targetBackgroundId": int(row.get("target_bg_id") or 0),
+        "walletAddress": wallet,
+        "amountGramNano": nano,
+        "exactAmountText": gram_str,
+        "expectedRub": float(row.get("expected_rub") or 0.0),
+        "discountPercent": int(row.get("discount_pct") or 0),
+        "memoTag": memo,
+        "status": (row.get("status_tag") or "PENDING").upper(),
+        "txHash": row.get("tx_hash") or "",
+        "senderAddress": row.get("sender_addr") or "",
+        "expectedSenderAddress": row.get("expected_sender_addr") or "",
+        "userTxHash": row.get("user_tx_hash") or "",
+        "isSandbox": bool(row.get("is_sandbox")),
+        "createdAtEpochMs": int(row.get("created_ms") or 0),
+        "expiresAtEpochMs": int(row.get("expires_ms") or 0),
+        "tonDeepLink": ton_link,
+        "tonkeeperDeepLink": tk_link,
+        "createdAt": format_msk_dt(row.get("created_stamp")),
+    }
+
+
+def _parse_nano_any(val: Any) -> int:
+    try:
+        if isinstance(val, bool) or val is None:
+            return 0
+        if isinstance(val, (int, float)):
+            return int(val)
+        return int(str(val).strip())
+    except Exception:
+        return 0
+
+
+def _parse_tonapi_events_json(raw_json: str, target_wallet: str) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    try:
+        root = json.loads(raw_json)
+        for ev in (root.get("events") or []):
+            if not isinstance(ev, dict) or ev.get("in_progress"):
+                continue
+            eid = str(ev.get("event_id") or "").strip()
+            ts = int(ev.get("timestamp") or 0)
+            for act in (ev.get("actions") or []):
+                if not isinstance(act, dict):
+                    continue
+                if str(act.get("type") or "").lower() != "tontransfer":
+                    continue
+                tt = act.get("TonTransfer") or {}
+                rcpt = str((tt.get("recipient") or {}).get("address") or "").strip()
+                snd = str((tt.get("sender") or {}).get("address") or "").strip()
+                amt = _parse_nano_any(tt.get("amount"))
+                cmt = str(tt.get("comment") or "").strip()
+                st = str(act.get("status") or "ok").lower()
+                if is_same_ton_addr(rcpt, target_wallet) and amt > 0:
+                    out.append({
+                        "txHash": eid,
+                        "senderAddress": snd,
+                        "recipientAddress": rcpt,
+                        "amountNano": amt,
+                        "timestampSec": ts,
+                        "comment": cmt,
+                        "isConfirmedOk": st == "ok",
+                    })
+    except Exception:
+        pass
+    return out
+
+
+def _parse_single_tonapi_tx_json(raw_json: str, target_wallet: str) -> Optional[dict[str, Any]]:
+    try:
+        root = json.loads(raw_json)
+        h = str(root.get("hash") or "").strip()
+        aborted = bool(root.get("aborted"))
+        ok = bool(root.get("success", not aborted)) and not aborted
+        utime = int(root.get("utime") or 0)
+        in_msg = root.get("in_msg") or {}
+        dest = str((in_msg.get("destination") or {}).get("address") or "").strip()
+        src = str((in_msg.get("source") or {}).get("address") or "").strip()
+        amt = _parse_nano_any(in_msg.get("value"))
+        db = in_msg.get("decoded_body") or {}
+        cmt = str(db.get("text") or db.get("comment") or "").strip()
+        if h and is_same_ton_addr(dest, target_wallet) and amt > 0:
+            return {
+                "txHash": h,
+                "senderAddress": src,
+                "recipientAddress": dest,
+                "amountNano": amt,
+                "timestampSec": utime,
+                "comment": cmt,
+                "isConfirmedOk": ok,
+            }
+    except Exception:
+        pass
+    return None
+
+
+def _parse_toncenter_txs_json(raw_json: str, target_wallet: str) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    try:
+        root = json.loads(raw_json)
+        for tr in (root.get("transactions") or []):
+            if not isinstance(tr, dict):
+                continue
+            h = str(tr.get("hash") or "").strip()
+            aborted = bool((tr.get("description") or {}).get("aborted"))
+            ts = int(tr.get("now") or 0)
+            in_msg = tr.get("in_msg") or {}
+            dest = str(in_msg.get("destination") or "").strip()
+            src = str(in_msg.get("source") or "").strip()
+            amt = _parse_nano_any(in_msg.get("value"))
+            dec = (in_msg.get("message_content") or {}).get("decoded") or {}
+            cmt = str(dec.get("comment") or dec.get("text") or "").strip()
+            if h and is_same_ton_addr(dest, target_wallet) and amt > 0:
+                out.append({
+                    "txHash": h,
+                    "senderAddress": src,
+                    "recipientAddress": dest,
+                    "amountNano": amt,
+                    "timestampSec": ts,
+                    "comment": cmt,
+                    "isConfirmedOk": not aborted,
+                })
+    except Exception:
+        pass
+    return out
+
+
+async def _fetch_ton_incoming_txs(wallet_addr: str, user_tx_hash: str = "") -> list[dict[str, Any]]:
+    sess = HTTP_SESSION
+    if not sess:
+        return []
+    collected: list[dict[str, Any]] = []
+    enc_w = urllib.parse.quote(wallet_addr, safe="")
+    try:
+        async with sess.get(
+            f"https://tonapi.io/v2/accounts/{enc_w}/events?limit=50",
+            headers={"Accept": "application/json"},
+            timeout=aiohttp.ClientTimeout(total=15),
+        ) as resp:
+            if resp.status == 200:
+                collected.extend(_parse_tonapi_events_json(await resp.text(), wallet_addr))
+    except Exception:
+        pass
+
+    if not collected:
+        try:
+            async with sess.get(
+                f"https://toncenter.com/api/v3/transactions?account={enc_w}&limit=50",
+                headers={"Accept": "application/json"},
+                timeout=aiohttp.ClientTimeout(total=15),
+            ) as resp:
+                if resp.status == 200:
+                    collected.extend(_parse_toncenter_txs_json(await resp.text(), wallet_addr))
+        except Exception:
+            pass
+
+    clean_hash = (user_tx_hash or "").strip()
+    if clean_hash and not any(t["txHash"].lower() == clean_hash.lower() for t in collected):
+        enc_h = urllib.parse.quote(clean_hash, safe="")
+        try:
+            async with sess.get(
+                f"https://tonapi.io/v2/events/{enc_h}",
+                headers={"Accept": "application/json"},
+                timeout=aiohttp.ClientTimeout(total=12),
+            ) as resp:
+                if resp.status == 200:
+                    single = {"events": [json.loads(await resp.text())]}
+                    collected.extend(_parse_tonapi_events_json(json.dumps(single), wallet_addr))
+        except Exception:
+            pass
+        try:
+            async with sess.get(
+                f"https://tonapi.io/v2/blockchain/transactions/{enc_h}",
+                headers={"Accept": "application/json"},
+                timeout=aiohttp.ClientTimeout(total=12),
+            ) as resp:
+                if resp.status == 200:
+                    tx = _parse_single_tonapi_tx_json(await resp.text(), wallet_addr)
+                    if tx:
+                        collected.append(tx)
+        except Exception:
+            pass
+
+    seen: set[str] = set()
+    uniq: list[dict[str, Any]] = []
+    for t in sorted(collected, key=lambda x: int(x.get("timestampSec") or 0), reverse=True):
+        key = f"{t['txHash']}|{t['comment']}|{t['amountNano']}"
+        if key not in seen:
+            seen.add(key)
+            uniq.append(t)
+    return uniq
+
+
+def _match_crypto_order_tx(order: dict[str, Any], txs: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    amt_nano = int(order.get("amount_gram_nano") or 0)
+    if amt_nano <= 0:
+        return None
+    created_ms = int(order.get("created_ms") or 0)
+    order_created_sec = (created_ms // 1000) - 120 if created_ms > 0 else 0
+    computed_995 = (amt_nano * 995) // 1000
+    min_accepted = amt_nano if amt_nano < 200 else max(1, computed_995)
+    wallet = str(order.get("wallet_addr") or "")
+
+    candidates = [
+        tx for tx in txs
+        if tx.get("isConfirmedOk")
+        and tx.get("txHash")
+        and is_same_ton_addr(tx.get("recipientAddress") or "", wallet)
+        and (order_created_sec <= 0 or int(tx.get("timestampSec") or 0) == 0 or int(tx.get("timestampSec") or 0) >= order_created_sec)
+    ]
+
+    expected_memo = str(order.get("memo_tag") or "").strip()
+    if expected_memo:
+        for tx in candidates:
+            if str(tx.get("comment") or "").strip().lower() == expected_memo.lower() and int(tx["amountNano"]) >= min_accepted:
+                return tx
+
+    expected_hash = str(order.get("user_tx_hash") or "").strip()
+    if expected_hash:
+        for tx in candidates:
+            if str(tx.get("txHash") or "").strip().lower() == expected_hash.lower() and int(tx["amountNano"]) >= min_accepted:
+                return tx
+
+    expected_sender = str(order.get("expected_sender_addr") or "").strip()
+    if expected_sender:
+        for tx in candidates:
+            if is_same_ton_addr(tx.get("senderAddress") or "", expected_sender) and int(tx["amountNano"]) >= min_accepted:
+                return tx
+
+    for tx in candidates:
+        if not str(tx.get("comment") or "").strip() and int(tx["amountNano"]) == amt_nano:
+            return tx
+
+    return None
+
+
+def fulfill_crypto_order_sync(conn: psycopg.Connection, order_id: int, tx_hash: str, sender_addr: str) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    clean_hash = (tx_hash or "").strip()
+    if order_id <= 0 or not clean_hash:
+        return None, "Отсутствует хэш транзакции"
+    with conn.cursor() as cur:
+        cur.execute("SELECT order_uid FROM banka_crypto_orders WHERE tx_hash=%s AND order_uid<>%s LIMIT 1", (clean_hash, order_id))
+        if cur.fetchone():
+            return None, "Эта транзакция уже была использована для другого заказа"
+
+        cur.execute(
+            """
+            UPDATE banka_crypto_orders
+            SET status_tag='PAID', tx_hash=%s, sender_addr=%s, confirmed_stamp=CURRENT_TIMESTAMP
+            WHERE order_uid=%s AND status_tag<>'PAID'
+            RETURNING *
+            """,
+            (clean_hash, (sender_addr or "").strip(), order_id),
+        )
+        ord_row = cur.fetchone()
+        if not ord_row:
+            return None, "Заказ уже подтверждён или не найден"
+
+        buyer_uid = int(ord_row["buyer_uid"])
+        beneficiary = int(ord_row.get("beneficiary_uid") or 0)
+        target_uid = beneficiary if beneficiary > 0 else buyer_uid
+        pay_req_id = int(ord_row.get("payment_request_id") or 0)
+        kind = (ord_row.get("order_kind") or "PREMIUM").upper()
+        days = max(1, int(ord_row.get("plan_days") or 30))
+        coins_amt = max(1, int(ord_row.get("coins_amount") or 1))
+        bg_id = int(ord_row.get("target_bg_id") or 0)
+        exp_rub = float(ord_row.get("expected_rub") or 0.0)
+        gram_str = gram_str_from_nano(int(ord_row.get("amount_gram_nano") or 0))
+        is_sbx = bool(ord_row.get("is_sandbox"))
+        sbx_tag = " (Песочница)" if is_sbx else ""
+        issuer_lbl = "TON Sandbox" if is_sbx else "TON / GRAM"
+        ms_now = now_ms()
+
+        def _grant_prem(uid_target: int, n_title: str, n_msg: str, issuer: str, ref_label: str) -> None:
+            cur.execute("SELECT rec_uid, premium_until_ms, referred_by_uid FROM banka_profiles_vault WHERE rec_uid=%s FOR UPDATE", (uid_target,))
+            tu = cur.fetchone()
+            if not tu:
+                return
+            cur_u = int(tu.get("premium_until_ms") or 0)
+            base_ms = cur_u if cur_u > ms_now else ms_now
+            next_ms = base_ms + days * 86_400_000
+            cur.execute("UPDATE banka_profiles_vault SET vip_flag=TRUE, premium_until_ms=%s WHERE rec_uid=%s", (next_ms, uid_target))
+            cur.execute(
+                "INSERT INTO banka_user_notices (target_uid, kind_tag, title_txt, body_txt, reason_txt, issuer_label) VALUES (%s,'PREMIUM_GRANTED',%s,%s,'',%s)",
+                (uid_target, n_title, n_msg, issuer),
+            )
+            inv_uid = tu.get("referred_by_uid")
+            if inv_uid:
+                inv_uid = int(inv_uid)
+                cur.execute(
+                    "UPDATE banka_profiles_vault SET vault_tokens=COALESCE(vault_tokens,0)+30, referral_earned_coins=COALESCE(referral_earned_coins,0)+30 WHERE rec_uid=%s",
+                    (inv_uid,),
+                )
+                cur.execute(
+                    "INSERT INTO banka_referral_ledger (inviter_uid, referral_uid, reward_type, coins_delta, payout_date, note_txt) VALUES (%s,%s,'PREMIUM_BONUS',30,%s,%s)",
+                    (inv_uid, uid_target, today_msk_str(), f"Бонус за Premium {ref_label}"),
+                )
+
+        if pay_req_id > 0:
+            cur.execute(
+                "SELECT entry_tag, COALESCE(NULLIF(TRIM(title_first || ' ' || title_last), ''), entry_tag) AS disp_name FROM banka_profiles_vault WHERE rec_uid=%s",
+                (buyer_uid,),
+            )
+            prow = cur.fetchone()
+            if not prow:
+                raise ValueError("Плательщик не найден")
+            p_login = prow.get("entry_tag") or f"user{buyer_uid}"
+            p_disp = prow.get("disp_name") or p_login
+            live_cost = coins_amt if kind == "COINS" else max(1, math.ceil(max(1.0, exp_rub)))
+            cur.execute(
+                """
+                UPDATE banka_chat_payment_requests
+                SET status_tag='PAID', paid_by_uid=%s, paid_by_login=%s, paid_by_name=%s,
+                    paid_stamp=CURRENT_TIMESTAMP, recipient_notified=FALSE, expected_rub=%s, coin_cost=%s
+                WHERE req_uid=%s AND status_tag='PENDING' AND requester_uid<>%s
+                RETURNING requester_login
+                """,
+                (buyer_uid, p_login, p_disp, exp_rub, live_cost, pay_req_id, buyer_uid),
+            )
+            claimed = cur.fetchone()
+            if not claimed:
+                raise ValueError("Чек уже оплачен другим пользователем")
+            req_login = claimed.get("requester_login") or f"user{target_uid}"
+            if kind == "COINS":
+                cur.execute("UPDATE banka_profiles_vault SET vault_tokens=COALESCE(vault_tokens,0)+%s WHERE rec_uid=%s", (coins_amt, target_uid))
+                cur.execute(
+                    "INSERT INTO banka_user_notices (target_uid, kind_tag, title_txt, body_txt, reason_txt, issuer_label) VALUES (%s,'GIFT_PAYMENT_RECEIVED',%s,%s,'',%s)",
+                    (target_uid, f"Оплачено пользователем @{p_login}!{sbx_tag}", f"@{p_login} оплатил ваш запрос в чате: начислено +{coins_amt} монет.", f"@{p_login}"),
+                )
+            else:
+                _grant_prem(
+                    target_uid,
+                    f"Оплачено пользователем @{p_login}!{sbx_tag}",
+                    f"@{p_login} оплатил вам Premium на {days} дн.!",
+                    f"@{p_login}",
+                    f"{days} дней (подарок в чате){sbx_tag}",
+                )
+            cur.execute("UPDATE banka_profiles_vault SET vault_tokens=COALESCE(vault_tokens,0)+%s WHERE rec_uid=%s", (PAYER_GIFT_BONUS_COINS, buyer_uid))
+            cur.execute(
+                "INSERT INTO banka_user_notices (target_uid, kind_tag, title_txt, body_txt, reason_txt, issuer_label) VALUES (%s,'COIN_PURCHASE_REWARD',%s,%s,'','GDZgo')",
+                (buyer_uid, f"+{PAYER_GIFT_BONUS_COINS} монет в подарок!", f"Вы оплатили покупку для @{req_login}. В знак благодарности дарим вам {PAYER_GIFT_BONUS_COINS} монет!", ),
+            )
+        elif kind == "BACKGROUND" and bg_id > 0:
+            cur.execute("SELECT title_txt FROM banka_shop_backgrounds WHERE bg_uid=%s", (bg_id,))
+            bg = cur.fetchone()
+            bg_title = (bg or {}).get("title_txt") or f"Фон #{bg_id}"
+            cur.execute(
+                "INSERT INTO banka_user_backgrounds (owner_uid, bg_uid, granted_via) VALUES (%s,%s,'GRAM') ON CONFLICT DO NOTHING",
+                (target_uid, bg_id),
+            )
+            cur.execute("UPDATE banka_profiles_vault SET active_bg_id=%s WHERE rec_uid=%s", (bg_id, target_uid))
+            cur.execute(
+                "UPDATE banka_shop_backgrounds SET sold_count=COALESCE(sold_count,0)+1, earned_rub=COALESCE(earned_rub,0)+%s WHERE bg_uid=%s",
+                (exp_rub, bg_id),
+            )
+            cur.execute(
+                "INSERT INTO banka_user_notices (target_uid, kind_tag, title_txt, body_txt, reason_txt, issuer_label) VALUES (%s,'COIN_PURCHASE_REWARD',%s,%s,'',%s)",
+                (target_uid, f"Фон «{bg_title}» приобретён!{sbx_tag}", f"Поступление {gram_str} GRAM проверено{sbx_tag}. Новый фон профиля добавлен в вашу коллекцию.", issuer_lbl),
+            )
+        elif kind == "COINS":
+            cur.execute("UPDATE banka_profiles_vault SET vault_tokens=COALESCE(vault_tokens,0)+%s WHERE rec_uid=%s", (coins_amt, target_uid))
+            cur.execute(
+                "INSERT INTO banka_user_notices (target_uid, kind_tag, title_txt, body_txt, reason_txt, issuer_label) VALUES (%s,'COIN_PURCHASE_REWARD',%s,%s,'',%s)",
+                (target_uid, f"Монеты зачислены!{sbx_tag}", f"Поступление {gram_str} GRAM проверено{sbx_tag}. Вам начислено +{coins_amt} монет.", issuer_lbl),
+            )
+            _reward_referral_on_stars_purchase(conn, target_uid, coins_amt, f"Покупка {coins_amt} монет за GRAM{sbx_tag}")
+        else:
+            _grant_prem(
+                target_uid,
+                f"Оплата GRAM подтверждена!{sbx_tag}",
+                f"Поступление {gram_str} GRAM проверено{sbx_tag}. Вам активирован Premium на {days} дней.",
+                issuer_lbl,
+                f"{days} дней за GRAM{sbx_tag}",
+            )
+
+        cur.execute(
+            f"SELECT {user_select_sql('p')}, (SELECT COUNT(*) FROM banka_user_warnings w WHERE w.target_uid = p.rec_uid) AS warn_count FROM banka_profiles_vault p WHERE p.rec_uid=%s",
+            (buyer_uid,),
+        )
+        u_row = cur.fetchone()
+        return {"order": serialize_crypto_order(ord_row), "user": serialize_user(u_row, viewer_is_admin=(u_row.get("rank_badge") or "").upper() == "ADMIN", viewer_is_self=True) if u_row else None}, None
+
+
+async def api_crypto_create_order(request: web.Request) -> web.Response:
+    user = await get_current_miniapp_user(request)
+    if not user:
+        return web.json_response({"error": "Unauthorized"}, status=401)
+    body = await request.json() if request.can_read_body else {}
+    req_kind = (body.get("orderKind") or body.get("itemKind") or "PREMIUM").upper()
+    coins_req = max(0, int(body.get("coinsAmount") or 0))
+    target_bg_id = int(body.get("targetBgId") or body.get("targetBackgroundId") or 0)
+    pay_req_id = int(body.get("paymentRequestId") or 0)
+    plan_days_in = int(body.get("planDays") or 0)
+    if req_kind == "PREMIUM_10":
+        req_kind, plan_days_in = "PREMIUM", 10
+    elif req_kind == "PREMIUM_30":
+        req_kind, plan_days_in = "PREMIUM", 30
+
+    def _create(conn):
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM banka_system_config WHERE cfg_uid=1")
+            cfg = cur.fetchone() or {}
+            is_sandbox = bool(cfg.get("payment_sandbox_flag"))
+            rate = float(cfg.get("gram_rub_rate") or DEFAULT_GRAM_RUB_RATE)
+            if rate <= 1e-8:
+                rate = DEFAULT_GRAM_RUB_RATE
+            cpr = float(cfg.get("coins_per_rub") or DEFAULT_COINS_PER_RUB)
+            if cpr <= 1e-8:
+                cpr = DEFAULT_COINS_PER_RUB
+            disc = max(0, min(99, int(cfg.get("prem_discount_pct") or 0)))
+
+            clean_kind = req_kind
+            plan_days = 10 if plan_days_in == 10 else 30
+            beneficiary_uid = 0
+            safe_coins = 0
+            safe_bg = 0
+
+            if pay_req_id > 0:
+                cur.execute("SELECT * FROM banka_chat_payment_requests WHERE req_uid=%s", (pay_req_id,))
+                pr = cur.fetchone()
+                if not pr:
+                    return None, "Запрос оплаты не найден"
+                if (pr.get("status_tag") or "").upper() != "PENDING":
+                    return None, "Этот чек уже оплачен или отменён"
+                if int(pr["requester_uid"]) == user["id"]:
+                    return None, "Нельзя оплатить собственный запрос"
+                beneficiary_uid = int(pr["requester_uid"])
+                pr_kind = (pr.get("item_kind") or "PREMIUM").upper()
+                if pr_kind == "COINS":
+                    clean_kind = "COINS"
+                    safe_coins = max(1, int(pr.get("coins_amount") or 1))
+                    plan_days = 0
+                    exp_rub = max(MIN_TEST_RUB, safe_coins / cpr)
+                    eff_gram = max(1e-9, exp_rub / rate)
+                else:
+                    clean_kind = "PREMIUM"
+                    plan_days = 10 if int(pr.get("plan_days") or 30) == 10 else 30
+                    exp_rub = effective_prem_rub(cfg, plan_days)
+                    eff_gram = effective_prem_gram(cfg, plan_days)
+            elif clean_kind == "BACKGROUND" or target_bg_id > 0:
+                clean_kind = "BACKGROUND"
+                safe_bg = target_bg_id
+                plan_days = 0
+                cur.execute("SELECT title_txt, price_rub, discount_pct FROM banka_shop_backgrounds WHERE bg_uid=%s", (safe_bg,))
+                bg = cur.fetchone()
+                if not bg or float(bg.get("price_rub") or 0) <= 0:
+                    return None, "Фон не продаётся за GRAM (₽)"
+                bg_disc = max(0, min(99, int(bg.get("discount_pct") or 0)))
+                exp_rub = calc_discount_val(float(bg["price_rub"]), bg_disc, MIN_TEST_RUB)
+                eff_gram = max(1e-9, exp_rub / rate)
+                disc = bg_disc
+            elif clean_kind == "COINS":
+                safe_coins = max(1, coins_req or 50)
+                plan_days = 0
+                exp_rub = max(MIN_TEST_RUB, safe_coins / cpr)
+                eff_gram = max(1e-9, exp_rub / rate)
+                disc = 0
+            else:
+                clean_kind = "PREMIUM"
+                exp_rub = effective_prem_rub(cfg, plan_days)
+                eff_gram = effective_prem_gram(cfg, plan_days)
+
+            wallet = SANDBOX_WALLET_ADDR if is_sandbox else (cfg.get("ton_wallet_addr") or DEFAULT_ADMIN_WALLET).strip()
+            if not wallet:
+                return None, "Кошелёк приёма GRAM не настроен администратором"
+
+            base_nano = nano_from_gram(eff_gram)
+            ms_now = now_ms()
+            expires_ms = ms_now + 30 * 86_400_000
+
+            if pay_req_id > 0:
+                cur.execute(
+                    "SELECT * FROM banka_crypto_orders WHERE buyer_uid=%s AND COALESCE(payment_request_id,0)=%s AND COALESCE(is_sandbox,FALSE)=%s AND status_tag='PENDING' ORDER BY order_uid DESC LIMIT 1",
+                    (user["id"], pay_req_id, is_sandbox),
+                )
+            elif safe_bg > 0:
+                cur.execute(
+                    "SELECT * FROM banka_crypto_orders WHERE buyer_uid=%s AND COALESCE(target_bg_id,0)=%s AND COALESCE(order_kind,'PREMIUM')='BACKGROUND' AND COALESCE(is_sandbox,FALSE)=%s AND status_tag='PENDING' ORDER BY order_uid DESC LIMIT 1",
+                    (user["id"], safe_bg, is_sandbox),
+                )
+            else:
+                cur.execute(
+                    "SELECT * FROM banka_crypto_orders WHERE buyer_uid=%s AND COALESCE(payment_request_id,0)=0 AND COALESCE(order_kind,'PREMIUM')=%s AND plan_days=%s AND COALESCE(is_sandbox,FALSE)=%s AND status_tag='PENDING' ORDER BY order_uid DESC LIMIT 1",
+                    (user["id"], clean_kind, plan_days, is_sandbox),
+                )
+            existing = cur.fetchone()
+            if existing:
+                old_nano = int(existing.get("amount_gram_nano") or 1)
+                ratio = base_nano / old_nano if old_nano > 0 else 1.0
+                changed = (
+                    not is_same_ton_addr(existing.get("wallet_addr") or "", wallet)
+                    or int(existing.get("discount_pct") or 0) != disc
+                    or int(existing.get("coins_amount") or 0) != safe_coins
+                    or abs(float(existing.get("expected_rub") or 0) - exp_rub) > 0.0001
+                    or ratio < 0.70 or ratio > 1.40
+                    or (pay_req_id > 0 and abs(ratio - 1.0) > 0.005)
+                )
+                if not changed:
+                    return serialize_crypto_order(existing), None
+                cur.execute(
+                    """
+                    UPDATE banka_crypto_orders
+                    SET wallet_addr=%s, amount_gram_nano=%s, expected_rub=%s, discount_pct=%s, coins_amount=%s, expires_ms=%s
+                    WHERE order_uid=%s AND status_tag='PENDING'
+                    RETURNING *
+                    """,
+                    (wallet, base_nano, exp_rub, disc, safe_coins, expires_ms, existing["order_uid"]),
+                )
+                upd = cur.fetchone() or existing
+                return serialize_crypto_order(upd), None
+
+            resolved_ben = beneficiary_uid if beneficiary_uid > 0 else user["id"]
+            pfx = "SBX" if is_sandbox else "GDZ"
+            unique_memo = ""
+            for _ in range(25):
+                cand = f"{pfx}{resolved_ben}-{secrets.randbelow(900000) + 100000}"
+                cur.execute("SELECT 1 FROM banka_crypto_orders WHERE memo_tag=%s LIMIT 1", (cand,))
+                if not cur.fetchone():
+                    unique_memo = cand
+                    break
+            if not unique_memo:
+                unique_memo = f"{pfx}{resolved_ben}-{ms_now % 10_000_000}"
+
+            cur.execute("SELECT amount_gram_nano FROM banka_crypto_orders WHERE status_tag='PENDING' AND COALESCE(is_sandbox,FALSE)=%s", (is_sandbox,))
+            busy = {int(r["amount_gram_nano"]) for r in cur.fetchall() if r.get("amount_gram_nano") is not None}
+            unique_nano = base_nano
+            offset = 1
+            while unique_nano in busy and offset < 1000:
+                unique_nano = base_nano + offset
+                offset += 1
+
+            cur.execute(
+                """
+                INSERT INTO banka_crypto_orders
+                    (buyer_uid, beneficiary_uid, payment_request_id, plan_days, order_kind, coins_amount, target_bg_id,
+                     wallet_addr, amount_gram_nano, expected_rub, discount_pct, memo_tag, status_tag, is_sandbox, created_ms, expires_ms)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'PENDING',%s,%s,%s)
+                RETURNING *
+                """,
+                (
+                    user["id"], resolved_ben, pay_req_id, plan_days, clean_kind, safe_coins, safe_bg,
+                    wallet, unique_nano, exp_rub, disc, unique_memo, is_sandbox, ms_now, expires_ms,
+                ),
+            )
+            return serialize_crypto_order(cur.fetchone()), None
+
+    ord_out, err = await run_db(_create)
+    if err:
+        return web.json_response({"error": err}, status=400)
+    return web.json_response({"ok": True, "order": ord_out})
+
+
+async def api_crypto_pending_orders(request: web.Request) -> web.Response:
+    user = await get_current_miniapp_user(request)
+    if not user:
+        return web.json_response({"error": "Unauthorized"}, status=401)
+    ms_now = now_ms()
+
+    def _load(conn):
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT * FROM banka_crypto_orders WHERE buyer_uid=%s AND status_tag='PENDING' AND expires_ms>%s ORDER BY order_uid DESC LIMIT 15",
+                (user["id"], ms_now),
+            )
+            return [serialize_crypto_order(r) for r in cur.fetchall()]
+
+    return web.json_response({"orders": await run_db(_load)})
+
+
+async def api_crypto_check_order(request: web.Request) -> web.Response:
+    user = await get_current_miniapp_user(request)
+    if not user:
+        return web.json_response({"error": "Unauthorized"}, status=401)
+    oid = int(request.match_info["order_id"])
+    body = await request.json() if request.can_read_body else {}
+    exp_sender = (body.get("expectedSenderAddress") or "").strip()[:120]
+    user_hash = (body.get("userTxHash") or "").strip()[:120]
+
+    def _get_or_upd(conn):
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM banka_crypto_orders WHERE order_uid=%s AND buyer_uid=%s", (oid, user["id"]))
+            row = cur.fetchone()
+            if not row:
+                return None
+            if (exp_sender or user_hash) and (row.get("status_tag") or "").upper() != "PAID":
+                new_s = exp_sender or (row.get("expected_sender_addr") or "")
+                new_h = user_hash or (row.get("user_tx_hash") or "")
+                cur.execute(
+                    "UPDATE banka_crypto_orders SET expected_sender_addr=%s, user_tx_hash=%s WHERE order_uid=%s RETURNING *",
+                    (new_s, new_h, oid),
+                )
+                row = cur.fetchone() or row
+            return row
+
+    ord_row = await run_db(_get_or_upd)
+    if not ord_row:
+        return web.json_response({"error": "Заказ не найден"}, status=404)
+    if (ord_row.get("status_tag") or "").upper() == "PAID":
+        return web.json_response({"ok": True, "paid": True, "order": serialize_crypto_order(ord_row), "user": user})
+
+    if bool(ord_row.get("is_sandbox")):
+        def _load_sbx(conn):
+            with conn.cursor() as cur:
+                cur.execute("SELECT event_json FROM banka_ton_sandbox_txs WHERE status_tag='ok' ORDER BY tx_uid DESC LIMIT 50")
+                txs_sbx: list[dict[str, Any]] = []
+                for sr in cur.fetchall():
+                    txs_sbx.extend(_parse_tonapi_events_json(sr["event_json"], str(ord_row["wallet_addr"])))
+                return txs_sbx
+        txs = await run_db(_load_sbx)
+    else:
+        txs = await _fetch_ton_incoming_txs(str(ord_row["wallet_addr"]), str(ord_row.get("user_tx_hash") or ""))
+
+    matched = _match_crypto_order_tx(ord_row, txs)
+    if not matched:
+        return web.json_response({
+            "ok": True,
+            "paid": False,
+            "order": serialize_crypto_order(ord_row),
+            "message": "Платёж ещё не поступил или не подтверждён сетью TON. Подождите 10–20 секунд и проверьте снова.",
+        })
+
+    def _confirm(conn):
+        return fulfill_crypto_order_sync(conn, oid, matched["txHash"], matched.get("senderAddress") or "")
+
+    try:
+        res, err = await run_db(_confirm)
+    except Exception as ex:
+        return web.json_response({"error": str(ex)}, status=400)
+    if err:
+        return web.json_response({"error": err}, status=400)
+    return web.json_response({"ok": True, "paid": True, "order": res["order"], "user": res["user"]})
+
+
+async def api_crypto_sandbox_pay(request: web.Request) -> web.Response:
+    user = await get_current_miniapp_user(request)
+    if not user:
+        return web.json_response({"error": "Unauthorized"}, status=401)
+    body = await request.json() if request.can_read_body else {}
+    oid = int(body.get("orderId") or 0)
+
+    def _sbx_pay(conn):
+        with conn.cursor() as cur:
+            cur.execute("SELECT payment_sandbox_flag FROM banka_system_config WHERE cfg_uid=1")
+            cfg = cur.fetchone() or {}
+            if not bool(cfg.get("payment_sandbox_flag")):
+                return None, "Режим песочницы (Sandbox) сейчас выключен в админке"
+            cur.execute("SELECT * FROM banka_crypto_orders WHERE order_uid=%s AND buyer_uid=%s FOR UPDATE", (oid, user["id"]))
+            ord_row = cur.fetchone()
+            if not ord_row:
+                return None, "Заказ не найден"
+            if (ord_row.get("status_tag") or "").upper() == "PAID":
+                return {"order": serialize_crypto_order(ord_row), "user": user}, None
+            if not bool(ord_row.get("is_sandbox")):
+                return None, "Этот заказ создан не в режиме песочницы"
+
+            ev_id = "sbx_" + secrets.token_hex(16)
+            ts_sec = int(time.time())
+            rcpt_raw = normalize_ton_addr_raw(ord_row["wallet_addr"]) or str(ord_row["wallet_addr"])
+            snd_raw = SANDBOX_SENDER_ADDR
+            nano = int(ord_row["amount_gram_nano"])
+            memo = str(ord_row.get("memo_tag") or "").strip()
+            ev_json = json.dumps({
+                "events": [{
+                    "event_id": ev_id,
+                    "timestamp": ts_sec,
+                    "in_progress": False,
+                    "actions": [{
+                        "type": "TonTransfer",
+                        "status": "ok",
+                        "TonTransfer": {
+                            "sender": {"address": snd_raw},
+                            "recipient": {"address": rcpt_raw},
+                            "amount": str(nano),
+                            "comment": memo,
+                        },
+                    }],
+                }]
+            }, ensure_ascii=False)
+            cur.execute(
+                """
+                INSERT INTO banka_ton_sandbox_txs (event_id, recipient_addr, sender_addr, amount_nano, comment_txt, status_tag, event_json, created_sec)
+                VALUES (%s,%s,%s,%s,%s,'ok',%s,%s)
+                """,
+                (ev_id, rcpt_raw, snd_raw, nano, memo, ev_json, ts_sec),
+            )
+        return fulfill_crypto_order_sync(conn, oid, ev_id, SANDBOX_SENDER_ADDR)
+
+    try:
+        res, err = await run_db(_sbx_pay)
+    except Exception as ex:
+        return web.json_response({"error": str(ex)}, status=400)
+    if err:
+        return web.json_response({"error": err}, status=400)
+    return web.json_response({"ok": True, "paid": True, "order": res["order"], "user": res["user"]})
 
 
 async def api_support_list(request: web.Request) -> web.Response:
@@ -6888,8 +8224,11 @@ body.light-theme .icon-circle{background:rgba(15,23,42,.05)}
 .chip.active{background:rgba(34,211,238,.18);border-color:var(--cyan);color:var(--cyan);box-shadow:0 0 14px rgba(34,211,238,.18)}
 .chip.prem-active{background:rgba(255,193,7,.2);border-color:var(--gold);color:var(--gold2)}
 .badge{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:8px;font-size:10.5px;font-weight:800;letter-spacing:.2px;white-space:nowrap}
-.b-admin{background:rgba(239,68,68,.2);color:#FCA5A5;border:1px solid rgba(239,68,68,.5)}
-.b-mod{background:rgba(56,189,248,.18);color:#7DD3FC;border:1px solid rgba(56,189,248,.45)}
+.b-admin{background:rgba(239,68,68,.24);color:#FCA5A5;border:1px solid rgba(239,68,68,.55)}
+.b-mod{background:rgba(0,230,118,.22);color:#6EE7B7;border:1px solid rgba(0,230,118,.52)}
+.b-grp-owner{background:rgba(255,193,7,.22);color:#FDE047;border:1px solid rgba(255,193,7,.5)}
+.b-grp-adm{background:rgba(239,68,68,.18);color:#FDA4AF;border:1px solid rgba(239,68,68,.42)}
+.b-grp-mod{background:rgba(0,230,118,.18);color:#6EE7B7;border:1px solid rgba(0,230,118,.42)}
 .b-prem{background:rgba(255,193,7,.18);color:#FFD54F;border:1px solid rgba(255,193,7,.45)}
 .b-gold{background:rgba(255,193,7,.2);color:var(--gold)}
 
@@ -7181,6 +8520,8 @@ document.addEventListener('click', e=>{
     const m = document.getElementById('editDropMenu');
     if (m) m.remove();
   }
+  if (!e.target.closest('#aiRetryPop') && !e.target.closest('[onclick*="toggleAiRetryPop"]')) closeAiRetryPop();
+  if (!e.target.closest('#roomAttachPop') && !e.target.closest('#roomAttachBtn')) closeRoomAttachPop();
 });
 
 function esc(s){ return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
@@ -7294,10 +8635,32 @@ function renderRoleBadgeHtml(u, prefix='role'){
   const role = (u[prefix] || u.role || 'STUDENT').toUpperCase();
   const hide = (u.hideRolePrefix || u.senderHidePrefix) && !(S.user && S.user.isAdmin);
   if (hide) return '';
-  if (role === 'ADMIN') return `<span class="badge b-admin">АДМ</span>`;
-  if (role === 'MODERATOR') return `<span class="badge b-mod">МОД</span>`;
+  if (role === 'ADMIN') return `<span class="badge b-admin">ADMIN</span>`;
+  if (role === 'MODERATOR') return `<span class="badge b-mod">MODERATOR</span>`;
   return '';
 }
+function renderGroupRoleBadgeHtml(groupRole){
+  const r = String(groupRole || '').toUpperCase();
+  if (r === 'OWNER' || r === 'CREATOR') return `<span class="badge b-grp-owner">СОЗДАТЕЛЬ</span>`;
+  if (r === 'ADMIN') return `<span class="badge b-grp-adm">АДМ ГР.</span>`;
+  if (r === 'MODERATOR') return `<span class="badge b-grp-mod">МОД ГР.</span>`;
+  return '';
+}
+function normAiImgs(m){
+  const list = [];
+  if (m && Array.isArray(m.images)) m.images.forEach(x=>{ if(x) list.push(String(x)); });
+  const pushB64 = b => {
+    if (!b) return;
+    const s = String(b).trim();
+    if (!s) return;
+    list.push(s.startsWith('data:') || s.startsWith('http') || s.startsWith('/') ? s : ('data:image/jpeg;base64,' + s));
+  };
+  if (m && m.imageBase64) pushB64(m.imageBase64);
+  if (m && Array.isArray(m.extraImagesBase64)) m.extraImagesBase64.forEach(pushB64);
+  return [...new Set(list)];
+}
+function closeAiRetryPop(){ const p=document.getElementById('aiRetryPop'); if(p) p.remove(); }
+function closeRoomAttachPop(){ const p=document.getElementById('roomAttachPop'); if(p) p.remove(); }
 function streakRingClass(days){
   if (days >= 67) return 'cosmic';
   if (days >= 30) return 'emerald';
@@ -7899,9 +9262,13 @@ async function mountBlobViewer(container, url, fileName, fileType){
 // ============================================================================
 // SCREENS: AUTH, MAINTENANCE, BANNED
 // ============================================================================
+let _tgAuthTimer = null;
+function _stopTgAuthPoll(){ if (_tgAuthTimer){ clearInterval(_tgAuthTimer); _tgAuthTimer = null; } }
 function renderAuthGate(){
+  _stopTgAuthPoll();
   const root = document.getElementById('appRoot');
   let mode = 'login';
+  let tgSession = null;
   const draw = ()=>{
     const isReg = mode === 'reg';
     root.innerHTML = `<div class="screen-scroll screen-anim" style="display:flex;flex-direction:column;justify-content:center;max-width:440px;margin:0 auto">
@@ -7910,25 +9277,78 @@ function renderAuthGate(){
           <div style="width:48px;height:48px;border-radius:16px;background:linear-gradient(135deg,#22D3EE,#38BDF8);display:flex;align-items:center;justify-content:center;font-size:26px;color:#04101B;box-shadow:0 6px 20px rgba(34,211,238,.3)">⚡</div>
           <div><div class="h1">GDZgo</div><div class="muted">Учебный центр, ИИ-репетитор и мессенджер</div></div>
         </div>
-        <div class="seg-box">
-          <div class="seg-thumb" style="width:calc(50% - 4px);transform:translateX(${isReg?'100%':'0%'})"></div>
-          <button class="seg-btn ${!isReg?'active':''}" onclick="window._setAuthMode('login')">Вход</button>
-          <button class="seg-btn ${isReg?'active':''}" onclick="window._setAuthMode('reg')">Регистрация</button>
-        </div>
-        <input id="aLogin" class="inp" placeholder="Логин" autocomplete="username"/>
-        <input id="aPass" type="password" class="inp" placeholder="Пароль" autocomplete="${isReg?'new-password':'current-password'}"/>
-        ${isReg?`
-          <div class="row"><input id="aFirst" class="inp" placeholder="Имя"/><input id="aLast" class="inp" placeholder="Фамилия"/></div>
-          <div class="row">
-            <select id="aClass" class="sel" style="flex:1">${CLASSES.slice(1).map(c=>`<option value="${c}">${c}</option>`).join('')}</select>
-            <input id="aRef" class="inp" maxlength="7" inputmode="numeric" style="flex:1" placeholder="Реф. код (7 цифр)"/>
+        ${tgSession ? `
+          <div class="gcard col" style="border-color:rgba(34,211,238,.55);gap:10px;text-align:center">
+            <div style="font-weight:800;font-size:15px">🔐 Подтверждение через Telegram</div>
+            <div class="muted" style="line-height:1.4">Откройте бота и сравните оба одинаковых кода на экране с кнопкой подтверждения:</div>
+            <div class="row" style="justify-content:center;gap:10px">
+              <div class="gcard" style="flex:1;padding:10px;border-color:var(--cyan)"><div class="muted" style="font-size:10.5px">КОД 1</div><div style="font-size:22px;font-weight:900;letter-spacing:2px;color:var(--cyan)">${esc(tgSession.code1)}</div></div>
+              <div class="gcard" style="flex:1;padding:10px;border-color:var(--cyan)"><div class="muted" style="font-size:10.5px">КОД 2</div><div style="font-size:22px;font-weight:900;letter-spacing:2px;color:var(--cyan)">${esc(tgSession.code2)}</div></div>
+            </div>
+            ${tgSession.botLink ? `<button class="btn btn-cyan" onclick="tgApp&&tgApp.openTelegramLink?tgApp.openTelegramLink('${esc(tgSession.botLink)}'):window.open('${esc(tgSession.botLink)}','_blank')">✈️ Открыть Telegram бота</button>` : `<div class="muted">Откройте бота GDZgo в Telegram</div>`}
+            <div class="muted" id="tgAuthStatusTxt">⏳ Ожидаем подтверждения в боте...</div>
+            <button class="btn btn-ghost btn-sm" id="tgAuthCancelBtn">✕ Отменить</button>
           </div>
-        `:''}
-        <button class="btn btn-cyan" id="aSubmitBtn">${isReg?'Создать аккаунт':'Войти в GDZgo'}</button>
-        ${tgApp&&tgApp.initData?`<button class="btn btn-ghost" onclick="bootstrapApp()">Войти через Telegram автоматически</button>`:''}
+        ` : `
+          <div class="seg-box">
+            <div class="seg-thumb" style="width:calc(50% - 4px);transform:translateX(${isReg?'100%':'0%'})"></div>
+            <button class="seg-btn ${!isReg?'active':''}" onclick="window._setAuthMode('login')">Вход</button>
+            <button class="seg-btn ${isReg?'active':''}" onclick="window._setAuthMode('reg')">Регистрация</button>
+          </div>
+          <input id="aLogin" class="inp" placeholder="Логин" autocomplete="username"/>
+          <input id="aPass" type="password" class="inp" placeholder="Пароль" autocomplete="${isReg?'new-password':'current-password'}"/>
+          ${isReg?`
+            <div class="row"><input id="aFirst" class="inp" placeholder="Имя"/><input id="aLast" class="inp" placeholder="Фамилия"/></div>
+            <div class="row">
+              <select id="aClass" class="sel" style="flex:1">${CLASSES.slice(1).map(c=>`<option value="${c}">${c}</option>`).join('')}</select>
+              <input id="aRef" class="inp" maxlength="7" inputmode="numeric" style="flex:1" placeholder="Реф. код (7 цифр)"/>
+            </div>
+          `:''}
+          <button class="btn btn-cyan" id="aSubmitBtn">${isReg?'Создать аккаунт':'Войти в GDZgo'}</button>
+          <button class="btn btn-ghost" id="aTgCodeBtn">🔐 Войти / Регистрация через Telegram (2 кода)</button>
+          ${tgApp&&tgApp.initData?`<button class="btn btn-ghost" onclick="bootstrapApp()">⚡ Войти через Telegram автоматически</button>`:''}
+        `}
       </div>
     </div>`;
+    if (tgSession){
+      const cancelBtn = document.getElementById('tgAuthCancelBtn');
+      if (cancelBtn) cancelBtn.onclick = async ()=>{
+        const tk = tgSession.token;
+        _stopTgAuthPoll(); tgSession = null; draw();
+        try{ await api('/api/auth/tg/cancel', { method:'POST', body:JSON.stringify({ token:tk }) }); }catch(_){}
+      };
+      return;
+    }
     window._setAuthMode = m => { mode = m; draw(); };
+    const tgBtn = document.getElementById('aTgCodeBtn');
+    if (tgBtn) tgBtn.onclick = async ()=>{
+      try{
+        const res = await api('/api/auth/tg/start', { method:'POST', body:JSON.stringify({ sourceApp: tgApp?'MiniApp':'Web', deviceModel: navigator.userAgent }) });
+        tgSession = res;
+        draw();
+        if (res.botLink){
+          try{ if (tgApp && tgApp.openTelegramLink) tgApp.openTelegramLink(res.botLink); else window.open(res.botLink, '_blank'); }catch(_){}
+        }
+        _stopTgAuthPoll();
+        _tgAuthTimer = setInterval(async ()=>{
+          if (!tgSession) return _stopTgAuthPoll();
+          try{
+            const pr = await api('/api/auth/tg/poll?token=' + encodeURIComponent(tgSession.token));
+            if (pr.status === 'CONFIRMED' && pr.token && pr.user){
+              _stopTgAuthPoll(); tgSession = null;
+              S.token = pr.token; localStorage.setItem('gdz_ma_token', S.token);
+              S.user = pr.user; S.settings = pr.settings || S.settings;
+              toast('Вход через Telegram выполнен ✅','gold');
+              onUserReady();
+            } else if (pr.status === 'REJECTED' || pr.status === 'CANCELLED' || pr.status === 'EXPIRED'){
+              _stopTgAuthPoll();
+              const lbl = pr.status === 'REJECTED' ? 'Запрос отклонён в боте' : (pr.status === 'EXPIRED' ? 'Время кода истекло' : 'Запрос отменён');
+              tgSession = null; draw(); toast(lbl, 'err');
+            }
+          }catch(_){}
+        }, 2000);
+      }catch(e){ toast(e.message,'err'); }
+    };
     document.getElementById('aSubmitBtn').onclick = async ()=>{
       try{
         const login = document.getElementById('aLogin').value.trim();
@@ -8091,11 +9511,17 @@ async function setCatFilter(k, v){
   render();
 }
 
+function fmtGramNum(g){ const n=Number(g||0); if(!isFinite(n)||n<=0) return '0'; return Number(n.toFixed(4)).toString(); }
 function openPremiumStoreModal(){
   const u = S.user, st = S.settings || {};
+  const disc = Number(st.premiumDiscountPercent || 0);
+  const s10 = st.effective10dStars || st.stars10dPrice || 50;
+  const s30 = st.effective30dStars || st.stars30dPrice || 100;
+  const g10 = st.effective10dGram || ((st.effective10dRub||89)/(st.gramRubRate||350));
+  const g30 = st.effective30dGram || ((st.effective30dRub||199)/(st.gramRubRate||350));
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
-    <div class="modal-hdr"><b>⭐ GDZgo Premium и монеты</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+    <div class="modal-hdr"><b>⭐ GDZgo Premium и монеты ${disc>0?`<span class="badge b-gold">-${disc}%</span>`:''}</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
     <div class="modal-body col" style="gap:12px">
       <div class="gcard col" style="border-color:rgba(255,193,7,.45);gap:8px">
         <div class="between"><b>Статус подписки</b><span class="badge ${u.isPremium?'b-prem':''}">${u.isPremium?'⭐ Активен':'Базовый'}</span></div>
@@ -8104,8 +9530,15 @@ function openPremiumStoreModal(){
       <div class="gcard col" style="gap:8px;border-color:rgba(34,211,238,.45)">
         <b>⭐ Оплата Telegram Stars (моментально)</b>
         <div class="row">
-          <button class="btn btn-gold" style="flex:1" onclick="closeModal(true);buyViaStars('PREMIUM_10')">10 дней • ${st.stars10dPrice||50} ⭐</button>
-          <button class="btn btn-gold" style="flex:1" onclick="closeModal(true);buyViaStars('PREMIUM_30')">30 дней • ${st.stars30dPrice||100} ⭐</button>
+          <button class="btn btn-gold" style="flex:1" onclick="closeModal(true);buyViaStars('PREMIUM_10')">10 дней • ${s10} ⭐</button>
+          <button class="btn btn-gold" style="flex:1" onclick="closeModal(true);buyViaStars('PREMIUM_30')">30 дней • ${s30} ⭐</button>
+        </div>
+      </div>
+      <div class="gcard col" style="gap:8px;border-color:rgba(56,189,248,.45)">
+        <b>💎 Оплата через GRAM (TON)</b>
+        <div class="row">
+          <button class="btn btn-cyan" style="flex:1" onclick="openGramPaymentModal('PREMIUM',10,0,0,0)">10д • ${fmtGramNum(g10)} GRAM</button>
+          <button class="btn btn-cyan" style="flex:1" onclick="openGramPaymentModal('PREMIUM',30,0,0,0)">30д • ${fmtGramNum(g30)} GRAM</button>
         </div>
       </div>
       <div class="gcard col" style="gap:8px">
@@ -8118,6 +9551,87 @@ function openPremiumStoreModal(){
       <button class="btn btn-cyan" onclick="closeModal(true);S.tab='settings';S.settingsTab='shop';render()">Открыть весь магазин и фоны →</button>
     </div>
   </div>`);
+}
+async function openGramPaymentModal(orderKind='PREMIUM', planDays=30, coinsAmount=0, targetBgId=0, paymentRequestId=0){
+  try{
+    const res = await api('/api/crypto/orders/create', {
+      method:'POST',
+      body: JSON.stringify({ orderKind, planDays, coinsAmount, targetBgId, paymentRequestId }),
+    });
+    const ord = res.order;
+    const drawOrder = o => {
+      openModal(`<div class="modal-sheet">
+        <div class="sheet-handle"></div>
+        <div class="modal-hdr"><b>💎 Оплата GRAM (TON) ${o.isSandbox?'<span class="badge b-gold">SANDBOX</span>':''}</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+        <div class="modal-body col" style="gap:10px">
+          <div class="gcard col" style="gap:6px;border-color:rgba(34,211,238,.45)">
+            <div class="between"><span class="muted">Точная сумма:</span><b style="color:var(--cyan);font-size:16px">${esc(o.exactAmountText)} GRAM (~${Number(o.expectedRub||0).toFixed(2)} ₽)</b></div>
+            <button class="btn btn-ghost btn-sm" onclick="navigator.clipboard?.writeText('${esc(o.exactAmountText)}');toast('Сумма скопирована ✅')">📋 Скопировать сумму</button>
+            <div class="muted" style="margin-top:4px">Кошелёк получателя:</div>
+            <div style="font-family:monospace;font-size:11.5px;word-break:break-all;background:rgba(0,0,0,.28);padding:7px;border-radius:9px">${esc(o.walletAddress)}</div>
+            <button class="btn btn-ghost btn-sm" onclick="navigator.clipboard?.writeText('${esc(o.walletAddress)}');toast('Адрес скопирован ✅')">📋 Скопировать адрес</button>
+            <div class="muted" style="margin-top:4px">Комментарий (Memo): <b style="color:var(--gold)">${esc(o.memoTag)}</b></div>
+            <button class="btn btn-ghost btn-sm" onclick="navigator.clipboard?.writeText('${esc(o.memoTag)}');toast('Memo скопирован ✅')">📋 Скопировать Memo</button>
+          </div>
+          <div class="row">
+            <button class="btn btn-cyan" style="flex:1" onclick="window.open('${esc(o.tonkeeperDeepLink)}','_blank')">💎 Tonkeeper</button>
+            <button class="btn btn-ghost" style="flex:1" onclick="window.location.href='${esc(o.tonDeepLink)}'">🔗 ton://</button>
+          </div>
+          <div class="gcard col" style="gap:6px">
+            <div class="muted" style="font-size:11.5px">Если перевод с биржи/без Memo — укажите свой адрес или хэш транзакции:</div>
+            <input id="gramSenderInp" class="inp" placeholder="Адрес отправителя (опционально)" value="${esc(o.expectedSenderAddress||'')}"/>
+            <input id="gramHashInp" class="inp" placeholder="Хэш транзакции (опционально)" value="${esc(o.userTxHash||'')}"/>
+          </div>
+          <button class="btn btn-emerald" id="gramCheckBtn">🔍 Проверить оплату</button>
+          ${o.isSandbox ? `<button class="btn btn-gold" id="gramSbxPayBtn">🧪 Оплатить мгновенно (Sandbox)</button>` : ''}
+        </div>
+      </div>`);
+      const chkBtn = document.getElementById('gramCheckBtn');
+      if (chkBtn) chkBtn.onclick = async ()=>{
+        chkBtn.disabled = true; chkBtn.textContent = 'Проверяем блокчейн...';
+        try{
+          const cr = await api(`/api/crypto/orders/${o.id}/check`, {
+            method:'POST',
+            body: JSON.stringify({
+              expectedSenderAddress: document.getElementById('gramSenderInp')?.value?.trim() || '',
+              userTxHash: document.getElementById('gramHashInp')?.value?.trim() || '',
+            }),
+          });
+          if (cr.paid){
+            if (cr.user) S.user = cr.user;
+            closeModal(true);
+            toast('Оплата GRAM подтверждена! ✅','gold');
+            await loadSettingsData();
+            if (paymentRequestId > 0 && S.activeRoom) await openChatRoom(S.activeRoom.id);
+            else render();
+          } else {
+            chkBtn.disabled = false; chkBtn.textContent = '🔍 Проверить оплату';
+            toast(cr.message || 'Платёж пока не найден', '');
+          }
+        }catch(ex){
+          chkBtn.disabled = false; chkBtn.textContent = '🔍 Проверить оплату';
+          toast(ex.message,'err');
+        }
+      };
+      const sbxBtn = document.getElementById('gramSbxPayBtn');
+      if (sbxBtn) sbxBtn.onclick = async ()=>{
+        sbxBtn.disabled = true;
+        try{
+          const sr = await api('/api/crypto/sandbox/pay', { method:'POST', body:JSON.stringify({ orderId: o.id }) });
+          if (sr.user) S.user = sr.user;
+          closeModal(true);
+          toast('Тестовая оплата GRAM выполнена! ✅','gold');
+          await loadSettingsData();
+          if (paymentRequestId > 0 && S.activeRoom) await openChatRoom(S.activeRoom.id);
+          else render();
+        }catch(ex){
+          sbxBtn.disabled = false;
+          toast(ex.message,'err');
+        }
+      };
+    };
+    drawOrder(ord);
+  }catch(e){ toast(e.message,'err'); }
 }
 
 async function unlockMaterialByCoin(matId){
@@ -8279,15 +9793,17 @@ function renderAiScreen(container){
         <div class="muted" style="line-height:1.45">Прикрепи до 5 фото или напиши условие. Я построю геометрический чертёж в Python, карту по географии или полный разбор по русскому языку.</div>
         <div class="muted" style="font-size:11px">Режим: ${isBrief?'Краткий':'Развёрнутый'} • Расширенное ИИ: ${S.localEnhancedAi?'Вкл (в Настройках)':'Выкл'}</div>
       </div>` : ''}
-      ${cur.messages.map((m,i)=>`
+      ${cur.messages.map((m,i)=>{
+        const mImgs = normAiImgs(m);
+        return `
         <div class="msg-row ${m.role==='user'?'me':'other'}">
           <div class="bubble">
-            ${(m.images&&m.images.length)?`<div class="wrap" style="margin-bottom:6px">${m.images.map(im=>`<img src="${im}" style="width:86px;height:86px;object-fit:cover;border-radius:10px;cursor:pointer" onclick="openLightbox('${im}','Фото к задаче',false)"/>`).join('')}</div>`:''}
+            ${mImgs.length?`<div class="wrap" style="margin-bottom:6px">${mImgs.map(im=>`<img src="${esc(im)}" style="width:86px;height:86px;object-fit:cover;border-radius:10px;cursor:pointer" onclick="openLightbox('${esc(im)}','Фото к задаче',false)"/>`).join('')}</div>`:''}
             <div>${m.role==='user'?esc(m.content):renderRichAiHtml(m.content)}</div>
-            ${m.role==='assistant'?`<div class="between" style="margin-top:6px"><span class="muted">GDZgo AI</span><button class="btn btn-ghost btn-sm" onclick="copyAiMsg(${i})">📋 Копировать</button></div>`:''}
+            ${m.role==='assistant'?`<div class="between" style="margin-top:6px"><span class="muted">GDZgo AI</span><div class="row" style="gap:4px"><button class="btn btn-ghost btn-sm" onclick="copyAiMsg(${i})">📋 Копировать</button><button class="btn btn-ghost btn-sm" style="min-width:30px;padding:0 8px" title="Ещё" onclick="toggleAiRetryPop(event,${i})">▾</button></div></div>`:''}
           </div>
         </div>
-      `).join('')}
+      `;}).join('')}
       ${cur.streaming ? `<div class="msg-row other"><div class="bubble" id="aiStreamBubble">${formatInlineMarkdownAndMath(cur.streamText || 'Печатает...')}</div></div>` : ''}
     </div>
     <div class="composer" style="padding-bottom:calc(82px + var(--safe-b))">
@@ -8362,6 +9878,66 @@ function copyAiMsg(idx){
   const txt = (S.user && S.user.isAdmin) ? m.content : stripPythonBlocksForCopy(m.content);
   navigator.clipboard?.writeText(txt);
   toast('Ответ скопирован ✅');
+}
+function toggleAiRetryPop(ev, idx){
+  ev.stopPropagation();
+  const existing = document.getElementById('aiRetryPop');
+  const sameIdx = existing && existing.getAttribute('data-idx') === String(idx);
+  closeAiRetryPop();
+  if (sameIdx) return;
+  const rect = ev.currentTarget.getBoundingClientRect();
+  const pop = document.createElement('div');
+  pop.id = 'aiRetryPop';
+  pop.className = 'menu-pop';
+  pop.setAttribute('data-idx', String(idx));
+  pop.style.position = 'fixed';
+  pop.style.zIndex = '220';
+  pop.innerHTML = `<button class="menu-item" onclick="closeAiRetryPop();retryAiMsg(${idx})">🔄 Повторить ответ</button>`;
+  document.body.appendChild(pop);
+  const pw = pop.offsetWidth || 180, ph = pop.offsetHeight || 48;
+  const left = Math.max(8, Math.min(window.innerWidth - pw - 8, rect.right - pw));
+  const top = rect.top - ph - 6 >= 8 ? (rect.top - ph - 6) : Math.min(window.innerHeight - ph - 8, rect.bottom + 6);
+  pop.style.left = left + 'px';
+  pop.style.top = top + 'px';
+}
+async function retryAiMsg(idx){
+  const targetChat = S.aiCurrent;
+  if (!targetChat || targetChat.streaming) return;
+  const cut = Math.max(1, idx);
+  targetChat.messages = targetChat.messages.slice(0, cut);
+  while (targetChat.messages.length && targetChat.messages[targetChat.messages.length - 1].role !== 'user') {
+    targetChat.messages.pop();
+  }
+  if (!targetChat.messages.length) return;
+  if (!targetChat.id) targetChat.id = 'ai_' + Date.now();
+  const lockedChatId = targetChat.id;
+  targetChat.streaming = true;
+  targetChat.streamText = '';
+  render();
+  let bufText = '';
+  await apiStream('/api/ai/stream', {
+    chatId: lockedChatId,
+    title: targetChat.title,
+    mode: targetChat.mode,
+    enhancedAi: !!S.localEnhancedAi,
+    messages: targetChat.messages,
+  }, delta => {
+    bufText += delta;
+    if (S.aiCurrent.id !== lockedChatId) return;
+    S.aiCurrent.streamText = bufText;
+    const sb = document.getElementById('aiStreamBubble');
+    if (sb) { sb.innerHTML = formatInlineMarkdownAndMath(bufText); const lst=document.getElementById('aiMsgList'); if(lst) lst.scrollTop=lst.scrollHeight; }
+  }, done => {
+    targetChat.streaming = false;
+    if (bufText.trim()) targetChat.messages.push({ role:'assistant', content: bufText });
+    targetChat.streamText = '';
+    loadAiChats();
+    if (S.aiCurrent.id === lockedChatId && S.tab === 'ai') render();
+  }, err => {
+    targetChat.streaming = false;
+    toast(err, 'err');
+    if (S.aiCurrent.id === lockedChatId && S.tab === 'ai') render();
+  });
 }
 async function openAiHistoryModal(){
   await loadAiChats();
@@ -8463,7 +10039,8 @@ function renderChatRoomScreen(container){
       ${S.replyTo?`<div class="between msg-reply-q"><span>Ответ на <b>${esc(S.replyTo.senderName)}</b>: ${esc(S.replyTo.text)}</span><button onclick="S.replyTo=null;render()">✕</button></div>`:''}
       ${S.editMsg?`<div class="between msg-reply-q" style="border-color:var(--gold)"><span>Редактирование сообщения</span><button onclick="S.editMsg=null;render()">✕</button></div>`:''}
       <div class="row">
-        <label class="btn btn-ghost btn-sm" title="Отправить фото">📷<input type="file" accept="image/*" hidden id="chatPhotoInp"/></label>
+        <input type="file" accept="image/*" hidden id="chatPhotoInp"/>
+        <button class="btn btn-ghost btn-sm" id="roomAttachBtn" title="Прикрепить" style="min-width:38px;font-size:16px">＋</button>
         <button class="btn btn-ghost btn-sm" id="chatVoiceBtn" title="Голосовое">🎤</button>
         <input id="chatTxtInp" class="inp" placeholder="${r.myMember&&r.myMember.isMuted?'Вы в муте...':'Сообщение...'}" value="${S.editMsg?esc(S.editMsg.text):''}" style="flex:1" ${r.myMember&&r.myMember.isMuted?'disabled':''}/>
         <button class="btn btn-cyan btn-sm" id="chatSendBtn">➤</button>
@@ -8473,6 +10050,31 @@ function renderChatRoomScreen(container){
 
   const box = document.getElementById('roomMsgBox');
   if (box) box.scrollTop = box.scrollHeight;
+
+  const rab = document.getElementById('roomAttachBtn');
+  if (rab) rab.onclick = e => {
+    e.stopPropagation();
+    const existing = document.getElementById('roomAttachPop');
+    if (existing) { closeRoomAttachPop(); return; }
+    const rect = rab.getBoundingClientRect();
+    const pop = document.createElement('div');
+    pop.id = 'roomAttachPop';
+    pop.className = 'menu-pop';
+    pop.style.position = 'fixed';
+    pop.style.zIndex = '220';
+    pop.innerHTML = `
+      <button class="menu-item" onclick="closeRoomAttachPop();document.getElementById('chatPhotoInp')?.click()">📷 Фото</button>
+      <button class="menu-item" onclick="closeRoomAttachPop();openShareMaterialPickerForRoom(${r.id})">📚 Материал</button>
+      <button class="menu-item" onclick="closeRoomAttachPop();openShareAiPickerForRoom(${r.id})">🤖 Чат с ИИ</button>
+      <button class="menu-item" onclick="closeRoomAttachPop();openPayRequestModal()">⭐ Попросить покупку</button>
+    `;
+    document.body.appendChild(pop);
+    const pw = pop.offsetWidth || 215, ph = pop.offsetHeight || 190;
+    const left = Math.max(8, Math.min(window.innerWidth - pw - 8, rect.left));
+    const top = rect.top - ph - 8 >= 8 ? (rect.top - ph - 8) : Math.max(8, window.innerHeight - ph - 8);
+    pop.style.left = left + 'px';
+    pop.style.top = top + 'px';
+  };
 
   const pi = document.getElementById('chatPhotoInp');
   if (pi) pi.onchange = async e=>{
@@ -8586,10 +10188,13 @@ function renderChatMsgHtml(m){
     const pr = m.paymentRequest;
     const isPaid = pr.status === 'PAID';
     const label = pr.itemKind==='COINS' ? `${pr.coinsAmount} монет` : `Premium ${pr.planDays} дн.`;
-    bodyHtml = `<div class="gcard col" style="background:#101B2E;border-color:${isPaid?'#00E676':'#FFC107'}">
+    bodyHtml = `<div class="gcard col" style="background:#101B2E;border-color:${isPaid?'#00E676':'#FFC107'};gap:6px">
       <b style="color:${isPaid?'#00E676':'#FFD54F'}">${isPaid?'✅ Оплачено':'⭐ Запрос оплаты'}: ${label}</b>
       <div class="muted">Стоимость: ${pr.coinCost} монет ${isPaid?('• Оплатил: '+esc(pr.paidByName)):''}</div>
-      ${!isPaid && !isMe ? `<button class="btn btn-gold btn-sm" onclick="event.stopPropagation();payChatRequest(${pr.id})">Оплатить за ${esc(pr.requesterName)} (+15 🪙)</button>` : ''}
+      ${!isPaid && !isMe ? `
+        <button class="btn btn-gold btn-sm" onclick="event.stopPropagation();payChatRequest(${pr.id})">🪙 Монетами за ${esc(pr.requesterName)} (+15 🪙)</button>
+        <button class="btn btn-cyan btn-sm" onclick="event.stopPropagation();openGramPaymentModal('${pr.itemKind==='COINS'?'COINS':'PREMIUM'}',${pr.planDays||30},${pr.coinsAmount||0},0,${pr.id})">💎 Оплатить через GRAM (+15 🪙)</button>
+      ` : ''}
     </div>`;
   } else {
     bodyHtml = `<div>${formatInlineMarkdownAndMath(m.text)}</div>`;
@@ -8598,7 +10203,7 @@ function renderChatMsgHtml(m){
   const reactsHtml = (m.reactions||[]).length ? `<div class="react-row">${m.reactions.map(r=>`<button class="react-pill ${r.me?'me':''}" onclick="toggleReaction(${m.id},'${r.emoji}')">${r.emoji} ${r.count}</button>`).join('')}</div>` : '';
   const tickHtml = isMe ? `<span style="color:${m.isReadByPeer?'var(--cyan)':'var(--txt3)'};font-weight:800">${m.isReadByPeer?'✓✓':'✓'}</span>` : '';
   return `<div class="msg-row ${isMe?'me':'other'}">
-    ${!isMe?`<div class="row" style="margin-bottom:3px;cursor:pointer" onclick="${senderClick}">${renderNickHtml(m.senderName, m.senderNick1, m.senderNick2)} ${renderRoleBadgeHtml(m,'senderRole')}</div>`:''}
+    ${!isMe?`<div class="row" style="margin-bottom:3px;cursor:pointer;flex-wrap:wrap;gap:4px" onclick="${senderClick}">${renderNickHtml(m.senderName, m.senderNick1, m.senderNick2)} ${renderRoleBadgeHtml(m,'senderRole')} ${renderGroupRoleBadgeHtml(m.senderGroupRole)}</div>`:''}
     <div class="bubble" onclick="openMsgMenu(${m.id})">
       ${m.forwardedFromName?`<div class="muted" style="font-size:11px;margin-bottom:2px">↪ Переслано от ${esc(m.forwardedFromName)}</div>`:''}
       ${m.replyToId?`<div class="msg-reply-q"><b>${esc(m.replySenderName)}</b>: ${esc(m.replyPreview)}</div>`:''}
@@ -8679,7 +10284,10 @@ function openSharedAiModal(title, msgId){
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
     <div class="modal-hdr"><b>🤖 ${esc(title)}</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
-    <div class="modal-body col" id="sharedAiBody">${msgs.map(x=>`<div class="gcard"><b>${x.role==='user'?'Вопрос':'ИИ GDZgo'}:</b><div style="margin-top:4px">${x.role==='user'?esc(x.content):renderRichAiHtml(x.content)}</div></div>`).join('')}</div>
+    <div class="modal-body col" id="sharedAiBody">${msgs.map(x=>{
+      const imgs = normAiImgs(x);
+      return `<div class="gcard"><b>${x.role==='user'?'Вопрос':'ИИ GDZgo'}:</b>${imgs.length?`<div class="wrap" style="margin-top:6px">${imgs.map(im=>`<img src="${esc(im)}" style="width:76px;height:76px;object-fit:cover;border-radius:9px;cursor:pointer" onclick="openLightbox('${esc(im)}','Фото',false)"/>`).join('')}</div>`:''}<div style="margin-top:4px">${x.role==='user'?esc(x.content):renderRichAiHtml(x.content)}</div></div>`;
+    }).join('')}</div>
   </div>`);
   hydrateRichBlocks(document.getElementById('sharedAiBody'));
 }
@@ -8729,47 +10337,94 @@ async function toggleBlockUser(uid, block){
   openUserProfileModal(uid);
 }
 
+let _userSearchTimer = null;
 async function openNewDmModal(){
-  const r = await api('/api/chats/users-search');
-  const users = r.users || [];
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
     <div class="modal-hdr"><b>Начать личный чат</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
     <div class="modal-body col" id="dmList">
-      <input class="inp" placeholder="Поиск по имени или @логину..." oninput="searchDmUsers(this.value)"/>
-      <div id="dmUsersRows" class="col">${users.map(u=>`<div class="gcard between" style="cursor:pointer" onclick="startDmWith(${u.id})"><div class="row">${renderAvatarHtml(u,40,true,false)}<div><div>${renderNickHtml(u.fullName,u.nickColor1,u.nickColor2)}</div><div class="muted">@${esc(u.login)} • ${esc(u.schoolClass)}</div></div></div><span>→</span></div>`).join('')}</div>
+      <input class="inp" id="dmSearchInp" placeholder="Поиск по нику или @логину (от 3 букв)..." oninput="searchDmUsers(this.value)"/>
+      <div id="dmUsersRows" class="col"><div class="muted" style="text-align:center;padding:18px">Введите минимум 3 символа для поиска</div></div>
     </div>
   </div>`);
 }
-async function searchDmUsers(q){
-  const r = await api('/api/chats/users-search?q=' + encodeURIComponent(q));
+function searchDmUsers(q){
+  clearTimeout(_userSearchTimer);
   const box = document.getElementById('dmUsersRows');
-  if (box) box.innerHTML = (r.users||[]).map(u=>`<div class="gcard between" style="cursor:pointer" onclick="startDmWith(${u.id})"><div class="row">${renderAvatarHtml(u,40,true,false)}<div><div>${renderNickHtml(u.fullName,u.nickColor1,u.nickColor2)}</div><div class="muted">@${esc(u.login)} • ${esc(u.schoolClass)}</div></div></div><span>→</span></div>`).join('');
+  const clean = (q||'').replace(/^@/,'').trim();
+  if (clean.length < 3){
+    if (box) box.innerHTML = `<div class="muted" style="text-align:center;padding:18px">Введите минимум 3 символа для поиска</div>`;
+    return;
+  }
+  _userSearchTimer = setTimeout(async ()=>{
+    try{
+      const r = await api('/api/chats/users-search?q=' + encodeURIComponent(clean));
+      const list = r.users || [];
+      if (box) box.innerHTML = list.length ? list.map(u=>`<div class="gcard between" style="cursor:pointer" onclick="startDmWith(${u.id})"><div class="row">${renderAvatarHtml(u,40,true,false)}<div><div>${renderNickHtml(u.fullName,u.nickColor1,u.nickColor2)} ${renderRoleBadgeHtml(u)}</div><div class="muted">@${esc(u.login)} • ${esc(u.schoolClass)}</div></div></div><span>→</span></div>`).join('') : `<div class="muted" style="text-align:center;padding:18px">Пользователи не найдены</div>`;
+    }catch(e){ toast(e.message,'err'); }
+  }, 240);
 }
 
+let _ngSelected = new Map();
 async function openNewGroupModal(){
-  const r = await api('/api/chats/users-search');
-  const users = r.users || [];
+  _ngSelected = new Map();
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
     <div class="modal-hdr"><b>Новая группа</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
-    <div class="modal-body col">
+    <div class="modal-body col" style="gap:9px">
       <input id="ngTitle" class="inp" placeholder="Название группы"/>
       <input id="ngDesc" class="inp" placeholder="Описание (необязательно)"/>
-      <div class="muted">Участники:</div>
-      <div class="col">${users.map(u=>`<label class="gcard row"><input type="checkbox" class="ngChk" value="${u.id}"/> ${renderAvatarHtml(u,32,false,false)} <span>${esc(u.fullName)} (@${esc(u.login)})</span></label>`).join('')}</div>
+      <div id="ngSelChips" class="wrap"></div>
+      <input id="ngSearchInp" class="inp" placeholder="Поиск участников (от 3 букв)..." oninput="searchNewGroupUsers(this.value)"/>
+      <div id="ngUsersRows" class="col"><div class="muted" style="text-align:center;padding:12px">Введите минимум 3 символа для добавления</div></div>
       <button class="btn btn-cyan" onclick="createGroupSubmit()">Создать группу</button>
     </div>
   </div>`);
 }
+function _renderNgSelected(){
+  const box = document.getElementById('ngSelChips');
+  if (box) box.innerHTML = Array.from(_ngSelected.values()).map(u=>`<span class="chip active" onclick="_ngSelected.delete(${u.id});_renderNgSelected();searchNewGroupUsers(document.getElementById('ngSearchInp')?.value||'')">${esc(u.fullName)} ✕</span>`).join('');
+}
+function searchNewGroupUsers(q){
+  clearTimeout(_userSearchTimer);
+  const box = document.getElementById('ngUsersRows');
+  const clean = (q||'').replace(/^@/,'').trim();
+  if (clean.length < 3){
+    if (box) box.innerHTML = `<div class="muted" style="text-align:center;padding:12px">Введите минимум 3 символа для добавления</div>`;
+    return;
+  }
+  _userSearchTimer = setTimeout(async ()=>{
+    try{
+      const r = await api('/api/chats/users-search?q=' + encodeURIComponent(clean));
+      const list = r.users || [];
+      window._ngLastResults = list;
+      if (box) box.innerHTML = list.length ? list.map(u=>`<label class="gcard row" style="cursor:pointer"><input type="checkbox" ${_ngSelected.has(u.id)?'checked':''} onchange="if(this.checked){const uu=(window._ngLastResults||[]).find(x=>x.id===${u.id});if(uu)_ngSelected.set(${u.id},uu);}else{_ngSelected.delete(${u.id});}_renderNgSelected()"/> ${renderAvatarHtml(u,32,false,false)} <span>${esc(u.fullName)} (@${esc(u.login)})</span></label>`).join('') : `<div class="muted" style="text-align:center;padding:12px">Никого не найдено</div>`;
+    }catch(e){ toast(e.message,'err'); }
+  }, 240);
+}
 async function createGroupSubmit(){
   const title = document.getElementById('ngTitle').value.trim();
   const description = document.getElementById('ngDesc').value.trim();
-  const memberIds = Array.from(document.querySelectorAll('.ngChk:checked')).map(c=>Number(c.value));
+  const memberIds = Array.from(_ngSelected.keys());
   try{
     const r = await api('/api/chats/group', { method:'POST', body:JSON.stringify({ title, description, memberIds }) });
     closeModal(true); S.tab='chats'; await openChatRoom(r.roomId);
   }catch(e){ toast(e.message,'err'); }
+}
+
+function canModerateGroupMember(targetM){
+  const r = S.activeRoom, me = S.user;
+  if (!r || !targetM || targetM.id === me.id) return false;
+  if (me.isAdmin) return true;
+  const targetGr = String(targetM.groupRole || 'MEMBER').toUpperCase();
+  if (targetM.isAdmin || targetGr === 'CREATOR' || targetGr === 'OWNER') return false;
+  const myM = r.myMember || {};
+  const myGr = String(myM.role || 'MEMBER').toUpperCase();
+  const gp = myM.groupPerms || {};
+  if (myGr === 'CREATOR' || myGr === 'OWNER') return true;
+  if (myGr === 'ADMIN') return targetGr !== 'ADMIN';
+  if (myGr === 'MODERATOR' && (gp.banUsers || gp.appointModerators)) return targetGr === 'MEMBER';
+  return false;
 }
 
 function openGroupManageModal(){
@@ -8779,7 +10434,6 @@ function openGroupManageModal(){
   const isAdm = me.isAdmin || myM.role==='CREATOR' || myM.role==='OWNER' || myM.role==='ADMIN';
   const canEditInfo = isAdm || grpPerms.changeGroupInfo || (r.settings && r.settings.allowMembersChangeInfo);
   const canInvite = isAdm || grpPerms.changeGroupInfo || (r.settings && r.settings.allowMembersInviteUsers !== false);
-  const canMod = isAdm || grpPerms.banUsers || grpPerms.appointModerators;
   const grpAv = r.avatarUrl || (r.hasAvatar ? `/api/chats/room-avatar/${r.id}` : '');
   const st = r.settings || {};
   const isBannedTab = S.groupManageFilter === 'banned';
@@ -8826,12 +10480,12 @@ function openGroupManageModal(){
         <div class="row" onclick="openUserProfileModal(${m.id})" style="cursor:pointer;flex:1;min-width:0">
           ${renderAvatarHtml(m,36,true,false)}
           <div style="min-width:0">
-            <div style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${renderNickHtml(m.fullName,m.nickColor1,m.nickColor2)}</div>
-            <div class="muted">${esc(m.groupRole==='ADMIN'||m.groupRole==='CREATOR'||m.groupRole==='OWNER'?'Админ':(m.groupRole==='MODERATOR'?'Модератор':'Участник'))}${m.isMuted?' • 🔇 Мут':''}${m.isGroupBanned?' • ⛔ Бан':''}</div>
+            <div class="row" style="gap:4px;flex-wrap:wrap">${renderNickHtml(m.fullName,m.nickColor1,m.nickColor2)} ${renderRoleBadgeHtml(m)} ${renderGroupRoleBadgeHtml(m.groupRole)}</div>
+            <div class="muted">@${esc(m.login)}${m.isMuted?' • 🔇 Мут':''}${m.isGroupBanned?' • ⛔ Бан':''}</div>
           </div>
         </div>
         <div class="row" style="flex-shrink:0">
-          ${canMod && m.id!==me.id ? `<button class="btn btn-ghost btn-sm" onclick="openGroupMemberModModal(${m.id})">🛡️</button>` : ''}
+          ${canModerateGroupMember(m) ? `<button class="btn btn-ghost btn-sm" onclick="openGroupMemberModModal(${m.id})">🛡️</button>` : ''}
         </div>
       </div>`).join('') : `<div class="muted" style="text-align:center;padding:12px">${isBannedTab?'Заблокированных в группе нет':'Участников нет'}</div>`}
 
@@ -8862,13 +10516,16 @@ async function saveGroupSettings(patch){
 function openGroupMemberModModal(targetUid){
   const r = S.activeRoom;
   const m = S.roomMembers.find(x=>x.id===targetUid);
-  if (!m || !r) return;
+  if (!m || !r || !canModerateGroupMember(m)) return;
+  const me = S.user;
   const gp = Object.assign({}, m.groupPerms || {});
   const curRole = (m.groupRole || 'MEMBER').toUpperCase();
+  const canSetRole = me.isAdmin || ['CREATOR','OWNER','ADMIN'].includes(String((r.myMember||{}).role||'').toUpperCase()) || (r.myMember?.groupPerms?.appointModerators);
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
     <div class="modal-hdr"><b>🛡️ Модерация: ${esc(m.fullName)}</b><button class="btn btn-ghost btn-sm" onclick="openGroupManageModal()">←</button></div>
     <div class="modal-body col" style="gap:10px">
+      ${me.isAdmin?`<div class="muted" style="color:var(--cyan)">🕶️ Права администратора проекта / Невидимки: можно кикать, банить и менять роли даже админам и создателю.</div>`:''}
       <div class="gcard col" style="gap:6px">
         <b>🔇 Мут в группе</b>
         ${m.isMuted ? `<button class="btn btn-emerald btn-sm" onclick="grpModAct(${m.id},'unmute',{})">🔊 Снять мут</button>` : `
@@ -8886,12 +10543,12 @@ function openGroupMemberModModal(targetUid){
           : `<input id="gmBanReason" class="inp" placeholder="Причина бана (необязательно)"/><button class="btn btn-danger btn-sm" onclick="grpModAct(${m.id},'ban',{reason:document.getElementById('gmBanReason').value,untilMs:-1})">⛔ Забанить в группе</button>`}
         <button class="btn btn-ghost btn-sm" onclick="grpModAct(${m.id},'kick',{})">✕ Выгнать (Кик)</button>
       </div>
-      <div class="gcard col" style="gap:6px">
+      ${canSetRole?`<div class="gcard col" style="gap:6px">
         <b>🎭 Роль и права модератора</b>
         <select id="gmRoleSel" class="sel">
           <option value="MEMBER" ${curRole==='MEMBER'?'selected':''}>Участник</option>
-          <option value="MODERATOR" ${curRole==='MODERATOR'?'selected':''}>Модератор</option>
-          <option value="ADMIN" ${curRole==='ADMIN'||curRole==='OWNER'?'selected':''}>Администратор группы</option>
+          <option value="MODERATOR" ${curRole==='MODERATOR'?'selected':''}>Модератор группы</option>
+          ${(me.isAdmin || ['CREATOR','OWNER'].includes(String((r.myMember||{}).role||'').toUpperCase()))?`<option value="ADMIN" ${curRole==='ADMIN'||curRole==='OWNER'||curRole==='CREATOR'?'selected':''}>Администратор группы</option>`:''}
         </select>
         <label class="between"><span>Банить и мутить участников</span><input type="checkbox" class="gmPermChk" data-k="banUsers" ${gp.banUsers?'checked':''}/></label>
         <label class="between"><span>Удалять сообщения</span><input type="checkbox" class="gmPermChk" data-k="deleteMessages" ${gp.deleteMessages?'checked':''}/></label>
@@ -8899,10 +10556,11 @@ function openGroupMemberModModal(targetUid){
         <label class="between"><span>Менять оформление и приглашать</span><input type="checkbox" class="gmPermChk" data-k="changeGroupInfo" ${gp.changeGroupInfo?'checked':''}/></label>
         <label class="between"><span>Назначать модераторов</span><input type="checkbox" class="gmPermChk" data-k="appointModerators" ${gp.appointModerators?'checked':''}/></label>
         <button class="btn btn-cyan btn-sm" id="gmSaveRoleBtn">Применить роль и права</button>
-      </div>
+      </div>`:''}
     </div>
   </div>`);
-  document.getElementById('gmSaveRoleBtn').onclick = ()=>{
+  const srb = document.getElementById('gmSaveRoleBtn');
+  if (srb) srb.onclick = ()=>{
     const gperms = {};
     document.querySelectorAll('.gmPermChk').forEach(ch=>{ gperms[ch.getAttribute('data-k')] = ch.checked; });
     grpModAct(targetUid, 'set_role_perms', { groupRole: document.getElementById('gmRoleSel').value, permissions: gperms });
@@ -8919,25 +10577,87 @@ async function grpModAct(targetUid, act, extra){
   }catch(e){ toast(e.message,'err'); }
 }
 
+let _agmSelected = new Map();
 async function openAddGroupMembersModal(rid){
-  const existing = new Set(S.roomMembers.map(x=>x.id));
-  const r = await api('/api/chats/users-search');
-  const candidates = (r.users||[]).filter(u=>!existing.has(u.id));
+  _agmSelected = new Map();
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
     <div class="modal-hdr"><b>＋ Добавить в группу</b><button class="btn btn-ghost btn-sm" onclick="openGroupManageModal()">←</button></div>
-    <div class="modal-body col">
-      ${candidates.length ? candidates.map(u=>`<label class="gcard row"><input type="checkbox" class="agmChk" value="${u.id}"/> ${renderAvatarHtml(u,32,false,false)} <span>${esc(u.fullName)} (@${esc(u.login)})</span></label>`).join('') : '<div class="muted">Все доступные пользователи уже в группе</div>'}
-      ${candidates.length ? `<button class="btn btn-cyan" onclick="addGroupMembersSubmit(${rid})">Добавить выбранных</button>` : ''}
+    <div class="modal-body col" style="gap:9px">
+      <div id="agmSelChips" class="wrap"></div>
+      <input id="agmSearchInp" class="inp" placeholder="Поиск по нику или @логину (от 3 букв)..." oninput="searchAddGroupUsers(${rid},this.value)"/>
+      <div id="agmRows" class="col"><div class="muted" style="text-align:center;padding:14px">Введите минимум 3 символа для поиска</div></div>
+      <button class="btn btn-cyan" onclick="addGroupMembersSubmit(${rid})">Добавить выбранных</button>
     </div>
   </div>`);
 }
+function _renderAgmSelected(){
+  const box = document.getElementById('agmSelChips');
+  if (box) box.innerHTML = Array.from(_agmSelected.values()).map(u=>`<span class="chip active" onclick="_agmSelected.delete(${u.id});_renderAgmSelected()">${esc(u.fullName)} ✕</span>`).join('');
+}
+function searchAddGroupUsers(rid, q){
+  clearTimeout(_userSearchTimer);
+  const box = document.getElementById('agmRows');
+  const clean = (q||'').replace(/^@/,'').trim();
+  if (clean.length < 3){
+    if (box) box.innerHTML = `<div class="muted" style="text-align:center;padding:14px">Введите минимум 3 символа для поиска</div>`;
+    return;
+  }
+  const existing = new Set(S.roomMembers.map(x=>x.id));
+  _userSearchTimer = setTimeout(async ()=>{
+    try{
+      const r = await api('/api/chats/users-search?q=' + encodeURIComponent(clean));
+      const candidates = (r.users||[]).filter(u=>!existing.has(u.id));
+      window._agmLastResults = candidates;
+      if (box) box.innerHTML = candidates.length ? candidates.map(u=>`<label class="gcard row" style="cursor:pointer"><input type="checkbox" ${_agmSelected.has(u.id)?'checked':''} onchange="if(this.checked){const uu=(window._agmLastResults||[]).find(x=>x.id===${u.id});if(uu)_agmSelected.set(${u.id},uu);}else{_agmSelected.delete(${u.id});}_renderAgmSelected()"/> ${renderAvatarHtml(u,32,false,false)} <span>${esc(u.fullName)} (@${esc(u.login)})</span></label>`).join('') : `<div class="muted" style="text-align:center;padding:14px">Подходящих пользователей не найдено</div>`;
+    }catch(e){ toast(e.message,'err'); }
+  }, 240);
+}
 async function addGroupMembersSubmit(rid){
-  const addIds = Array.from(document.querySelectorAll('.agmChk:checked')).map(c=>Number(c.value));
-  if (!addIds.length) return;
+  const addIds = Array.from(_agmSelected.keys());
+  if (!addIds.length) return toast('Выберите хотя бы одного участника','err');
   await api(`/api/chats/${rid}/group/members`, { method:'POST', body:JSON.stringify({ addIds }) });
   toast('Участники добавлены ✅');
   await openChatRoom(rid); openGroupManageModal();
+}
+
+async function openShareMaterialPickerForRoom(rid){
+  try{
+    if (!S.materials.length) await loadMaterials();
+    openModal(`<div class="modal-sheet">
+      <div class="sheet-handle"></div>
+      <div class="modal-hdr"><b>📚 Отправить материал в чат</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+      <div class="modal-body col" style="gap:8px">${S.materials.length ? S.materials.slice(0,40).map(m=>`<button class="gcard between" onclick="sendMatToRoom(${rid},${m.id})"><span style="text-align:left"><b>${esc(m.title)}</b><div class="muted">${esc(m.subject)} • ${esc(m.schoolClass)}</div></span><span>➤</span></button>`).join('') : '<div class="muted">Нет доступных материалов</div>'}</div>
+    </div>`);
+  }catch(e){ toast(e.message,'err'); }
+}
+async function sendMatToRoom(rid, matId){
+  const m = S.materials.find(x=>x.id===matId); if(!m) return;
+  try{
+    await api(`/api/chats/${rid}/messages`, { method:'POST', body:JSON.stringify({ kind:'MATERIAL', sharedMatId:m.id, sharedMatTitle:m.title, sharedMatSubject:m.subject, sharedMatClass:m.schoolClass, sharedMatPremium:m.isPremium }) });
+    closeModal(true); await openChatRoom(rid); toast('Материал отправлен ✅');
+  }catch(e){ toast(e.message,'err'); }
+}
+async function openShareAiPickerForRoom(rid){
+  try{
+    await loadAiChats();
+    const list = [];
+    if (S.aiCurrent && S.aiCurrent.messages && S.aiCurrent.messages.length) list.push(S.aiCurrent);
+    (S.aiChats||[]).forEach(c=>{ if(!list.some(x=>x.id===c.id) && (c.messages||[]).length) list.push(c); });
+    openModal(`<div class="modal-sheet">
+      <div class="sheet-handle"></div>
+      <div class="modal-hdr"><b>🤖 Отправить диалог с ИИ</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+      <div class="modal-body col" style="gap:8px">${list.length ? list.map((c,i)=>`<button class="gcard between" onclick="sendAiPickerIdxToRoom(${rid},${i})"><span style="text-align:left"><b>${esc(c.title||'Диалог с ИИ')}</b><div class="muted">${(c.messages||[]).length} сообщений</div></span><span>➤</span></button>`).join('') : '<div class="muted">Сохранённых диалогов с ИИ пока нет</div>'}</div>
+    </div>`);
+    window._pickerAiList = list;
+  }catch(e){ toast(e.message,'err'); }
+}
+async function sendAiPickerIdxToRoom(rid, idx){
+  const c = (window._pickerAiList||[])[idx]; if(!c) return;
+  try{
+    await api(`/api/chats/${rid}/messages`, { method:'POST', body:JSON.stringify({ kind:'AI_CHAT', sharedAiId:c.id||('ai_'+Date.now()), sharedAiTitle:c.title||'Диалог с ИИ', sharedAiJson:JSON.stringify(c.messages||[]) }) });
+    closeModal(true); await openChatRoom(rid); toast('Диалог с ИИ отправлен ✅');
+  }catch(e){ toast(e.message,'err'); }
 }
 
 function openPayRequestModal(){
@@ -9009,14 +10729,64 @@ async function setAvatarAccent(acc){
   }catch(e){ toast(e.message,'err'); }
 }
 
+function toggleSettingsEditDropdown(ev){
+  ev.stopPropagation();
+  const prev = document.getElementById('editDropMenu');
+  if (prev){ prev.remove(); S.editDropdownOpen = false; return; }
+  S.editDropdownOpen = true;
+  const btn = ev.currentTarget;
+  const rect = btn.getBoundingClientRect();
+  const pop = document.createElement('div');
+  pop.id = 'editDropMenu';
+  pop.className = 'menu-pop';
+  pop.style.position = 'fixed';
+  pop.style.zIndex = '220';
+  pop.innerHTML = `
+    <button class="menu-item" onclick="closeEditDropMenu();openEditNameModal()">✏️ Имя, фамилия и цвет ника</button>
+    <button class="menu-item" onclick="closeEditDropMenu();openAvatarAndStreakModal()">🖼️ Фото профиля</button>
+    <button class="menu-item" onclick="closeEditDropMenu();openAccountModal()">👤 Аккаунт</button>
+    <button class="menu-item" onclick="closeEditDropMenu();openAppearanceModal()">✨ Оформление</button>
+    <button class="menu-item" onclick="closeEditDropMenu();openCropEditorModal()">🎨 Фон профиля</button>
+    <button class="menu-item" onclick="closeEditDropMenu();openPrivacyModal()">🔒 Конфиденциальность</button>
+  `;
+  document.body.appendChild(pop);
+  const pw = pop.offsetWidth || 245, ph = pop.offsetHeight || 250;
+  const left = Math.max(8, Math.min(window.innerWidth - pw - 8, rect.right - pw));
+  let top = rect.bottom + 6;
+  if (top + ph > window.innerHeight - 12){
+    top = Math.max(8, rect.top - ph - 6);
+  }
+  pop.style.left = left + 'px';
+  pop.style.top = top + 'px';
+}
+function closeEditDropMenu(){
+  S.editDropdownOpen = false;
+  const m = document.getElementById('editDropMenu');
+  if (m) m.remove();
+}
+
 function renderSettingsScreen(container){
   const u = S.user, st = S.settings || {};
   const bgUrl = u.activeBgId ? blobUrl(`/api/shop/bg/${u.activeBgId}`) : '';
   const ownedBgs = S.shopBgs.filter(b=>b.isOwned);
   const storeBgs = S.shopBgs;
   const pct = Math.min(100, Math.round(((u.todayActiveSec||0)/180)*100));
-  const isShop = S.settingsTab === 'shop';
+  const stab = (S.settingsTab === 'shop' || S.settingsTab === 'appearance') ? S.settingsTab : 'bgs';
+  const stabIdx = stab === 'bgs' ? 0 : (stab === 'appearance' ? 1 : 2);
   const refCode = (S.referrals && S.referrals.myCode) || u.referralCode || '0000000';
+  const disc = Number(st.premiumDiscountPercent || 0);
+  const s10 = st.effective10dStars || st.stars10dPrice || 50;
+  const s30 = st.effective30dStars || st.stars30dPrice || 100;
+  const g10 = st.effective10dGram || ((st.effective10dRub||89)/(st.gramRubRate||350));
+  const g30 = st.effective30dGram || ((st.effective30dRub||199)/(st.gramRubRate||350));
+  const rateGram = st.gramRubRate || 350;
+  const seasons = [
+    ['snow','❄️ Новогодний снег', st.snowEnabled],
+    ['halloween','🎃 Хеллоуин', st.halloweenEnabled],
+    ['summer','🌊 Лето', st.summerEnabled],
+    ['spring','🌱 Весна', st.springEnabled],
+    ['autumn','🍂 Осень', st.autumnEnabled],
+  ].filter(x=>x[2]);
 
   container.innerHTML = `<div class="screen-scroll screen-anim col" style="gap:12px">
     <div class="between" style="gap:10px">
@@ -9031,7 +10801,7 @@ function renderSettingsScreen(container){
       </button>
     </div>
 
-    <div class="gcard col" style="overflow:visible;min-height:190px;padding:16px;position:relative">
+    <div class="gcard col" style="overflow:hidden;min-height:190px;padding:16px;position:relative">
       <div style="position:absolute;inset:0;border-radius:var(--radius);overflow:hidden;${bgCropStyle(bgUrl,'SETTINGS_CARD',u.bgCrops)}">
         ${bgUrl?`<div style="position:absolute;inset:0;background:linear-gradient(180deg,rgba(7,10,17,.48),rgba(7,10,17,.9))"></div>`:''}
       </div>
@@ -9061,25 +10831,18 @@ function renderSettingsScreen(container){
         </div>
         <div style="position:relative;flex-shrink:0">
           <button class="btn btn-ghost btn-sm" id="editDropBtn">Изменить ▾</button>
-          ${S.editDropdownOpen?`<div class="menu-pop" id="editDropMenu" style="bottom:40px;right:0">
-            <button class="menu-item" onclick="S.editDropdownOpen=false;openEditNameModal()">✏️ Имя, фамилия и цвет ника</button>
-            <button class="menu-item" onclick="S.editDropdownOpen=false;openAvatarAndStreakModal()">🖼️ Фото профиля</button>
-            <button class="menu-item" onclick="S.editDropdownOpen=false;openAccountModal()">👤 Аккаунт</button>
-            <button class="menu-item" onclick="S.editDropdownOpen=false;openAppearanceModal()">✨ Оформление</button>
-            <button class="menu-item" onclick="S.editDropdownOpen=false;openCropEditorModal()">🎨 Фон профиля</button>
-            <button class="menu-item" onclick="S.editDropdownOpen=false;openPrivacyModal()">🔒 Конфиденциальность</button>
-          </div>`:''}
         </div>
       </div>
     </div>
 
     <div class="seg-box">
-      <div class="seg-thumb" style="width:calc(50% - 4px);transform:translateX(${isShop?'100%':'0%'})"></div>
-      <button class="seg-btn ${!isShop?'active':''}" onclick="S.settingsTab='bgs';render()">🖼️ Фоны (${ownedBgs.length})</button>
-      <button class="seg-btn ${isShop?'active':''}" onclick="S.settingsTab='shop';render()">⭐ Магазин</button>
+      <div class="seg-thumb" style="width:calc(33.333% - 3px);transform:translateX(${stabIdx*100}%)"></div>
+      <button class="seg-btn ${stab==='bgs'?'active':''}" onclick="S.settingsTab='bgs';render()">🖼️ Фоны (${ownedBgs.length})</button>
+      <button class="seg-btn ${stab==='appearance'?'active':''}" onclick="S.settingsTab='appearance';render()">✨ Оформление</button>
+      <button class="seg-btn ${stab==='shop'?'active':''}" onclick="S.settingsTab='shop';render()">⭐ Магазин</button>
     </div>
 
-    ${!isShop ? `
+    ${stab==='bgs' ? `
       <div class="col">
         ${u.activeBgId?`<button class="btn btn-ghost btn-sm" onclick="openCropEditorModal()">✂️ Настроить кадрирование активного фона (4 зоны)</button>`:''}
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
@@ -9096,6 +10859,20 @@ function renderSettingsScreen(container){
           `).join('')}
         </div>
       </div>
+    ` : (stab==='appearance' ? `
+      <div class="col" style="gap:10px">
+        <div class="gcard col" style="gap:8px">
+          <b>🎨 Тема приложения</b>
+          <div class="seg-box">
+            <div class="seg-thumb" style="width:calc(50% - 4px);transform:translateX(${S.localTheme==='light'?'100%':'0%'})"></div>
+            <button class="seg-btn ${S.localTheme==='dark'?'active':''}" onclick="S.localTheme='dark';localStorage.setItem('gdz_local_theme','dark');render()">🌙 Тёмная</button>
+            <button class="seg-btn ${S.localTheme==='light'?'active':''}" onclick="S.localTheme='light';localStorage.setItem('gdz_local_theme','light');render()">☀️ Светлая</button>
+          </div>
+        </div>
+        <label class="gcard between"><div class="col" style="gap:2px"><b>🧠 Расширенное ИИ</b><div class="muted">Python-чертежи, Geo-Атлас и морфемный/синтаксический разбор</div></div><input type="checkbox" ${S.localEnhancedAi?'checked':''} onchange="S.localEnhancedAi=this.checked;localStorage.setItem('gdz_enhanced_ai',this.checked?'1':'0')"/></label>
+        <label class="gcard between"><div class="col" style="gap:2px"><b>🧊 Жидкое стекло</b><div class="muted">${st.forceDisableGlassMiniApp?'Принудительно отключено админом для Mini App':'Полупрозрачное размытие панелей'}</div></div><input type="checkbox" ${S.localGlassOn&&!st.forceDisableGlassMiniApp?'checked':''} ${st.forceDisableGlassMiniApp?'disabled':''} onchange="S.localGlassOn=this.checked;localStorage.setItem('gdz_local_glass',this.checked?'1':'0');applyThemeAndGlass()"/></label>
+        ${seasons.length?`<div class="muted">Сезонные эффекты:</div>` + seasons.map(([k,lbl])=>`<label class="gcard between"><b>${lbl}</b><input type="checkbox" ${S.localSeasons[k]!==false?'checked':''} onchange="S.localSeasons['${k}']=this.checked;localStorage.setItem('gdz_local_seasons',JSON.stringify(S.localSeasons));startSeasonalRenderer()"/></label>`).join(''):''}
+      </div>
     ` : `
       <div class="col" style="gap:12px">
         ${u.isPremium?`<div class="gcard between" style="border-color:rgba(255,193,7,.5)">
@@ -9104,16 +10881,26 @@ function renderSettingsScreen(container){
         </div>`:''}
 
         <div class="gcard col" style="border-color:rgba(34,211,238,.45)">
-          <div class="h2">⭐ Telegram Stars — Моментальная оплата</div>
+          <div class="between"><div class="h2">⭐ Telegram Stars — Моментальная оплата</div>${disc>0?`<span class="badge b-gold">-${disc}%</span>`:''}</div>
           <div class="muted">Оплата прямо в приложении через Telegram Stars (без переходов) или через бота</div>
           <div class="row">
-            <button class="btn btn-gold" style="flex:1" onclick="buyViaStars('PREMIUM_10')">Premium 10д • ${st.stars10dPrice||50} ⭐</button>
-            <button class="btn btn-gold" style="flex:1" onclick="buyViaStars('PREMIUM_30')">Premium 30д • ${st.stars30dPrice||100} ⭐</button>
+            <button class="btn btn-gold" style="flex:1" onclick="buyViaStars('PREMIUM_10')">Premium 10д • ${s10} ⭐</button>
+            <button class="btn btn-gold" style="flex:1" onclick="buyViaStars('PREMIUM_30')">Premium 30д • ${s30} ⭐</button>
           </div>
           <div class="row">
             <input id="starsCoinsAmt" type="number" class="inp" value="100" min="10"/>
             <button class="btn btn-cyan" onclick="buyViaStars('COINS',Number(document.getElementById('starsCoinsAmt').value))">Купить монеты ⭐</button>
           </div>
+        </div>
+
+        <div class="gcard col" style="border-color:rgba(56,189,248,.45)">
+          <div class="between"><div class="h2">💎 Оплата через GRAM (TON)</div>${disc>0?`<span class="badge b-gold">-${disc}%</span>`:''}</div>
+          <div class="muted">Прямой перевод TON/GRAM в блокчейне ${st.paymentSandbox?'(активна Песочница Sandbox)':''}</div>
+          <div class="row">
+            <button class="btn btn-cyan" style="flex:1" onclick="openGramPaymentModal('PREMIUM',10,0,0,0)">10д • ${fmtGramNum(g10)} GRAM</button>
+            <button class="btn btn-cyan" style="flex:1" onclick="openGramPaymentModal('PREMIUM',30,0,0,0)">30д • ${fmtGramNum(g30)} GRAM</button>
+          </div>
+          <button class="btn btn-ghost btn-sm" onclick="openGramPaymentModal('COINS',0,Number(document.getElementById('starsCoinsAmt')?.value||100),0,0)">💎 Купить монеты за GRAM</button>
         </div>
 
         <div class="gcard col">
@@ -9126,16 +10913,18 @@ function renderSettingsScreen(container){
 
         <div class="h2">🎨 Витрина фонов</div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
-          ${storeBgs.map(b=>`
-            <div class="gcard col" style="padding:8px;gap:6px">
+          ${storeBgs.map(b=>{
+            const bgGram = b.priceRub>0 ? Math.max(0.0001, (b.priceRub*(100-Math.min(99,Math.max(0,b.discountPct||0)))/100)/rateGram) : 0;
+            return `<div class="gcard col" style="padding:8px;gap:6px">
               <img src="${blobUrl(b.url)}" style="width:100%;height:88px;object-fit:cover;border-radius:11px;cursor:pointer" onclick="openBgLightbox(${b.id})"/>
               <b style="font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(b.title)}</b>
               ${b.isOwned?`<button class="btn btn-emerald btn-sm" onclick="equipBg(${b.id})">${u.activeBgId===b.id?'Активен':'Надеть'}</button>`:`
                 ${b.priceCoins>0?`<button class="btn btn-cyan btn-sm" onclick="buyBgCoins(${b.id})">🪙 ${b.priceCoins}</button>`:''}
                 ${b.priceStars>0?`<button class="btn btn-gold btn-sm" onclick="buyViaStars('BACKGROUND',0,${b.id})">⭐ ${b.priceStars} Stars</button>`:''}
+                ${b.priceRub>0?`<button class="btn btn-ghost btn-sm" onclick="openGramPaymentModal('BACKGROUND',0,0,${b.id},0)">💎 ${fmtGramNum(bgGram)} GRAM</button>`:''}
               `}
-            </div>
-          `).join('')}
+            </div>`;
+          }).join('')}
         </div>
 
         ${S.referrals?`<div class="gcard col" style="gap:10px;border-color:rgba(34,211,238,.35)">
@@ -9153,10 +10942,10 @@ function renderSettingsScreen(container){
           ${!S.referrals.referredByLogin?`<div class="row"><input id="refCodeInp" class="inp" maxlength="7" inputmode="numeric" placeholder="Введите 7-значный код друга"/><button class="btn btn-cyan btn-sm" onclick="applyRefCode()">OK</button></div>`:`<div class="muted">Вы приглашены пользователем: <b>@${esc(S.referrals.referredByLogin)}</b></div>`}
         </div>`:''}
       </div>
-    `}
+    `)}
   </div>`;
 
-  document.getElementById('editDropBtn').onclick = e=>{ e.stopPropagation(); S.editDropdownOpen = !S.editDropdownOpen; render(); };
+  document.getElementById('editDropBtn').onclick = toggleSettingsEditDropdown;
 }
 
 function openReferralHelpModal(){
@@ -10062,7 +11851,7 @@ async function renderAdminSpecialSection(container){
           <b>⭐ Настройки Telegram Stars & Оплаты</b>
           <input id="spBot" class="inp" placeholder="Username бота (без @)" value="${esc(st.starsBotUsername||'')}"/>
           <div class="row"><input id="sp10" type="number" class="inp" title="10д Stars" value="${st.stars10dPrice||50}"/><input id="sp30" type="number" class="inp" title="30д Stars" value="${st.stars30dPrice||100}"/><input id="spCps" type="number" step="0.5" class="inp" title="Монет за 1 Star" value="${st.coinsPerStar||5}"/></div>
-          <div class="row"><input id="spGram" type="number" step="0.1" class="inp" title="Курс Gram ₽" value="${st.gramRubRate||2.5}"/><input id="spTon" class="inp" placeholder="TON кошелёк" value="${esc(st.tonWalletAddress||'')}"/></div>
+          <div class="row"><input id="spGram" type="number" step="0.1" class="inp" title="Курс Gram ₽" value="${st.gramRubRate||350}"/><input id="spTon" class="inp" placeholder="TON кошелёк" value="${esc(st.tonWalletAddress||'')}"/></div>
           <label class="between"><span>🧪 Тестовый режим оплат (Sandbox)</span><input type="checkbox" id="spSbx" ${st.paymentSandbox?'checked':''}/></label>
           <button class="btn btn-cyan btn-sm" onclick="updSys({starsBotUsername:document.getElementById('spBot').value,stars10dPrice:Number(document.getElementById('sp10').value),stars30dPrice:Number(document.getElementById('sp30').value),coinsPerStar:Number(document.getElementById('spCps').value),gramRubRate:Number(document.getElementById('spGram').value),tonWalletAddress:document.getElementById('spTon').value,paymentSandbox:document.getElementById('spSbx').checked})">Сохранить тарифы и кошелёк</button>
         </div>
@@ -10116,6 +11905,9 @@ async function switchTab(tabId){
 }
 
 function render(){
+  const _oldEdit = document.getElementById('editDropMenu'); if (_oldEdit) _oldEdit.remove();
+  closeAiRetryPop();
+  closeRoomAttachPop();
   applyThemeAndGlass();
   syncTgBackButton();
   const root = document.getElementById('appRoot');
@@ -10464,23 +12256,26 @@ async def error_middleware(request: web.Request, handler):
 
 
 async def on_startup(app: web.Application) -> None:
-    global HTTP_SESSION, BOT_POLL_TASK
+    global HTTP_SESSION, BOT_POLL_TASK, LOGIN_ALERTS_TASK
     HTTP_SESSION = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=45))
     init_pool()
     await run_db(lambda _: None)
     init_bot_tables()
     if ENABLE_BOT_POLLING and BOT_TOKEN:
         BOT_POLL_TASK = asyncio.create_task(bot_polling_loop())
+    if BOT_TOKEN:
+        LOGIN_ALERTS_TASK = asyncio.create_task(login_alerts_worker())
 
 
 async def on_cleanup(app: web.Application) -> None:
-    global HTTP_SESSION, BOT_POLL_TASK, DB_POOL
-    if BOT_POLL_TASK:
-        BOT_POLL_TASK.cancel()
-        try:
-            await BOT_POLL_TASK
-        except Exception:
-            pass
+    global HTTP_SESSION, BOT_POLL_TASK, LOGIN_ALERTS_TASK, DB_POOL
+    for tsk in (BOT_POLL_TASK, LOGIN_ALERTS_TASK):
+        if tsk:
+            tsk.cancel()
+            try:
+                await tsk
+            except Exception:
+                pass
     if HTTP_SESSION and not HTTP_SESSION.closed:
         await HTTP_SESSION.close()
     if DB_POOL is not None:
@@ -10504,6 +12299,10 @@ def create_app() -> web.Application:
     app.router.add_post("/api/bootstrap", api_bootstrap)
     app.router.add_post("/api/auth/login", api_miniapp_login)
     app.router.add_post("/api/auth/register", api_miniapp_register)
+    app.router.add_post("/api/auth/tg/start", api_tg_auth_start)
+    app.router.add_get("/api/auth/tg/poll", api_tg_auth_poll)
+    app.router.add_post("/api/auth/tg/poll", api_tg_auth_poll)
+    app.router.add_post("/api/auth/tg/cancel", api_tg_auth_cancel)
     app.router.add_post("/api/heartbeat", api_heartbeat)
 
     # Catalog & Blobs
@@ -10567,6 +12366,10 @@ def create_app() -> web.Application:
     app.router.add_post("/api/stars/create-order", api_stars_create_order)
     app.router.add_get("/api/stars/orders", api_stars_orders_list)
     app.router.add_post("/api/stars/ack-celebrated", api_stars_ack_celebrated)
+    app.router.add_post("/api/crypto/orders/create", api_crypto_create_order)
+    app.router.add_get("/api/crypto/orders/pending", api_crypto_pending_orders)
+    app.router.add_post("/api/crypto/orders/{order_id}/check", api_crypto_check_order)
+    app.router.add_post("/api/crypto/sandbox/pay", api_crypto_sandbox_pay)
     app.router.add_get("/api/support/tickets", api_support_list)
     app.router.add_post("/api/support/tickets", api_support_create)
     app.router.add_get("/api/support/tickets/{ticket_id}/media", api_support_media_blob)
