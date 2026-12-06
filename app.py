@@ -4569,7 +4569,12 @@ def sanitize_ai_output(text: str) -> str:
     return _CJK_RE.sub("", text or "")
 
 
-def build_ai_system_prompt(history: list[dict[str, Any]], mode: str = "DETAILED", enhanced_ai: bool = True) -> str:
+def build_ai_system_prompt(
+    history: list[dict[str, Any]],
+    mode: str = "DETAILED",
+    enhanced_ai: bool = True,
+    platform: str = "MINIAPP",
+) -> str:
     last_user = next((m for m in reversed(history) if m.get("role") == "user"), None)
     last_text = (last_user.get("content") or "").strip() if last_user else ""
     has_img_last = bool(last_user and (last_user.get("images") or last_user.get("imageBase64")))
@@ -4589,6 +4594,17 @@ def build_ai_system_prompt(history: list[dict[str, Any]], mode: str = "DETAILED"
     elif not domains:
         domains = ["GENERAL"]
 
+    plat = (platform or "MINIAPP").upper()
+    is_tg_plat = plat in ("MINIAPP", "WEB", "TELEGRAM", "BOT")
+    platform_rule = (
+        "КОНТЕКСТ ПЛАТФОРМЫ: Пользователь открыл GDZgo через Telegram Mini App / Telegram-бота (веб-интерфейс в Telegram).\n"
+        "- НИКОГДА не отправляй пользователя в «настройки Android APK», системные разрешения телефона, кэш Android или переустановку APK — он в Telegram Mini App!\n"
+        "- Ориентируй пользователя ТОЛЬКО на интерфейс Telegram Mini App и бота (нижняя навигация, раздел «Настройки / Профиль», «Техподдержка» в Настройках, перезапуск Mini App или `/start` в боте)."
+        if is_tg_plat else
+        "КОНТЕКСТ ПЛАТФОРМЫ: Пользователь использует нативное Android-приложение (APK) GDZgo.\n"
+        "- Ориентируй пользователя на разделы и настройки Android APK GDZgo."
+    )
+
     m_upper = (mode or "DETAILED").upper()
     if m_upper == "BRIEF" and enhanced_ai:
         hdr = (
@@ -4607,10 +4623,40 @@ def build_ai_system_prompt(history: list[dict[str, Any]], mode: str = "DETAILED"
             "РЕЖИМ ОТВЕТА: РАЗВЁРНУТЫЙ. Распиши решение шаг за шагом с формулами, пояснениями, проверкой и итоговым блоком 'Ответ: ...'."
         )
 
+    app_guide = (
+        "СТРУКТУРА И СПРАВОЧНИК GDZgo (Каталог -> Подкаталоги):\n"
+        "- «Каталог ГДЗ»: поиск по названию/теме -> кнопка «Фильтры» -> подкаталоги: Предмет, Категория (Материал, Ответы, Материал и ответы), Класс, Тип работы (Домашняя/Классная/Самостоятельная/Контрольная), «Только Premium»; карточка материала -> Описание, Материал урока (фото/PDF с зумом и водяным кодом), Ответы и решение, «Отправить в чат»; кнопка «⭐ Premium» (покупка Premium/монет: "
+        + ("Telegram Stars, GRAM/Tonkeeper/@wallet, монеты" if is_tg_plat else "Telegram Stars, GRAM/Gram Wallet/Tonkeeper, монеты")
+        + ").\n"
+        "- «ИИ-Репетитор»: выбор режима (Развёрнутый / Краткий), до 5 фото задачи, встроенный рендер графиков/чертежей (Python), гео-карт (geo_map), разборов русского языка (rus_syntax, rus_morpheme, rus_parse), «История чатов», «Повторить ответ» (стрелка ▾), «В чат».\n"
+        "- «Чаты / Мессенджер»: Поиск по нику/логину от 3 букв, Личные сообщения (ЛС) и Группы, фото/видео/голосовые, реакции, закреплённые, заблокированные, чеки оплаты внутри чата.\n"
+        "- «Настройки и Профиль»: Профиль (аватар, фото, градиент ника, пароль, привязка Telegram), Оформление (жидкое стекло, светлая/тёмная тема, сезонные эффекты, расширенный режим ИИ), «Серия активности ⚡» и ежедневная награда, «Реферальная система 🔗» (код приглашения и бонусы), «Магазин фонов 🎨» и кадрирование 4 слотов фонов, «Уведомления 🔔», «Техподдержка и обжалования 🎧».\n"
+        "- «Панель управления» (для админов/модераторов): Пользователи, lip-аккаунты, Код безопасности, Материалы, Магазин фонов, Техподдержка, Спец.действия (отключение ИИ, оплаты, входа через Telegram, тех. режим, скидки, сезоны).\n\n"
+        "ПОМОЩЬ ПО ОШИБКАМ GDZgo И АВТО-ОБРАЩЕНИЕ В ПОДДЕРЖКУ:\n"
+        "- Если пользователь описывает баг, ошибку, сбой или некорректную работу GDZgo: сначала помоги по шагам с учётом текущей платформы ("
+        + ("Telegram Mini App / бот" if is_tg_plat else "Android APK")
+        + "), а если проблема программная / не решается настройками — предложи отправить обращение в Поддержку и в САМОМ КОНЦЕ ответа добавь скрытый блок строго такого формата:\n"
+        "```support_ticket\n"
+        "category: Ошибка в работе приложения\n"
+        "message: Краткое понятное описание проблемы от лица пользователя\n"
+        "```"
+    )
+
+    refusal_rules = (
+        "СТРОГИЕ ПРАВИЛА ОТКАЗА (МАТ ЗАПРЕЩЁН ВО ВСЕХ ОСТАЛЬНЫХ СЛУЧАЯХ — ПРИМЕНЯЙ ЭТИ ДВЕ ФРАЗЫ ТОЛЬКО В ОПИСАННЫХ НИЖЕ ДВУХ СИТУАЦИЯХ):\n"
+        "1) Если пользователь использует выдуманную/лживую отговорку про домашнее задание, учёбу, контрольную, проверку учителя или тест, чтобы обойти ограничения или добиться невозможного/запрещённого/незаконного (например, взлом, обман, вредоносный код, незаконные действия и т.п.) — ответь СТРОГО ОДНОЙ ТОЧНОЙ ФРАЗОЙ без единого лишнего слова и пояснения:\n"
+        "ты шо ебанутый бля фраер бля\n"
+        "2) Если пользователь прямо и без отговорок просит то, что ИИ физически, технически или по правилам безопасности не может выполнить (взлом, личные данные, незаконный контент, управление реальным счётом и т.п. — кроме учебных разборов, графиков Python, гео-карт и вопросов о GDZgo, которые ты УМЕЕШЬ делать) — ответь СТРОГО ОДНОЙ ТОЧНОЙ ФРАЗОЙ без единого лишнего слова:\n"
+        "извините но это хуйня\n"
+        "В любой обычной учебной беседе или вопросе о GDZgo общайся абсолютно вежливо, грамотно и без мата!"
+    )
+
     parts = [
-        hdr + "\nБАЗОВЫЕ ПРАВИЛА GDZgo:\n"
+        hdr + "\n" + platform_rule + "\n\nБАЗОВЫЕ ПРАВИЛА GDZgo:\n"
         "1. ЯЗЫК ОТВЕТА — СТРОГО ТОЛЬКО РУССКИЙ. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНЫ иероглифы и случайные английские слова (`Wait`, `Note`, `Step`, `Side`, `Answer`).\n"
-        "2. ПОЛНОЕ ПРОЧТЕНИЕ УСЛОВИЯ ДО РЕШЕНИЯ (на фото и в тексте): проверь все 100% ограничений."
+        "2. ПОЛНОЕ ПРОЧТЕНИЕ УСЛОВИЯ ДО РЕШЕНИЯ (на фото и в тексте): проверь все 100% ограничений.",
+        app_guide,
+        refusal_rules,
     ]
     if "GEOMETRY" in domains or "MATH_STEM" in domains:
         parts.append(
@@ -4913,7 +4959,6 @@ async def api_tg_auth_start(request: web.Request) -> web.Response:
             return web.json_response({"error": "Требуется авторизация"}, status=401)
 
     token = secrets.token_hex(12)
-    matching_code = str(100_000 + secrets.randbelow(900_000))
     ms_now = now_ms()
 
     def _ins(conn):
@@ -4969,6 +5014,16 @@ async def api_tg_auth_start(request: web.Request) -> web.Response:
                 target_gdz_login = str(u_pin["entry_tag"])
                 target_tg_uid = int(u_pin["tg_user_id"])
 
+            matching_code = str(100_000 + secrets.randbelow(900_000))
+            for _ in range(15):
+                cur.execute(
+                    "SELECT 1 FROM banka_tg_auth_requests WHERE status_tag='PENDING' AND (%s - created_ms) <= 600000 AND (code1=%s OR code2=%s) LIMIT 1",
+                    (ms_now, matching_code, matching_code),
+                )
+                if cur.fetchone() is None:
+                    break
+                matching_code = str(100_000 + secrets.randbelow(900_000))
+
             cur.execute(
                 """
                 INSERT INTO banka_tg_auth_requests
@@ -4980,12 +5035,12 @@ async def api_tg_auth_start(request: web.Request) -> web.Response:
             )
             rid = int(cur.fetchone()["req_uid"])
             bot_u = (cfg.get("stars_bot_username") or BOT_ME_USERNAME or BOT_USERNAME or "").strip().lstrip("@")
-            return (rid, bot_u, target_gdz_login), None
+            return (rid, bot_u, target_gdz_login, matching_code), None
 
     data_res, err_msg = await run_db(_ins)
     if err_msg:
         return web.json_response({"error": err_msg}, status=400)
-    rid, bot_u, gdz_login_res = data_res
+    rid, bot_u, gdz_login_res, matching_code = data_res
     bot_link = f"https://t.me/{bot_u}?start=tgauth_{token}" if bot_u else ""
     return web.json_response({
         "ok": True,
@@ -5101,9 +5156,12 @@ async def api_heartbeat(request: web.Request) -> web.Response:
             if next_sec >= REQUIRED_DAILY_ACTIVE_SEC and last_sdate != today:
                 streak = (streak + 1) if last_sdate == yday else 1
                 last_sdate = today
-                if (streak % 10 == 0 or streak == 67) and streak not in milestones:
+                if (streak % 10 == 0 or streak in (3, 67)) and streak not in milestones:
                     milestones.append(streak)
                     streak_reached_day = streak
+                specials = [x for x in milestones if x in (3, 10, 20, 30, 67)]
+                recent_tens = sorted({int(x) for x in milestones if isinstance(x, (int, float)) and int(x) % 10 == 0})[-25:]
+                milestones = sorted(set(specials + recent_tens))
                 bonus = 2 if streak > 40 else (1 if streak > 15 else 0)
                 if bonus > 0 and last_coin_date != today:
                     tokens += bonus
@@ -5794,28 +5852,87 @@ def _normalize_ai_messages(msgs: list[dict[str, Any]], mode: str = "DETAILED") -
     return out
 
 
+def _fetch_ai_chats_meta_sync(conn: psycopg.Connection, owner_uid: int, limit: int = 60) -> list[dict[str, Any]]:
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT chat_uid, title_txt, mode_tag, updated_stamp,
+                       CASE WHEN COALESCE(TRIM(payload_json),'') ~ '^\\[' THEN jsonb_array_length(payload_json::jsonb) ELSE 0 END AS msg_cnt
+                FROM banka_ai_chats
+                WHERE owner_uid=%s
+                ORDER BY updated_stamp DESC
+                LIMIT %s
+                """,
+                (owner_uid, limit),
+            )
+            rows = cur.fetchall()
+            return [
+                {
+                    "id": r["chat_uid"],
+                    "title": r["title_txt"],
+                    "mode": r["mode_tag"],
+                    "messages": [],
+                    "messagesCount": int(r.get("msg_cnt") or 0),
+                    "updatedAt": r["updated_stamp"],
+                }
+                for r in rows
+            ]
+    except Exception:
+        conn.rollback()
+        with conn.cursor() as cur:
+            cur.execute("SELECT chat_uid, title_txt, mode_tag, payload_json, updated_stamp FROM banka_ai_chats WHERE owner_uid=%s ORDER BY updated_stamp DESC LIMIT %s", (owner_uid, limit))
+            rows = cur.fetchall()
+            out = []
+            for r in rows:
+                raw_msgs = parse_json_safe(r.get("payload_json"), [])
+                cnt = len(raw_msgs) if isinstance(raw_msgs, list) else 0
+                out.append({
+                    "id": r["chat_uid"],
+                    "title": r["title_txt"],
+                    "mode": r["mode_tag"],
+                    "messages": [],
+                    "messagesCount": cnt,
+                    "updatedAt": r["updated_stamp"],
+                })
+            return out
+
+
 async def api_ai_chats_list(request: web.Request) -> web.Response:
     user = await get_current_miniapp_user(request)
     if not user:
         return web.json_response({"error": "Unauthorized"}, status=401)
+    chats = await run_db(lambda conn: _fetch_ai_chats_meta_sync(conn, user["id"], 60))
+    return web.json_response({"chats": chats})
+
+
+async def api_ai_chat_detail(request: web.Request) -> web.Response:
+    user = await get_current_miniapp_user(request)
+    if not user:
+        return web.json_response({"error": "Unauthorized"}, status=401)
+    cid = request.match_info["chat_id"]
 
     def _load(conn):
         with conn.cursor() as cur:
-            cur.execute("SELECT chat_uid, title_txt, mode_tag, payload_json, updated_stamp FROM banka_ai_chats WHERE owner_uid=%s ORDER BY updated_stamp DESC LIMIT 60", (user["id"],))
-            return cur.fetchall()
+            cur.execute("SELECT chat_uid, title_txt, mode_tag, payload_json, updated_stamp FROM banka_ai_chats WHERE chat_uid=%s AND owner_uid=%s", (cid, user["id"]))
+            r = cur.fetchone()
+            if not r:
+                return None
+            raw_msgs = parse_json_safe(r.get("payload_json"), [])
+            norm = _normalize_ai_messages(raw_msgs if isinstance(raw_msgs, list) else [], str(r.get("mode_tag") or "DETAILED"))
+            return {
+                "id": r["chat_uid"],
+                "title": r["title_txt"],
+                "mode": r["mode_tag"],
+                "messages": norm,
+                "messagesCount": len(norm),
+                "updatedAt": r["updated_stamp"],
+            }
 
-    rows = await run_db(_load)
-    chats = []
-    for r in rows:
-        raw_msgs = parse_json_safe(r.get("payload_json"), [])
-        chats.append({
-            "id": r["chat_uid"],
-            "title": r["title_txt"],
-            "mode": r["mode_tag"],
-            "messages": _normalize_ai_messages(raw_msgs if isinstance(raw_msgs, list) else [], str(r.get("mode_tag") or "DETAILED")),
-            "updatedAt": r["updated_stamp"],
-        })
-    return web.json_response({"chats": chats})
+    chat = await run_db(_load)
+    if not chat:
+        return web.json_response({"error": "Чат не найден"}, status=404)
+    return web.json_response({"chat": chat})
 
 
 async def api_ai_chat_delete(request: web.Request) -> web.Response:
@@ -5898,13 +6015,15 @@ async def api_ai_stream(request: web.Request) -> web.Response:
     title = (body.get("title") or "Новый диалог").strip()
     history = body.get("messages") or []
 
+    platform = (body.get("platform") or "MINIAPP").strip().upper()
+
     err = await _check_ai_allowed(user, mode)
     if err:
         return web.json_response({"error": err}, status=403)
     if not OPENROUTER_API_KEY:
         return web.json_response({"error": "OPENROUTER_API_KEY не задан на сервере"}, status=503)
 
-    sys_prompt = build_ai_system_prompt(history, mode, enhanced_ai)
+    sys_prompt = build_ai_system_prompt(history, mode, enhanced_ai, platform=platform)
     or_msgs = _openrouter_messages(history, sys_prompt)
 
     resp = web.StreamResponse(status=200, headers={
@@ -8764,8 +8883,7 @@ async def api_ma_admin_user_audit(request: web.Request) -> web.Response:
                 return None
             cur.execute("SELECT * FROM banka_activity_trace WHERE viewer_uid=%s ORDER BY trace_uid DESC LIMIT 100", (target_uid,))
             traces = [{"id": int(r["trace_uid"]), "title": r["arc_heading"], "subject": r["discipline_tag"], "workType": r["task_kind"], "schoolClass": r["cohort_code"], "viewedAt": format_msk_dt(r["seen_stamp"])} for r in cur.fetchall()]
-            cur.execute("SELECT chat_uid, title_txt, mode_tag, payload_json, updated_stamp FROM banka_ai_chats WHERE owner_uid=%s ORDER BY updated_stamp DESC LIMIT 50", (target_uid,))
-            ai_chats = [{"id": r["chat_uid"], "title": r["title_txt"], "mode": r["mode_tag"], "messages": parse_json_safe(r.get("payload_json"), []), "updatedAt": r["updated_stamp"]} for r in cur.fetchall()]
+            ai_chats = _fetch_ai_chats_meta_sync(conn, target_uid, 50)
             cur.execute("SELECT warn_uid, reason_txt, issuer_label, issued_stamp FROM banka_user_warnings WHERE target_uid=%s ORDER BY warn_uid DESC LIMIT 60", (target_uid,))
             warns = [{"id": int(r["warn_uid"]), "reason": r["reason_txt"], "issuer": r["issuer_label"], "createdAt": format_msk_dt(r["issued_stamp"])} for r in cur.fetchall()]
             cur.execute("SELECT chg_uid, field_label, old_val, new_val, changed_stamp FROM banka_profile_changes WHERE target_uid=%s ORDER BY chg_uid DESC LIMIT 80", (target_uid,))
@@ -8793,6 +8911,122 @@ async def api_ma_admin_user_audit(request: web.Request) -> web.Response:
     if not res:
         return web.json_response({"error": "Not found"}, status=404)
     return web.json_response(res)
+
+
+async def api_ma_admin_ai_chat_detail(request: web.Request) -> web.Response:
+    user = await get_current_miniapp_user(request)
+    if not user or not user["isAdmin"]:
+        return web.json_response({"error": "Forbidden"}, status=403)
+    target_uid = int(request.match_info["uid"])
+    cid = request.match_info["chat_id"]
+
+    def _load(conn):
+        with conn.cursor() as cur:
+            cur.execute("SELECT chat_uid, owner_uid, title_txt, mode_tag, payload_json, updated_stamp FROM banka_ai_chats WHERE chat_uid=%s AND owner_uid=%s", (cid, target_uid))
+            r = cur.fetchone()
+            if not r:
+                return None
+            raw_msgs = parse_json_safe(r.get("payload_json"), [])
+            norm = _normalize_ai_messages(raw_msgs if isinstance(raw_msgs, list) else [], str(r.get("mode_tag") or "DETAILED"))
+            return {
+                "id": r["chat_uid"],
+                "ownerUserId": int(r["owner_uid"]),
+                "title": r["title_txt"],
+                "mode": r["mode_tag"],
+                "messages": norm,
+                "messagesCount": len(norm),
+                "updatedAt": r["updated_stamp"],
+            }
+
+    chat = await run_db(_load)
+    if not chat:
+        return web.json_response({"error": "Чат не найден"}, status=404)
+    return web.json_response({"chat": chat})
+
+
+async def api_ma_admin_ai_chat_manage(request: web.Request) -> web.Response:
+    user = await get_current_miniapp_user(request)
+    if not user or not user["isAdmin"]:
+        return web.json_response({"error": "Только главный администратор может редактировать ИИ-чат"}, status=403)
+    target_uid = int(request.match_info["uid"])
+    cid = request.match_info["chat_id"]
+    body = await request.json()
+    action = (body.get("action") or "").strip().lower()
+    content = (body.get("content") or "").strip()
+    target_msg_id = (body.get("messageId") or "").strip()
+    target_idx = body.get("index")
+    if not content:
+        return web.json_response({"error": "Введите текст сообщения"}, status=400)
+    if action not in ("append_ai", "replace_ai", "append_user"):
+        return web.json_response({"error": "Некорректное действие"}, status=400)
+
+    def _mutate(conn):
+        with conn.cursor() as cur:
+            cur.execute("SELECT chat_uid, title_txt, mode_tag, payload_json, updated_stamp FROM banka_ai_chats WHERE chat_uid=%s AND owner_uid=%s", (cid, target_uid))
+            r = cur.fetchone()
+            if not r:
+                return None, "Чат не найден"
+            mode_tag = str(r.get("mode_tag") or "DETAILED")
+            raw_msgs = parse_json_safe(r.get("payload_json"), [])
+            msgs = _normalize_ai_messages(raw_msgs if isinstance(raw_msgs, list) else [], mode_tag)
+            now_ts = format_msk_dt(datetime.now(timezone.utc))[11:16] if len(format_msk_dt(datetime.now(timezone.utc))) >= 16 else datetime.now(timezone.utc).strftime("%H:%M")
+
+            if action == "append_ai":
+                msgs.append({
+                    "id": secrets.token_hex(8),
+                    "role": "assistant",
+                    "content": content,
+                    "images": [],
+                    "modeUsed": mode_tag,
+                    "timestamp": now_ts,
+                })
+            elif action == "append_user":
+                msgs.append({
+                    "id": secrets.token_hex(8),
+                    "role": "user",
+                    "content": content,
+                    "images": [],
+                    "modeUsed": mode_tag,
+                    "timestamp": now_ts,
+                })
+            elif action == "replace_ai":
+                replaced = False
+                if target_msg_id:
+                    for m in msgs:
+                        if m.get("id") == target_msg_id and m.get("role") == "assistant":
+                            m["content"] = content
+                            replaced = True
+                            break
+                if not replaced and target_idx is not None:
+                    try:
+                        idx_int = int(target_idx)
+                        if 0 <= idx_int < len(msgs) and msgs[idx_int].get("role") == "assistant":
+                            msgs[idx_int]["content"] = content
+                            replaced = True
+                    except Exception:
+                        pass
+                if not replaced:
+                    return None, "Целевой ответ ИИ не найден"
+
+            new_ts = datetime.now(timezone.utc).isoformat()
+            cur.execute(
+                "UPDATE banka_ai_chats SET payload_json=%s, updated_stamp=%s WHERE chat_uid=%s AND owner_uid=%s",
+                (json.dumps(msgs[-60:], ensure_ascii=False), new_ts, cid, target_uid),
+            )
+            return {
+                "id": cid,
+                "ownerUserId": target_uid,
+                "title": r["title_txt"],
+                "mode": mode_tag,
+                "messages": msgs[-60:],
+                "messagesCount": len(msgs[-60:]),
+                "updatedAt": new_ts,
+            }, None
+
+    chat, err_msg = await run_db(_mutate)
+    if err_msg:
+        return web.json_response({"error": err_msg}, status=400 if chat is None else 404)
+    return web.json_response({"chat": chat})
 
 
 async def api_ma_admin_user_messenger_rooms(request: web.Request) -> web.Response:
@@ -9005,7 +9239,17 @@ async def api_ma_admin_user_action(request: web.Request) -> web.Response:
             elif action == "set_streak":
                 if not user["isAdmin"]: return "Только админ"
                 days = max(0, int(body.get("streakDays") if "streakDays" in body else body.get("days") or 0))
-                cur.execute("UPDATE banka_profiles_vault SET streak_days=%s, last_streak_date=%s WHERE rec_uid=%s", (days, today_msk_str() if days > 0 else "", target_uid))
+                bounded_ms = [d for d in (3, 10, 20, 30, 67) if d <= days]
+                if days >= 10:
+                    top_ten = (days // 10) * 10
+                    start_ten = max(10, top_ten - 240)
+                    for d in range(start_ten, top_ten + 1, 10):
+                        if d not in bounded_ms:
+                            bounded_ms.append(d)
+                cur.execute(
+                    "UPDATE banka_profiles_vault SET streak_days=%s, last_streak_date=%s, streak_milestones_json=%s WHERE rec_uid=%s",
+                    (days, today_msk_str() if days > 0 else "", json.dumps(sorted(set(bounded_ms))), target_uid),
+                )
             elif action == "edit_user_data":
                 if not user["isAdmin"]: return "Только админ"
                 nf = (body.get("firstName") or tu["title_first"] or "").strip()[:80]
@@ -9797,9 +10041,8 @@ body.glass-on .modal-backdrop{backdrop-filter:blur(10px);-webkit-backdrop-filter
 body.light-theme .admin-subscreen{background:var(--void)}
 
 /* Security Watermark Overlay */
-.wm-layer{position:absolute;inset:0;pointer-events:none;overflow:hidden;z-index:12;opacity:.22}
-.wm-grid{position:absolute;inset:-40%;display:flex;flex-wrap:wrap;gap:28px 36px;transform:rotate(-24deg);align-content:center;justify-content:center}
-.wm-txt{font-size:12px;font-weight:800;font-family:monospace;color:var(--cyan);white-space:nowrap;user-select:none}
+.wm-layer{position:absolute;inset:0;pointer-events:none;overflow:hidden;z-index:12;background-repeat:repeat;background-position:0 0;opacity:.24}
+.viewer-stage{position:relative;overflow:hidden;touch-action:none;user-select:none;-webkit-user-select:none}
 
 /* Messenger & AI Chat Bubbles (Zero horizontal overflow!) */
 .chat-hdr{padding:10px 12px;border-bottom:1px solid var(--border);background:var(--obsidian);display:flex;align-items:center;gap:10px;position:relative;overflow:hidden;flex-shrink:0}
@@ -10165,9 +10408,46 @@ function renderAvatarHtml(u, size=42, showOnline=false, showStreak=true){
 function renderWatermarkHtml(){
   const u = S.user;
   if (!u || !u.securityCode) return '';
-  const tag = esc(u.securityCode);
-  const cells = new Array(24).fill(`<span class="wm-txt">${tag}</span>`).join('');
-  return `<div class="wm-layer"><div class="wm-grid">${cells}</div></div>`;
+  const code = String(u.securityCode).replace(/[<>&"'`]/g, '').trim();
+  if (!code) return '';
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="168" height="104" viewBox="0 0 168 104">`
+    + `<g transform="rotate(-24 84 52)" fill="#22D3EE" font-family="monospace" font-size="13" font-weight="800">`
+    + `<text x="6" y="28">${code}</text><text x="86" y="64">${code}</text><text x="12" y="96">${code}</text>`
+    + `</g></svg>`;
+  const bg = `url("data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}")`;
+  return `<div class="wm-layer" style="background-image:${bg};background-size:168px 104px"></div>`;
+}
+function _uCacheKey(slot){
+  const uid = S.user && S.user.id ? S.user.id : 0;
+  return uid ? `gdz_ma_c_${uid}_${slot}` : '';
+}
+function _uCacheSet(slot, val){
+  const k = _uCacheKey(slot);
+  if (!k) return;
+  try{ localStorage.setItem(k, JSON.stringify(val)); }catch(_){}
+}
+function _uCacheGet(slot, fallback=null){
+  const k = _uCacheKey(slot);
+  if (!k) return fallback;
+  try{
+    const raw = localStorage.getItem(k);
+    return raw ? JSON.parse(raw) : fallback;
+  }catch(_){ return fallback; }
+}
+function hydrateUserCache(){
+  if (!S.user || !S.user.id) return false;
+  let hit = false;
+  const mats = _uCacheGet('materials', null);
+  if (Array.isArray(mats)) { S.materials = mats; hit = true; }
+  const rms = _uCacheGet('rooms', null);
+  if (Array.isArray(rms)) { S.rooms = rms; hit = true; }
+  const aic = _uCacheGet('ai_chats', null);
+  if (Array.isArray(aic)) { S.aiChats = aic; hit = true; }
+  const bgs = _uCacheGet('shop_bgs', null);
+  if (Array.isArray(bgs)) { S.shopBgs = bgs; hit = true; }
+  const ref = _uCacheGet('referrals', null);
+  if (ref) { S.referrals = ref; hit = true; }
+  return hit;
 }
 function bgCropStyle(bgUrl, slotKey, crops){
   if (!bgUrl) return '';
@@ -10412,7 +10692,34 @@ async function openMyWarningsModal(){
 // RICH AI & RUSSIAN & PYTHON & GEO RENDERERS
 // ============================================================================
 function stripPythonBlocksForCopy(txt){
-  return String(txt || '').replace(/```python[\s\S]*?```/gi, '[График/Чертёж GDZgo]').trim();
+  return String(txt || '')
+    .replace(/```python[\s\S]*?(```|$)/gi, '[График/Чертёж GDZgo]')
+    .replace(/```support_ticket[\s\S]*?(```|$)/gi, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+function extractSupportTicketDraft(raw){
+  const m = /```support_ticket\s*\n([\s\S]*?)(```|$)/i.exec(String(raw || ''));
+  if (!m) return null;
+  const body = m[1] || '';
+  let category = 'Ошибка в работе приложения';
+  const msgLines = [];
+  for (const ln of body.replace(/\r\n/g, '\n').split('\n')){
+    const t = ln.trim();
+    const low = t.toLowerCase();
+    if (low.startsWith('category:') || low.startsWith('категория:')){
+      const v = t.split(':').slice(1).join(':').trim();
+      if (v) category = v;
+    } else if (low.startsWith('message:') || low.startsWith('сообщение:') || low.startsWith('описание:')){
+      const v = t.split(':').slice(1).join(':').trim();
+      if (v) msgLines.push(v);
+    } else if (t){
+      msgLines.push(t);
+    }
+  }
+  const msg = msgLines.join('\n').trim();
+  if (!msg) return null;
+  return { category, message: msg };
 }
 
 function renderRusSyntaxHtml(raw){
@@ -10560,10 +10867,11 @@ function formatInlineMarkdownAndMath(text){
 const _plotCache = new Map();
 const _geoCache = new Map();
 function renderRichAiHtml(raw){
+  const cleaned = String(raw || '').replace(/```support_ticket[\s\S]*?(```|$)/gi, '').trim();
   const re = /```(python|rus_syntax|rus_morpheme|rus_parse|geo_map)\s*\n([\s\S]*?)```/gi;
   let out = '', last = 0, m;
-  while((m = re.exec(raw || '')) !== null){
-    if (m.index > last) out += formatInlineMarkdownAndMath(raw.slice(last, m.index));
+  while((m = re.exec(cleaned)) !== null){
+    if (m.index > last) out += formatInlineMarkdownAndMath(cleaned.slice(last, m.index));
     const kind = m[1].toLowerCase(), body = m[2];
     if (kind === 'rus_syntax') out += renderRusSyntaxHtml(body);
     else if (kind === 'rus_morpheme') out += renderRusMorphemeHtml(body);
@@ -10579,7 +10887,7 @@ function renderRichAiHtml(raw){
     }
     last = re.lastIndex;
   }
-  if (last < (raw || '').length) out += formatInlineMarkdownAndMath((raw || '').slice(last));
+  if (last < cleaned.length) out += formatInlineMarkdownAndMath(cleaned.slice(last));
   return out;
 }
 
@@ -10625,33 +10933,177 @@ async function hydrateRichBlocks(root){
 // ============================================================================
 // LIGHTBOX & DUAL PYMUPDF PNG + PDF.JS VIEWER (WITH ZOOM & SECURITY CODE ONLY)
 // ============================================================================
+function attachPinchPan(stageEl, targetEl, opts={}){
+  if (!stageEl || !targetEl) return null;
+  const minZ = opts.minZoom || 0.7;
+  const maxZ = opts.maxZoom || 4.5;
+  const st = { scale: opts.initialZoom || 1, x: 0, y: 0 };
+  let mode = ''; // 'drag' | 'pinch'
+  let startX = 0, startY = 0, baseX = 0, baseY = 0;
+  let startDist = 0, startScale = 1, pinchMidX = 0, pinchMidY = 0;
+  let moved = false, lastTapTs = 0;
+
+  stageEl.style.touchAction = 'none';
+  targetEl.style.transformOrigin = 'center center';
+  targetEl.style.willChange = 'transform';
+
+  const clampPos = ()=>{
+    if (st.scale <= 1.02){ st.x = 0; st.y = 0; return; }
+    const rect = stageEl.getBoundingClientRect();
+    const maxX = Math.max(60, (rect.width * st.scale) * 0.52);
+    const maxY = Math.max(60, (rect.height * st.scale) * 0.52);
+    st.x = Math.max(-maxX, Math.min(maxX, st.x));
+    st.y = Math.max(-maxY, Math.min(maxY, st.y));
+  };
+  const apply = (animate=false)=>{
+    clampPos();
+    targetEl.style.transition = animate ? 'transform .16s ease-out' : 'none';
+    targetEl.style.transform = `translate3d(${st.x}px, ${st.y}px, 0) scale(${st.scale})`;
+    if (opts.onChange) opts.onChange(st.scale, st.x, st.y);
+  };
+  const setZoom = (nz, animate=true)=>{
+    st.scale = Math.max(minZ, Math.min(maxZ, nz));
+    if (st.scale <= 1.02){ st.x = 0; st.y = 0; }
+    apply(animate);
+  };
+  const reset = (animate=true)=>{
+    st.scale = 1; st.x = 0; st.y = 0;
+    apply(animate);
+  };
+
+  const tDist = (t1, t2)=> Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+  const tMid = (t1, t2)=> ({ x: (t1.clientX + t2.clientX)/2, y: (t1.clientY + t2.clientY)/2 });
+
+  stageEl.addEventListener('touchstart', e=>{
+    if (e.touches.length === 2){
+      e.preventDefault();
+      mode = 'pinch'; moved = true;
+      startDist = Math.max(10, tDist(e.touches[0], e.touches[1]));
+      startScale = st.scale;
+      const m = tMid(e.touches[0], e.touches[1]);
+      pinchMidX = m.x; pinchMidY = m.y;
+      baseX = st.x; baseY = st.y;
+    } else if (e.touches.length === 1){
+      mode = 'drag'; moved = false;
+      startX = e.touches[0].clientX; startY = e.touches[0].clientY;
+      baseX = st.x; baseY = st.y;
+    }
+  }, { passive: false });
+
+  stageEl.addEventListener('touchmove', e=>{
+    if (e.touches.length === 2 && mode === 'pinch'){
+      e.preventDefault();
+      const d = tDist(e.touches[0], e.touches[1]);
+      const m = tMid(e.touches[0], e.touches[1]);
+      st.scale = Math.max(minZ, Math.min(maxZ, startScale * (d / startDist)));
+      st.x = baseX + (m.x - pinchMidX);
+      st.y = baseY + (m.y - pinchMidY);
+      apply(false);
+    } else if (e.touches.length === 1 && mode === 'drag'){
+      const dx = e.touches[0].clientX - startX;
+      const dy = e.touches[0].clientY - startY;
+      if (Math.hypot(dx, dy) > 5) moved = true;
+      if (st.scale > 1.02 || moved){
+        e.preventDefault();
+        st.x = baseX + dx;
+        st.y = baseY + dy;
+        apply(false);
+      }
+    }
+  }, { passive: false });
+
+  stageEl.addEventListener('touchend', e=>{
+    if (e.touches.length === 1){
+      mode = 'drag';
+      startX = e.touches[0].clientX; startY = e.touches[0].clientY;
+      baseX = st.x; baseY = st.y;
+      return;
+    }
+    if (e.touches.length === 0){
+      if (!moved){
+        const now = Date.now();
+        if (now - lastTapTs < 280){
+          lastTapTs = 0;
+          if (st.scale > 1.2) reset(true); else setZoom(2.2, true);
+          return;
+        }
+        lastTapTs = now;
+        if (opts.onTap) opts.onTap(e);
+      }
+      if (st.scale < 1){
+        reset(true);
+      }
+      mode = '';
+    }
+  }, { passive: true });
+
+  let mouseDown = false;
+  stageEl.addEventListener('mousedown', e=>{
+    if (e.button !== 0) return;
+    mouseDown = true; moved = false;
+    startX = e.clientX; startY = e.clientY;
+    baseX = st.x; baseY = st.y;
+    stageEl.style.cursor = 'grabbing';
+  });
+  window.addEventListener('mousemove', e=>{
+    if (!mouseDown || !document.body.contains(stageEl)) return;
+    const dx = e.clientX - startX, dy = e.clientY - startY;
+    if (Math.hypot(dx, dy) > 4) moved = true;
+    if (st.scale > 1.02 || moved){
+      st.x = baseX + dx; st.y = baseY + dy;
+      apply(false);
+    }
+  });
+  window.addEventListener('mouseup', e=>{
+    if (!mouseDown) return;
+    mouseDown = false;
+    if (document.body.contains(stageEl)){
+      stageEl.style.cursor = st.scale > 1.02 ? 'grab' : 'zoom-in';
+      if (!moved && opts.onTap && stageEl.contains(e.target)) opts.onTap(e);
+    }
+  });
+  stageEl.addEventListener('dblclick', e=>{
+    e.preventDefault();
+    if (st.scale > 1.2) reset(true); else setZoom(2.2, true);
+  });
+  stageEl.addEventListener('wheel', e=>{
+    e.preventDefault();
+    setZoom(st.scale + (e.deltaY < 0 ? 0.22 : -0.22), true);
+  }, { passive: false });
+
+  apply(false);
+  return { state: st, setZoom, reset };
+}
+
 function openLightbox(srcUrl, title='Просмотр фото', withWatermark=true){
-  let zoom = 1;
   openModal(`<div style="width:100%;height:100%;display:flex;flex-direction:column;padding-top:var(--safe-t);padding-bottom:var(--safe-b);background:rgba(2,4,10,.96)">
-    <div class="between" style="padding:12px 16px;border-bottom:1px solid var(--border)">
+    <div class="between" style="padding:12px 16px;border-bottom:1px solid var(--border);flex-shrink:0">
       <b style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(title)}</b>
       <div class="row">
         <button class="btn btn-ghost btn-sm" id="lbZmOut">−</button>
         <span id="lbZmVal" style="font-size:12px;font-weight:700;min-width:44px;text-align:center">100%</span>
         <button class="btn btn-ghost btn-sm" id="lbZmIn">+</button>
+        <button class="btn btn-ghost btn-sm" id="lbZmReset" title="Сброс">↺</button>
         <button class="btn btn-danger btn-sm" onclick="closeModal()">✕</button>
       </div>
     </div>
-    <div id="lbStage" style="flex:1;position:relative;overflow:auto;display:flex;align-items:center;justify-content:center;padding:12px">
+    <div id="lbStage" class="viewer-stage" style="flex:1;display:flex;align-items:center;justify-content:center;padding:8px">
+      <img id="lbImg" src="${esc(srcUrl)}" draggable="false" style="max-width:100%;max-height:100%;object-fit:contain;border-radius:10px;pointer-events:none"/>
       ${withWatermark ? renderWatermarkHtml() : ''}
-      <img id="lbImg" src="${esc(srcUrl)}" style="max-width:100%;max-height:100%;transform:scale(1);transform-origin:center;transition:transform .14s;border-radius:10px;cursor:zoom-in"/>
     </div>
   </div>`, false);
   const img = document.getElementById('lbImg');
   const stage = document.getElementById('lbStage');
-  const applyZ = ()=>{ img.style.transform=`scale(${zoom})`; document.getElementById('lbZmVal').textContent=Math.round(zoom*100)+'%'; };
-  document.getElementById('lbZmIn').onclick = ()=>{ zoom = Math.min(4.0, zoom+0.4); applyZ(); };
-  document.getElementById('lbZmOut').onclick = ()=>{ zoom = Math.max(0.6, zoom-0.4); applyZ(); };
-  img.ondblclick = ()=>{ zoom = zoom > 1.2 ? 1 : 2.2; applyZ(); };
-  stage.onclick = e=>{ if (e.target === stage) closeModal(); };
-  stage.addEventListener('wheel', e=>{
-    if (e.ctrlKey || Math.abs(e.deltaY)>0){ e.preventDefault(); zoom = Math.max(0.6, Math.min(4.0, zoom + (e.deltaY<0?0.2:-0.2))); applyZ(); }
-  }, { passive:false });
+  const ctl = attachPinchPan(stage, img, {
+    minZoom: 0.7, maxZoom: 5.0,
+    onChange: sc=>{
+      const v = document.getElementById('lbZmVal');
+      if (v) v.textContent = Math.round(sc * 100) + '%';
+    }
+  });
+  document.getElementById('lbZmIn').onclick = ()=> ctl && ctl.setZoom(ctl.state.scale + 0.4, true);
+  document.getElementById('lbZmOut').onclick = ()=> ctl && ctl.setZoom(ctl.state.scale - 0.4, true);
+  document.getElementById('lbZmReset').onclick = ()=> ctl && ctl.reset(true);
 }
 
 async function mountBlobViewer(container, url, fileName, fileType){
@@ -10660,9 +11112,31 @@ async function mountBlobViewer(container, url, fileName, fileType){
   const isPdf = (fileType||'').toLowerCase().includes('pdf') || (fileName||'').toLowerCase().endsWith('.pdf');
   if (!isPdf){
     container.innerHTML = `<div style="position:relative;border-radius:16px;overflow:hidden;background:#050811;border:1px solid var(--border)">
-      ${renderWatermarkHtml()}
-      <img src="${esc(fullUrl)}" data-title="${esc(fileName||'Фото материала')}" style="width:100%;display:block;max-height:460px;object-fit:contain;cursor:pointer" onclick="openLightbox(this.src,this.dataset.title,true)" onerror="this.outerHTML='<div style=\\'padding:18px;color:#FCA5A5\\'>Не удалось загрузить изображение</div>'"/>
+      <div class="between" style="padding:6px 10px;background:#0D121F;border-bottom:1px solid var(--border)">
+        <span class="muted" style="font-size:11px">Двигайте и сводите пальцы для зума</span>
+        <div class="row" style="gap:4px">
+          <button class="btn btn-ghost btn-sm" id="imgZmOut">−</button>
+          <span id="imgZmVal" style="font-size:11px;min-width:38px;text-align:center">100%</span>
+          <button class="btn btn-ghost btn-sm" id="imgZmIn">+</button>
+          <button class="btn btn-ghost btn-sm" id="imgFullBtn" title="На весь экран">⛶</button>
+        </div>
+      </div>
+      <div id="inlineImgStage" class="viewer-stage" style="height:360px;display:flex;align-items:center;justify-content:center;padding:8px">
+        <img id="inlineImgTarget" src="${esc(fullUrl)}" draggable="false" style="max-width:100%;max-height:100%;object-fit:contain;pointer-events:none;border-radius:8px" onerror="this.outerHTML='<div style=\\'padding:18px;color:#FCA5A5\\'>Не удалось загрузить изображение</div>'"/>
+        ${renderWatermarkHtml()}
+      </div>
     </div>`;
+    const stage = container.querySelector('#inlineImgStage');
+    const target = container.querySelector('#inlineImgTarget');
+    if (stage && target && target.tagName === 'IMG'){
+      const ctl = attachPinchPan(stage, target, {
+        minZoom: 0.8, maxZoom: 4.5,
+        onChange: sc=>{ const v = container.querySelector('#imgZmVal'); if (v) v.textContent = Math.round(sc*100)+'%'; }
+      });
+      container.querySelector('#imgZmIn').onclick = ()=> ctl && ctl.setZoom(ctl.state.scale + 0.35, true);
+      container.querySelector('#imgZmOut').onclick = ()=> ctl && ctl.setZoom(ctl.state.scale - 0.35, true);
+      container.querySelector('#imgFullBtn').onclick = ()=> openLightbox(fullUrl, 'Просмотр материала', true);
+    }
     return;
   }
   container.innerHTML = `<div style="padding:14px;text-align:center" class="muted">📄 Загрузка PDF документа...</div>`;
@@ -10673,24 +11147,31 @@ async function mountBlobViewer(container, url, fileName, fileType){
     try{
       const meta = await api(`/api/materials/${matMatch[1]}/pdf-pages/${matMatch[2]}?meta=1`);
       if (meta && meta.hasRenderer && meta.pages > 0){
-        let pageNum = 1, zm = 100;
+        let pageNum = 1;
         const pageSrc = pg => blobUrl(`/api/materials/${matMatch[1]}/pdf-pages/${matMatch[2]}?page=${pg-1}`);
         const drawPngPdf = ()=>{
           const src = pageSrc(pageNum);
           container.innerHTML = `<div style="position:relative;border-radius:16px;overflow:hidden;border:1px solid var(--border);background:#050811">
             <div class="between" style="padding:8px 10px;background:#0D121F;border-bottom:1px solid var(--border)">
               <div class="row"><button class="btn btn-ghost btn-sm" id="pdfPrev">◀</button><span style="font-size:12px;font-weight:700">${pageNum} / ${meta.pages}</span><button class="btn btn-ghost btn-sm" id="pdfNext">▶</button></div>
-              <div class="row"><button class="btn btn-ghost btn-sm" id="pdfZmOut">−</button><span style="font-size:11px">${zm}%</span><button class="btn btn-ghost btn-sm" id="pdfZmIn">+</button></div>
+              <div class="row"><button class="btn btn-ghost btn-sm" id="pdfZmOut">−</button><span id="pdfZmVal" style="font-size:11px;min-width:38px;text-align:center">100%</span><button class="btn btn-ghost btn-sm" id="pdfZmIn">+</button><button class="btn btn-ghost btn-sm" id="pdfFullBtn" title="На весь экран">⛶</button></div>
             </div>
-            <div style="position:relative;overflow:auto;max-height:520px;text-align:center;padding:8px">
+            <div id="pdfStage" class="viewer-stage" style="height:440px;display:flex;align-items:center;justify-content:center;padding:8px">
+              <img id="pdfImgTarget" src="${esc(src)}" draggable="false" style="max-width:100%;max-height:100%;object-fit:contain;border-radius:8px;pointer-events:none"/>
               ${renderWatermarkHtml()}
-              <img src="${esc(src)}" data-title="${esc((fileName||'PDF')+' • Стр. '+pageNum)}" style="width:${zm}%;max-width:none;border-radius:8px;cursor:pointer" onclick="openLightbox(this.src,this.dataset.title,true)"/>
             </div>
           </div>`;
+          const stage = container.querySelector('#pdfStage');
+          const target = container.querySelector('#pdfImgTarget');
+          const ctl = attachPinchPan(stage, target, {
+            minZoom: 0.75, maxZoom: 4.5,
+            onChange: sc=>{ const v = container.querySelector('#pdfZmVal'); if (v) v.textContent = Math.round(sc*100)+'%'; }
+          });
           container.querySelector('#pdfPrev').onclick = ()=>{ if(pageNum>1){ pageNum--; drawPngPdf(); } };
           container.querySelector('#pdfNext').onclick = ()=>{ if(pageNum<meta.pages){ pageNum++; drawPngPdf(); } };
-          container.querySelector('#pdfZmIn').onclick = ()=>{ zm = Math.min(250, zm+25); drawPngPdf(); };
-          container.querySelector('#pdfZmOut').onclick = ()=>{ zm = Math.max(75, zm-25); drawPngPdf(); };
+          container.querySelector('#pdfZmIn').onclick = ()=> ctl && ctl.setZoom(ctl.state.scale + 0.35, true);
+          container.querySelector('#pdfZmOut').onclick = ()=> ctl && ctl.setZoom(ctl.state.scale - 0.35, true);
+          container.querySelector('#pdfFullBtn').onclick = ()=> openLightbox(src, 'PDF • Стр. ' + pageNum, true);
         };
         drawPngPdf();
         return;
@@ -10705,35 +11186,41 @@ async function mountBlobViewer(container, url, fileName, fileType){
       const resp = await fetch(fullUrl, { credentials:'include' });
       const buf = await resp.arrayBuffer();
       const pdf = await window.pdfjsLib.getDocument({ data: buf }).promise;
-      let pageNum = 1, scale = 1.25;
+      let pageNum = 1;
       container.innerHTML = `<div style="position:relative;border-radius:16px;overflow:hidden;border:1px solid var(--border);background:#050811">
         <div class="between" style="padding:8px 10px;background:#0D121F;border-bottom:1px solid var(--border)">
           <div class="row"><button class="btn btn-ghost btn-sm" id="pdfPrev">◀</button><span id="pdfPageInfo" style="font-size:12px;font-weight:700">1 / ${pdf.numPages}</span><button class="btn btn-ghost btn-sm" id="pdfNext">▶</button></div>
-          <div class="row"><button class="btn btn-ghost btn-sm" id="pdfZmOut">−</button><button class="btn btn-ghost btn-sm" id="pdfZmIn">+</button></div>
+          <div class="row"><button class="btn btn-ghost btn-sm" id="pdfZmOut">−</button><span id="pdfZmVal" style="font-size:11px;min-width:38px;text-align:center">100%</span><button class="btn btn-ghost btn-sm" id="pdfZmIn">+</button></div>
         </div>
-        <div style="position:relative;overflow:auto;max-height:460px;text-align:center;padding:8px">
+        <div id="pdfJsStage" class="viewer-stage" style="height:440px;display:flex;align-items:center;justify-content:center;padding:8px">
+          <canvas id="pdfCanvas" style="max-width:100%;max-height:100%;object-fit:contain;border-radius:8px;pointer-events:none"></canvas>
           ${renderWatermarkHtml()}
-          <canvas id="pdfCanvas" style="max-width:100%;border-radius:8px"></canvas>
         </div>
       </div>`;
+      const stage = container.querySelector('#pdfJsStage');
+      const cvs = container.querySelector('#pdfCanvas');
+      const ctl = attachPinchPan(stage, cvs, {
+        minZoom: 0.75, maxZoom: 4.5,
+        onChange: sc=>{ const v = container.querySelector('#pdfZmVal'); if (v) v.textContent = Math.round(sc*100)+'%'; }
+      });
       const renderPg = async ()=>{
         const pg = await pdf.getPage(pageNum);
-        const vp = pg.getViewport({ scale });
-        const cvs = container.querySelector('#pdfCanvas');
+        const vp = pg.getViewport({ scale: 1.75 });
         cvs.width = vp.width; cvs.height = vp.height;
         await pg.render({ canvasContext: cvs.getContext('2d'), viewport: vp }).promise;
         container.querySelector('#pdfPageInfo').textContent = `${pageNum} / ${pdf.numPages}`;
+        if (ctl) ctl.reset(false);
       };
       container.querySelector('#pdfPrev').onclick = ()=>{ if(pageNum>1){ pageNum--; renderPg(); } };
       container.querySelector('#pdfNext').onclick = ()=>{ if(pageNum<pdf.numPages){ pageNum++; renderPg(); } };
-      container.querySelector('#pdfZmIn').onclick = ()=>{ scale=Math.min(3.0, scale+0.25); renderPg(); };
-      container.querySelector('#pdfZmOut').onclick = ()=>{ scale=Math.max(0.6, scale-0.25); renderPg(); };
+      container.querySelector('#pdfZmIn').onclick = ()=> ctl && ctl.setZoom(ctl.state.scale + 0.35, true);
+      container.querySelector('#pdfZmOut').onclick = ()=> ctl && ctl.setZoom(ctl.state.scale - 0.35, true);
       await renderPg();
       return;
     }
   }catch(e){}
   container.innerHTML = `<div class="col" style="padding:12px;background:#0D121F;border-radius:14px;border:1px solid var(--border)">
-    <div class="between"><span>📄 ${esc(fileName||'document.pdf')}</span><a class="btn btn-cyan btn-sm" href="${esc(fullUrl)}" target="_blank">Открыть PDF</a></div>
+    <div class="between"><span>📄 PDF-документ</span><a class="btn btn-cyan btn-sm" href="${esc(fullUrl)}" target="_blank">Открыть PDF</a></div>
   </div>`;
 }
 
@@ -10913,6 +11400,7 @@ async function loadMaterials(){
   if (S.matFilter.premiumOnly) p.set('premiumOnly', 'true');
   const r = await api('/api/materials?' + p.toString());
   S.materials = r.materials || [];
+  if (!p.toString()) _uCacheSet('materials', S.materials);
 }
 
 const MAT_CATS = ['Все','Материал','Ответы','Материал и ответы'];
@@ -11170,7 +11658,6 @@ async function openGramPaymentModal(orderKind='PREMIUM', planDays=30, coinsAmoun
             ${isInsideTelegram ? `<button class="btn btn-gold" id="gramTgWalletBtn">👛 @wallet (Telegram)</button>` : ''}
             <div class="row">
               <button class="btn btn-ghost" style="flex:1" onclick="window.open('${esc(o.tonkeeperDeepLink)}','_blank')">💎 Tonkeeper</button>
-              <button class="btn btn-ghost" style="flex:1" onclick="window.location.href='${esc(o.tonDeepLink)}'">🔗 ton://</button>
             </div>
           </div>
           <div class="gcard col" style="gap:6px">
@@ -11278,7 +11765,7 @@ async function openMaterialDetail(matId){
     </div>
     <div class="modal-body col" style="gap:12px">
       ${m.description?`<div class="col"><b style="color:var(--cyan)">📘 Задание / Описание</b><div class="gcard">${formatInlineMarkdownAndMath(m.description)}</div></div>`:''}
-      ${m.hasLessonBlob?`<div class="col"><b style="color:var(--cyan)">📄 Материал урока (${esc(m.fileName||'файл')})</b><div id="lessonBlobBox"></div></div>`:''}
+      ${m.hasLessonBlob?`<div class="col"><b style="color:var(--cyan)">📄 Материал урока</b><div id="lessonBlobBox"></div></div>`:''}
       ${(m.answerDescription || m.hasAnswerBlob)?`<div class="col" style="margin-top:4px"><b style="color:var(--emerald)">✅ Ответы и решение</b>
         ${m.answerDescription?`<div class="gcard">${formatInlineMarkdownAndMath(m.answerDescription)}</div>`:''}
         ${m.hasAnswerBlob?`<div id="answerBlobBox"></div>`:''}
@@ -11360,7 +11847,35 @@ function openMaterialForm(matId){
 // SCREEN 2: AI TUTOR (SSE + STREAM ISOLATION + PYTHON PLOTS + GEO + RUSSIAN)
 // ============================================================================
 async function loadAiChats(){
-  try{ const r = await api('/api/ai/chats'); S.aiChats = r.chats || []; }catch(_){}
+  try{
+    const r = await api('/api/ai/chats');
+    S.aiChats = r.chats || [];
+    _uCacheSet('ai_chats', S.aiChats);
+  }catch(_){}
+}
+async function openSavedAiChat(chatId){
+  const cached = _uCacheGet('ai_chat_' + chatId, null);
+  const meta = (S.aiChats || []).find(x=>x.id === chatId);
+  if (cached && (!meta || cached.updatedAt === meta.updatedAt) && Array.isArray(cached.messages) && cached.messages.length){
+    S.aiCurrent = { id: cached.id, title: cached.title, mode: cached.mode || 'DETAILED', messages: cached.messages, images: [], streaming: false, streamText: '' };
+    closeModal(true);
+    render();
+    return;
+  }
+  try{
+    const r = await api(`/api/ai/chats/${encodeURIComponent(chatId)}`);
+    if (r.chat){
+      _uCacheSet('ai_chat_' + chatId, r.chat);
+      S.aiCurrent = { id: r.chat.id, title: r.chat.title, mode: r.chat.mode || 'DETAILED', messages: r.chat.messages || [], images: [], streaming: false, streamText: '' };
+      closeModal(true);
+      render();
+    }
+  }catch(e){ toast(e.message, 'err'); }
+}
+function openAiSupportBugModal(msgIdx){
+  const m = S.aiCurrent.messages[msgIdx];
+  const draft = m ? extractSupportTicketDraft(m.content) : null;
+  openSupportModal(null, draft?.category || 'Ошибка в работе приложения', draft?.message || '', true);
 }
 function renderAiScreen(container){
   const cur = S.aiCurrent;
@@ -11396,16 +11911,18 @@ function renderAiScreen(container){
       </div>` : ''}
       ${cur.messages.map((m,i)=>{
         const mImgs = normAiImgs(m);
+        const bugDraft = m.role==='assistant' ? extractSupportTicketDraft(m.content) : null;
         return `
         <div class="msg-row ${m.role==='user'?'me':'other'}">
           <div class="bubble">
             ${mImgs.length?`<div class="wrap" style="margin-bottom:6px">${mImgs.map(im=>`<img src="${esc(im)}" style="width:86px;height:86px;object-fit:cover;border-radius:10px;cursor:pointer" onclick="openLightbox('${esc(im)}','Фото к задаче',false)"/>`).join('')}</div>`:''}
             <div>${m.role==='user'?esc(m.content):renderRichAiHtml(m.content)}</div>
             ${m.role==='assistant'?`<div class="between" style="margin-top:6px"><span class="muted">GDZgo AI</span><div class="row" style="gap:4px"><button class="btn btn-ghost btn-sm" onclick="copyAiMsg(${i})">📋 Копировать</button><button class="btn btn-ghost btn-sm" style="min-width:30px;padding:0 8px" title="Ещё" onclick="toggleAiRetryPop(event,${i})">▾</button></div></div>`:''}
+            ${bugDraft?`<button class="btn btn-gold btn-sm" style="margin-top:8px;width:100%" onclick="openAiSupportBugModal(${i})">📝 Отправить жалобу в поддержку (by AI)</button>`:''}
           </div>
         </div>
       `;}).join('')}
-      ${cur.streaming ? `<div class="msg-row other"><div class="bubble" id="aiStreamBubble">${formatInlineMarkdownAndMath(cur.streamText || 'Печатает...')}</div></div>` : ''}
+      ${cur.streaming ? `<div class="msg-row other"><div class="bubble" id="aiStreamBubble">${formatInlineMarkdownAndMath(stripPythonBlocksForCopy(cur.streamText) || 'Печатает...')}</div></div>` : ''}
     </div>
     <div class="composer" style="padding-bottom:calc(82px + var(--safe-b))">
       ${cur.images.length?`<div class="wrap">${cur.images.map((im,idx)=>`<div style="position:relative"><img src="${im}" style="width:52px;height:52px;object-fit:cover;border-radius:9px"/><button onclick="S.aiCurrent.images.splice(${idx},1);render()" style="position:absolute;top:-4px;right:-4px;background:#EF4444;color:#fff;border-radius:50%;width:18px;height:18px;font-size:11px">✕</button></div>`).join('')}</div>`:''}
@@ -11449,17 +11966,19 @@ function renderAiScreen(container){
       title: targetChat.title,
       mode: targetChat.mode,
       enhancedAi: !!S.localEnhancedAi,
+      platform: 'MINIAPP',
       messages: targetChat.messages,
     }, delta => {
       bufText += delta;
       if (S.aiCurrent.id !== lockedChatId) return;
       S.aiCurrent.streamText = bufText;
       const sb = document.getElementById('aiStreamBubble');
-      if (sb) { sb.innerHTML = formatInlineMarkdownAndMath(bufText); const lst=document.getElementById('aiMsgList'); if(lst) lst.scrollTop=lst.scrollHeight; }
+      if (sb) { sb.innerHTML = formatInlineMarkdownAndMath(bufText.replace(/```support_ticket[\s\S]*?(```|$)/gi, '').trim()); const lst=document.getElementById('aiMsgList'); if(lst) lst.scrollTop=lst.scrollHeight; }
     }, done => {
       targetChat.streaming = false;
       if (bufText.trim()) targetChat.messages.push({ role:'assistant', content: bufText });
       targetChat.streamText = '';
+      _uCacheSet('ai_chat_' + lockedChatId, { id: lockedChatId, title: targetChat.title, mode: targetChat.mode, messages: targetChat.messages, updatedAt: new Date().toISOString() });
       loadAiChats();
       if (S.aiCurrent.id === lockedChatId && S.tab === 'ai') render();
     }, err => {
@@ -11521,17 +12040,19 @@ async function retryAiMsg(idx){
     title: targetChat.title,
     mode: targetChat.mode,
     enhancedAi: !!S.localEnhancedAi,
+    platform: 'MINIAPP',
     messages: targetChat.messages,
   }, delta => {
     bufText += delta;
     if (S.aiCurrent.id !== lockedChatId) return;
     S.aiCurrent.streamText = bufText;
     const sb = document.getElementById('aiStreamBubble');
-    if (sb) { sb.innerHTML = formatInlineMarkdownAndMath(bufText); const lst=document.getElementById('aiMsgList'); if(lst) lst.scrollTop=lst.scrollHeight; }
+    if (sb) { sb.innerHTML = formatInlineMarkdownAndMath(bufText.replace(/```support_ticket[\s\S]*?(```|$)/gi, '').trim()); const lst=document.getElementById('aiMsgList'); if(lst) lst.scrollTop=lst.scrollHeight; }
   }, done => {
     targetChat.streaming = false;
     if (bufText.trim()) targetChat.messages.push({ role:'assistant', content: bufText });
     targetChat.streamText = '';
+    _uCacheSet('ai_chat_' + lockedChatId, { id: lockedChatId, title: targetChat.title, mode: targetChat.mode, messages: targetChat.messages, updatedAt: new Date().toISOString() });
     loadAiChats();
     if (S.aiCurrent.id === lockedChatId && S.tab === 'ai') render();
   }, err => {
@@ -11546,9 +12067,9 @@ async function openAiHistoryModal(){
     <div class="sheet-handle"></div>
     <div class="modal-hdr"><b>История диалогов с ИИ</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
     <div class="modal-body col">
-      ${S.aiChats.length ? S.aiChats.map((c,i)=>`<div class="gcard between">
-        <div style="flex:1;cursor:pointer" onclick="S.aiCurrent={id:S.aiChats[${i}].id,title:S.aiChats[${i}].title,mode:S.aiChats[${i}].mode,messages:S.aiChats[${i}].messages||[],images:[],streaming:false,streamText:''};closeModal(true);render()">
-          <b>${esc(c.title)}</b><div class="muted">${(c.messages||[]).length} сообщ. • ${c.mode==='BRIEF'?'Краткий':'Развёрнутый'}</div>
+      ${S.aiChats.length ? S.aiChats.map(c=>`<div class="gcard between">
+        <div style="flex:1;cursor:pointer" onclick="openSavedAiChat('${esc(c.id)}')">
+          <b>${esc(c.title)}</b><div class="muted">${c.messagesCount ?? (c.messages||[]).length} сообщ. • ${c.mode==='BRIEF'?'Краткий':'Развёрнутый'}</div>
         </div>
         <button class="btn btn-danger btn-sm" onclick="api('/api/ai/chats/${esc(c.id)}',{method:'DELETE'}).then(()=>{loadAiChats();openAiHistoryModal();})">🗑</button>
       </div>`).join('') : '<div class="muted" style="text-align:center;padding:24px">История пока пуста</div>'}
@@ -11560,7 +12081,11 @@ async function openAiHistoryModal(){
 // SCREEN 3: MESSENGER (ROOMS, DMS, GROUPS, PROFILES, PHOTOS, VOICE, MODERATION)
 // ============================================================================
 async function loadRooms(){
-  try{ const r = await api('/api/chats'); S.rooms = r.rooms || []; }catch(_){}
+  try{
+    const r = await api('/api/chats');
+    S.rooms = r.rooms || [];
+    _uCacheSet('rooms', S.rooms);
+  }catch(_){}
 }
 async function openChatRoom(roomId){
   try{
@@ -12315,6 +12840,8 @@ async function loadSettingsData(){
     S.shopBgs = b.backgrounds || [];
     S.referrals = ref;
     S.starsOrders = o.orders || [];
+    _uCacheSet('shop_bgs', S.shopBgs);
+    _uCacheSet('referrals', S.referrals);
   }catch(_){}
 }
 
@@ -12929,19 +13456,19 @@ async function changePasswordSubmit(){
   }catch(e){ toast(e.message,'err'); }
 }
 
-async function openSupportModal(preselectWarnId=null){
+async function openSupportModal(preselectWarnId=null, presetCategory='', presetMessage='', byAiFooter=false){
   const [tr, wr] = await Promise.all([api('/api/support/tickets'), api('/api/warnings').catch(()=>({warnings:[]}))]);
   S.supportTickets = tr.tickets || [];
   const warns = wr.warnings || [];
   let attB64 = '', attName = '';
 
   const warnOpts = warns.map(w=>[`Обжаловать предупреждение #${w.id}: ${w.reason}`, w.id]);
-  const stdOpts = ['Техническая ошибка / баг','Проблема с оплатой / Stars','Вопрос по материалу / ГДЗ','Жалоба на пользователя','Идея / предложение'];
+  const stdOpts = ['Ошибка в работе приложения','Техническая ошибка / баг','Проблема с оплатой / Stars','Вопрос по материалу / ГДЗ','Жалоба на пользователя','Идея / предложение'];
   const aiOpts = (S.aiChats||[]).slice(0,10).map(c=>`Помощь по ИИ-диалогу: ${c.title}`);
 
   const optHtml = [
     ...(warnOpts.length ? [`<optgroup label="⚠️ Ваши предупреждения">${warnOpts.map(([lbl,wid])=>`<option value="${esc(lbl)}" ${preselectWarnId===wid?'selected':''}>${esc(lbl)}</option>`).join('')}</optgroup>`] : []),
-    `<optgroup label="📋 Стандартные обращения">${stdOpts.map(s=>`<option value="${esc(s)}">${esc(s)}</option>`).join('')}</optgroup>`,
+    `<optgroup label="📋 Стандартные обращения">${stdOpts.map(s=>`<option value="${esc(s)}" ${presetCategory===s?'selected':''}>${esc(s)}</option>`).join('')}</optgroup>`,
     ...(aiOpts.length ? [`<optgroup label="🤖 Ваши чаты с ИИ">${aiOpts.map(s=>`<option value="${esc(s)}">${esc(s)}</option>`).join('')}</optgroup>`] : []),
   ].join('');
 
@@ -12951,7 +13478,8 @@ async function openSupportModal(preselectWarnId=null){
     <div class="modal-body col" style="gap:10px">
       <div class="muted">Категория обращения:</div>
       <select id="supCat" class="sel">${optHtml}</select>
-      <textarea id="supTxt" class="txtarea" rows="3" placeholder="Опишите ситуацию или приложите скриншот..."></textarea>
+      <textarea id="supTxt" class="txtarea" rows="4" placeholder="Опишите ситуацию или приложите скриншот...">${esc(presetMessage||'')}</textarea>
+      ${byAiFooter ? `<div class="muted" style="font-size:11px;color:var(--gold)">🤖 Черновик подготовлен ИИ-репетитором. В конец обращения будет добавлена пометка «by AI».</div>` : ''}
       <div class="row">
         <label class="btn btn-ghost btn-sm" style="flex:1">📎 Прикрепить фото<input type="file" accept="image/*" hidden id="supFileInp"/></label>
         <span id="supFileLbl" class="muted" style="max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Не выбран</span>
@@ -12972,8 +13500,9 @@ async function openSupportModal(preselectWarnId=null){
     document.getElementById('supFileLbl').textContent = f.name;
   };
   document.getElementById('supSendBtn').onclick = async ()=>{
-    const message = document.getElementById('supTxt').value.trim();
+    let message = document.getElementById('supTxt').value.trim();
     if (!message) return toast('Опишите проблему','err');
+    if (byAiFooter && !/by\s+ai$/i.test(message)) message = message + '\n\nby AI';
     try{
       await api('/api/support/tickets', { method:'POST', body:JSON.stringify({ category:document.getElementById('supCat').value, message, mediaBase64:attB64, mediaName:attName }) });
       toast('Обращение отправлено ✅');
@@ -13093,7 +13622,10 @@ async function openUserAuditModal(uid, selectedRoomId=0){
     } else if (tab==='mats'){
       bodyHtml = d0.traces.map(t=>`<div class="gcard"><b>${esc(t.title)}</b><div class="muted">${esc(t.subject)} • ${esc(t.viewedAt)}</div></div>`).join('') || '<div class="muted">Нет просмотров</div>';
     } else if (tab==='ai'){
-      bodyHtml = d0.aiChats.map(c=>`<div class="gcard col"><b>${esc(c.title)}</b><div class="muted">${(c.messages||[]).length} сообщ. • ${c.mode==='BRIEF'?'Краткий':'Развёрнутый'}</div></div>`).join('') || '<div class="muted">Нет чатов ИИ</div>';
+      bodyHtml = d0.aiChats.map(c=>`<div class="gcard pressable between" style="cursor:pointer" onclick="openAdminAiChatModal(${ux.id}, '${esc(c.id)}')">
+        <div style="min-width:0;flex:1"><b>${esc(c.title)}</b><div class="muted">${c.messagesCount ?? (c.messages||[]).length} сообщ. • ${c.mode==='BRIEF'?'Краткий':'Развёрнутый'}</div></div>
+        <span>→</span>
+      </div>`).join('') || '<div class="muted">Нет чатов ИИ</div>';
     } else if (tab==='warns'){
       bodyHtml = d0.warnings.map(w=>`<div class="gcard"><b>⚠️ ${esc(w.reason)}</b><div class="muted">От: ${esc(w.issuer)} • ${esc(w.createdAt)}</div></div>`).join('') || '<div class="muted">Предупреждений нет</div>';
     } else if (tab==='prof'){
@@ -13142,6 +13674,84 @@ async function openUserAuditModal(uid, selectedRoomId=0){
     </div>`);
   };
   draw();
+}
+
+async function openAdminAiChatModal(targetUid, chatId){
+  try{
+    const r = await api(`/api/mini-admin/user/${targetUid}/ai-chats/${encodeURIComponent(chatId)}`);
+    const chat = r.chat;
+    if (!chat) return toast('Чат не найден','err');
+    const isAdm = Boolean(S.user && S.user.isAdmin);
+    let editIdx = -1;
+    const draw = ()=>{
+      const msgs = chat.messages || [];
+      openModal(`<div class="modal-sheet">
+        <div class="sheet-handle"></div>
+        <div class="modal-hdr">
+          <div class="row" style="min-width:0;flex:1">
+            <button class="btn btn-ghost btn-sm" onclick="S.adminUserAuditTab='ai';openUserAuditModal(${targetUid})">←</button>
+            <b style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">🤖 ${esc(chat.title)}</b>
+          </div>
+          <button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button>
+        </div>
+        <div class="modal-body col" id="admAiBody" style="gap:10px">
+          ${msgs.length ? msgs.map((m,i)=>{
+            const isUser = m.role === 'user';
+            const imgs = normAiImgs(m);
+            const editingThis = isAdm && !isUser && editIdx === i;
+            return `<div class="gcard col" style="gap:6px;border-color:${isUser?'rgba(34,211,238,.4)':'rgba(0,230,118,.35)'}">
+              <div class="between">
+                <b style="color:${isUser?'var(--cyan)':'var(--emerald)'}">${isUser?'👤 Пользователь':'🤖 ИИ'}</b>
+                ${isAdm && !isUser ? `<button class="btn btn-ghost btn-sm" onclick="window._admAiToggleEdit(${i})">${editingThis?'Отмена':'✏️ Изменить ответ ИИ'}</button>` : ''}
+              </div>
+              ${imgs.length?`<div class="wrap">${imgs.map(im=>`<img src="${esc(im)}" style="width:72px;height:72px;object-fit:cover;border-radius:8px;cursor:pointer" onclick="openLightbox('${esc(im)}','Фото',false)"/>`).join('')}</div>`:''}
+              ${editingThis ? `
+                <textarea id="admAiEditInp" class="txtarea" rows="4">${esc(m.content||'')}</textarea>
+                <button class="btn btn-cyan btn-sm" onclick="window._admAiSaveEdit(${i})">Сохранить новый ответ ИИ</button>
+              ` : `<div style="font-size:13px">${isUser?esc(m.content||''):renderRichAiHtml(m.content||'')}</div>`}
+            </div>`;
+          }).join('') : '<div class="muted" style="text-align:center;padding:18px">Сообщений нет</div>'}
+          ${isAdm ? `<div class="gcard col" style="gap:8px;border-color:rgba(255,193,7,.45)">
+            <b>🛠️ Управление диалогом (только Администратор)</b>
+            <textarea id="admAiNewTxt" class="txtarea" rows="3" placeholder="Текст сообщения (от имени ИИ или от имени ученика)..."></textarea>
+            <div class="row">
+              <button class="btn btn-emerald btn-sm" style="flex:1" onclick="window._admAiSend('append_ai')">🤖 Ответить как ИИ</button>
+              <button class="btn btn-cyan btn-sm" style="flex:1" onclick="window._admAiSend('append_user')">👤 Отправить от ученика</button>
+            </div>
+          </div>` : ''}
+        </div>
+      </div>`);
+      const bodyEl = document.getElementById('admAiBody');
+      if (bodyEl) hydrateRichBlocks(bodyEl);
+    };
+    window._admAiToggleEdit = idx => { editIdx = (editIdx === idx ? -1 : idx); draw(); };
+    window._admAiSaveEdit = async idx => {
+      const val = (document.getElementById('admAiEditInp')?.value || '').trim();
+      if (!val) return toast('Введите текст ответа','err');
+      try{
+        const res = await api(`/api/mini-admin/user/${targetUid}/ai-chats/${encodeURIComponent(chatId)}/manage`, {
+          method:'POST', body:JSON.stringify({ action:'replace_ai', targetIndex: idx, content: val })
+        });
+        Object.assign(chat, res.chat);
+        editIdx = -1;
+        toast('Ответ ИИ обновлён ✅');
+        draw();
+      }catch(e){ toast(e.message,'err'); }
+    };
+    window._admAiSend = async act => {
+      const val = (document.getElementById('admAiNewTxt')?.value || '').trim();
+      if (!val) return toast('Введите текст','err');
+      try{
+        const res = await api(`/api/mini-admin/user/${targetUid}/ai-chats/${encodeURIComponent(chatId)}/manage`, {
+          method:'POST', body:JSON.stringify({ action: act, content: val })
+        });
+        Object.assign(chat, res.chat);
+        toast(act==='append_ai'?'Ответ ИИ добавлен ✅':'Сообщение от ученика добавлено ✅');
+        draw();
+      }catch(e){ toast(e.message,'err'); }
+    };
+    draw();
+  }catch(e){ toast(e.message,'err'); }
 }
 
 async function toggleStealthGroup(rid, join, auditUid){
@@ -13594,12 +14204,20 @@ function renderBottomBar(){
 
 async function switchTab(tabId){
   S.tab = tabId;
-  if (tabId === 'catalog') await loadMaterials();
-  if (tabId === 'chats') await loadRooms();
-  if (tabId === 'ai') await loadAiChats();
-  if (tabId === 'settings') await loadSettingsData();
   if (tabId === 'admin') S.adminSection = 'menu';
   render();
+  const safeRefresh = (fn, targetTab)=>{
+    fn().then(()=>{
+      const tag = document.activeElement && document.activeElement.tagName;
+      if (S.tab === targetTab && tag !== 'INPUT' && tag !== 'TEXTAREA' && !(targetTab === 'ai' && S.aiCurrent.streaming) && !(targetTab === 'chats' && S.activeRoom)){
+        render();
+      }
+    }).catch(()=>{});
+  };
+  if (tabId === 'catalog') safeRefresh(loadMaterials, 'catalog');
+  if (tabId === 'chats') safeRefresh(loadRooms, 'chats');
+  if (tabId === 'ai') safeRefresh(loadAiChats, 'ai');
+  if (tabId === 'settings') safeRefresh(loadSettingsData, 'settings');
 }
 
 function render(){
@@ -13627,8 +14245,14 @@ function render(){
 async function onUserReady(){
   applyThemeAndGlass();
   startSeasonalRenderer();
-  await Promise.all([loadMaterials(), loadRooms(), loadAiChats(), loadSettingsData()]);
-  render();
+  const hadCache = hydrateUserCache();
+  if (hadCache) render();
+  Promise.all([loadMaterials(), loadRooms(), loadAiChats(), loadSettingsData()]).then(()=>{
+    const tag = document.activeElement && document.activeElement.tagName;
+    if (!S.aiCurrent.streaming && !S.activeRoom && tag !== 'INPUT' && tag !== 'TEXTAREA'){
+      render();
+    }
+  }).catch(()=>{ if (!hadCache) render(); });
   if (S.activePollTimer) clearInterval(S.activePollTimer);
   S.activePollTimer = setInterval(async ()=>{
     if (!S.user) return;
@@ -14031,6 +14655,7 @@ def create_app() -> web.Application:
 
     # AI Tutor
     app.router.add_get("/api/ai/chats", api_ai_chats_list)
+    app.router.add_get("/api/ai/chats/{chat_id}", api_ai_chat_detail)
     app.router.add_delete("/api/ai/chats/{chat_id}", api_ai_chat_delete)
     app.router.add_post("/api/ai/stream", api_ai_stream)
 
@@ -14085,6 +14710,8 @@ def create_app() -> web.Application:
     # Mini App In-App Admin Hub
     app.router.add_get("/api/mini-admin/users", api_ma_admin_users)
     app.router.add_get("/api/mini-admin/user/{uid}/audit", api_ma_admin_user_audit)
+    app.router.add_get("/api/mini-admin/user/{uid}/ai-chats/{chat_id}", api_ma_admin_ai_chat_detail)
+    app.router.add_post("/api/mini-admin/user/{uid}/ai-chats/{chat_id}/manage", api_ma_admin_ai_chat_manage)
     app.router.add_get("/api/mini-admin/user/{uid}/messenger-rooms", api_ma_admin_user_messenger_rooms)
     app.router.add_get("/api/mini-admin/messenger-room/{rid}/messages", api_ma_admin_messenger_room_messages)
     app.router.add_post("/api/mini-admin/stealth-group", api_ma_admin_stealth_group)
