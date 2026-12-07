@@ -10164,9 +10164,27 @@ body.glass-on .modal-backdrop{backdrop-filter:blur(10px);-webkit-backdrop-filter
   border-top:1px solid var(--border);box-shadow:0 -10px 36px rgba(0,0,0,.45);animation:sheetUp .26s cubic-bezier(.22,1,.36,1);overflow:hidden}
 body.light-theme .admin-subscreen{background:var(--void)}
 
-/* Fullscreen Support Ticket Detail */
+/* Fullscreen Support Ticket Detail & Blurred Shimmering Glass Status */
 .support-fs{position:fixed;inset:0;z-index:115;display:flex;flex-direction:column;padding-top:var(--safe-t);padding-bottom:var(--safe-b);
   overflow:hidden;color:#F8FAFC;animation:sheetUp .22s cubic-bezier(.22,1,.36,1)}
+.support-aurora{display:none;position:absolute;inset:0;pointer-events:none;z-index:0;overflow:hidden}
+body.glass-on .support-aurora{display:block}
+.support-aurora .sup-orb{position:absolute;border-radius:50%;filter:blur(48px);opacity:.56;will-change:transform}
+.support-aurora .sup-orb.o1{width:76vw;height:76vw;max-width:420px;max-height:420px;left:-14vw;top:-8vh;
+  background:radial-gradient(circle,var(--st-c1),transparent 70%);animation:supOrbDrift1 8.5s ease-in-out infinite alternate}
+.support-aurora .sup-orb.o2{width:82vw;height:82vw;max-width:460px;max-height:460px;right:-16vw;bottom:-10vh;
+  background:radial-gradient(circle,var(--st-c2),transparent 70%);animation:supOrbDrift2 9.5s ease-in-out infinite alternate}
+.support-aurora .sup-shimmer{position:absolute;inset:-40%;background:linear-gradient(120deg,transparent 35%,var(--st-c2) 50%,transparent 65%);
+  opacity:.18;filter:blur(26px);animation:supShimmerSweep 5.6s linear infinite}
+.support-fs > :not(.support-aurora){position:relative;z-index:1}
+@keyframes supOrbDrift1{0%{transform:translate3d(0,0,0) scale(1)}100%{transform:translate3d(20vw,16vh,0) scale(1.16)}}
+@keyframes supOrbDrift2{0%{transform:translate3d(0,0,0) scale(1.06)}100%{transform:translate3d(-18vw,-18vh,0) scale(.92)}}
+@keyframes supShimmerSweep{0%{transform:translateX(-45%)}100%{transform:translateX(45%)}}
+.sup-card-glass{position:relative;overflow:hidden}
+body.glass-on .sup-card-glass::before{content:"";position:absolute;inset:-35%;pointer-events:none;z-index:0;opacity:.38;filter:blur(26px);
+  background:radial-gradient(circle at 25% 30%,var(--st-c1),transparent 58%),radial-gradient(circle at 78% 72%,var(--st-c2),transparent 58%);
+  animation:supOrbDrift1 7s ease-in-out infinite alternate}
+.sup-card-glass > *{position:relative;z-index:1}
 .support-fs .gcard{background:rgba(7,10,17,.58);border:1px solid rgba(255,255,255,.22);color:#F8FAFC;
   backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)}
 .support-fs .muted{color:rgba(248,250,252,.78)}
@@ -10184,15 +10202,9 @@ body.light-theme .tg-sw-track{background:rgba(100,116,139,.22)}
 .tg-sw input:checked + .tg-sw-track .tg-sw-knob{transform:translateX(22px);background:#04101B}
 .tg-sw input:disabled + .tg-sw-track{opacity:.42;filter:grayscale(.7);cursor:not-allowed}
 
-/* Floating Interactive Controls HUD */
+/* Floating Interactive Controls */
 body.floating-on .tg-sw-knob,body.floating-on .seg-thumb,body.floating-on .nav-pill{box-shadow:0 4px 16px rgba(34,211,238,.42)}
-#floatingPillHud{position:fixed;left:14px;bottom:calc(88px + var(--safe-b));z-index:82;display:inline-flex;align-items:center;gap:4px;
-  padding:5px 7px;border-radius:999px;background:rgba(13,18,31,.88);border:1px solid rgba(34,211,238,.55);
-  box-shadow:0 12px 30px rgba(0,0,0,.55),0 0 18px rgba(34,211,238,.24);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);
-  touch-action:none;user-select:none;-webkit-user-select:none;transform-origin:center center}
-#floatingPillHud .hud-btn{min-width:30px;height:30px;padding:0 7px;border-radius:999px;font-size:12px;font-weight:800;color:var(--txt);
-  display:inline-flex;align-items:center;justify-content:center;background:rgba(255,255,255,.08)}
-#floatingPillHud .hud-btn:active{background:rgba(34,211,238,.25);color:var(--cyan)}
+body.floating-on .tg-sw,body.floating-on .seg-box,body.floating-on .bottom-bar{touch-action:none;user-select:none;-webkit-user-select:none}
 .btn.is-unavail{opacity:.54;filter:grayscale(.45);border:1px dashed rgba(239,68,68,.55);background:rgba(255,255,255,.04);color:var(--txt2)}
 
 /* Security Watermark Overlay */
@@ -10353,11 +10365,11 @@ const S = {
   localSeasons: JSON.parse(localStorage.getItem('gdz_local_seasons') || '{"snow":true,"halloween":true,"summer":true,"spring":true,"autumn":true}'),
   noticesShown: false,
   noticesCache: [],
+  _activeDragCount: 0,
   _hideSupportNick: false,
   _animateTab: false,
   _navSeq: 0,
   _lastTabSigs: {},
-  floatingHud: { x: null, y: null, angle: 0 },
   activePollTimer: null,
 };
 
@@ -10390,11 +10402,11 @@ function formatTicketStatusRu(st){
 }
 function ticketStatusMeta(st){
   const k = String(st || 'PENDING').toUpperCase();
-  if (k === 'IN_REVIEW') return { label:'На рассмотрении', bg:'linear-gradient(160deg,#0F172A,#1E3A8A 55%,#1D4ED8)', badge:'#3B82F6', border:'rgba(59,130,246,.65)' };
-  if (k === 'APPROVED' || k === 'RESOLVED') return { label:'Одобрено', bg:'linear-gradient(160deg,#062C22,#065F46 55%,#047857)', badge:'#10B981', border:'rgba(16,185,129,.65)' };
-  if (k === 'REJECTED') return { label:'Отказано', bg:'linear-gradient(160deg,#2C0B0E,#7F1D1D 55%,#B91C1C)', badge:'#EF4444', border:'rgba(239,68,68,.65)' };
-  if (k === 'TECH_SECTION') return { label:'Передано в тех. раздел', bg:'linear-gradient(160deg,#1E1038,#4C1D95 55%,#6D28D9)', badge:'#8B5CF6', border:'rgba(139,92,246,.65)' };
-  return { label:'Ожидает', bg:'linear-gradient(160deg,#1E293B,#334155 55%,#475569)', badge:'#64748B', border:'rgba(148,163,184,.55)' };
+  if (k === 'IN_REVIEW') return { label:'На рассмотрении', bg:'linear-gradient(160deg,#0F172A,#1E3A8A 55%,#1D4ED8)', base:'#08142C', c1:'#2563EB', c2:'#38BDF8', badge:'#3B82F6', border:'rgba(59,130,246,.65)' };
+  if (k === 'APPROVED' || k === 'RESOLVED') return { label:'Одобрено', bg:'linear-gradient(160deg,#062C22,#065F46 55%,#047857)', base:'#052018', c1:'#10B981', c2:'#34D399', badge:'#10B981', border:'rgba(16,185,129,.65)' };
+  if (k === 'REJECTED') return { label:'Отказано', bg:'linear-gradient(160deg,#2C0B0E,#7F1D1D 55%,#B91C1C)', base:'#23080D', c1:'#EF4444', c2:'#FB7185', badge:'#EF4444', border:'rgba(239,68,68,.65)' };
+  if (k === 'TECH_SECTION') return { label:'Передано в тех. раздел', bg:'linear-gradient(160deg,#1E1038,#4C1D95 55%,#6D28D9)', base:'#160B2E', c1:'#8B5CF6', c2:'#C084FC', badge:'#8B5CF6', border:'rgba(139,92,246,.65)' };
+  return { label:'Ожидает', bg:'linear-gradient(160deg,#1E293B,#334155 55%,#475569)', base:'#0F172A', c1:'#475569', c2:'#64748B', badge:'#64748B', border:'rgba(148,163,184,.55)' };
 }
 function renderToggleHtml(attrsStr, checked, disabled=false){
   return `<span class="tg-sw"><input type="checkbox" ${attrsStr||''} ${checked?'checked':''} ${disabled?'disabled':''}/><span class="tg-sw-track"><span class="tg-sw-knob"></span></span></span>`;
@@ -13482,7 +13494,7 @@ function renderSettingsScreen(container){
         </div>
         <label class="gcard between" style="cursor:pointer"><div class="col" style="gap:2px;flex:1"><b>🧠 Расширенное ИИ</b><div class="muted">Python-чертежи, Geo-Атлас и морфемный/синтаксический разбор</div></div>${renderToggleHtml(`onchange="S.localEnhancedAi=this.checked;localStorage.setItem('gdz_enhanced_ai',this.checked?'1':'0')"`, S.localEnhancedAi)}</label>
         <label class="gcard between" style="cursor:pointer"><div class="col" style="gap:2px;flex:1"><b>🧊 Жидкое стекло</b><div class="muted">${st.forceDisableGlassMiniApp?'Принудительно отключено админом для Mini App':'Полупрозрачное размытие панелей'}</div></div>${renderToggleHtml(`onchange="S.localGlassOn=this.checked;localStorage.setItem('gdz_local_glass',this.checked?'1':'0');applyThemeAndGlass()"`, S.localGlassOn&&!st.forceDisableGlassMiniApp, st.forceDisableGlassMiniApp)}</label>
-        <label class="gcard between" style="cursor:pointer;border-color:${S.localFloatingControls&&!st.forceDisableFloatingMiniApp?'rgba(34,211,238,.55)':'var(--border)'}"><div class="col" style="gap:2px;flex:1"><b>🌀 Плавающие тумблеры и слайдеры</b><div class="muted" style="color:${st.forceDisableFloatingMiniApp?'#FCA5A5':'#FBBF24'}">${st.forceDisableFloatingMiniApp?'⛔ Принудительно отключено админом для Mini App':'⚠️ Может больше нагружать бот — интерфейс может начать тормозить (можно двигать и крутить)'}</div></div>${renderToggleHtml(`onchange="S.localFloatingControls=this.checked;localStorage.setItem('gdz_local_floating',this.checked?'1':'0');applyThemeAndGlass();render()"`, S.localFloatingControls&&!st.forceDisableFloatingMiniApp, st.forceDisableFloatingMiniApp)}</label>
+        <label class="gcard between" style="cursor:pointer;border-color:${S.localFloatingControls&&!st.forceDisableFloatingMiniApp?'rgba(34,211,238,.55)':'var(--border)'}"><div class="col" style="gap:2px;flex:1"><b>🌀 Плавающие тумблеры и слайдеры</b><div class="muted" style="color:${st.forceDisableFloatingMiniApp?'#FCA5A5':'#FBBF24'}">${st.forceDisableFloatingMiniApp?'⛔ Принудительно отключено админом для Mini App':'Зажмите и перетащите тумблер или слайдер — переключение происходит после отпускания'}</div></div>${renderToggleHtml(`onchange="S.localFloatingControls=this.checked;localStorage.setItem('gdz_local_floating',this.checked?'1':'0');applyThemeAndGlass();render()"`, S.localFloatingControls&&!st.forceDisableFloatingMiniApp, st.forceDisableFloatingMiniApp)}</label>
         ${seasons.length?`<div class="muted">Сезонные эффекты:</div>` + seasons.map(([k,lbl])=>`<label class="gcard between" style="cursor:pointer"><b>${lbl}</b>${renderToggleHtml(`onchange="S.localSeasons['${k}']=this.checked;localStorage.setItem('gdz_local_seasons',JSON.stringify(S.localSeasons));startSeasonalRenderer()"`, S.localSeasons[k]!==false)}</label>`).join(''):''}
       </div>
     ` : `
@@ -13921,16 +13933,14 @@ async function openPrivacyModal(){
           <span>Сообщения в чатах (APK-приложение)</span>
           ${renderToggleHtml(`onchange="api('/api/profile',{method:'POST',body:JSON.stringify({notifyChatsApp:this.checked})}).then(r=>{S.user=r.user;toast('Сохранено')})"`, u.notifyChatsApp!==false)}
         </label>
-        ${canSupport?`
-          <label class="between" style="cursor:pointer">
-            <span>Новые жалобы (Telegram-бот)</span>
-            ${renderToggleHtml(`onchange="api('/api/profile',{method:'POST',body:JSON.stringify({notifySupportTg:this.checked})}).then(r=>{S.user=r.user;toast(this.checked?'Уведомления о жалобах включены':'Уведомления о жалобах отключены')})"`, u.notifySupportTg!==false)}
-          </label>
-          <label class="between" style="cursor:pointer">
-            <span>Новые жалобы (APK-приложение)</span>
-            ${renderToggleHtml(`onchange="api('/api/profile',{method:'POST',body:JSON.stringify({notifySupportApp:this.checked})}).then(r=>{S.user=r.user;toast('Сохранено')})"`, u.notifySupportApp!==false)}
-          </label>
-        `:''}
+        <label class="between" style="cursor:pointer">
+          <div class="col" style="gap:2px;flex:1"><span>${canSupport?'Жалобы и статусы (Telegram-бот)':'Статус ваших жалоб (Telegram-бот)'}</span><div class="muted" style="font-size:11px">${canSupport?'Новые жалобы и статусы ваших обращений':'Когда вашу жалобу рассмотрят или вынесут вердикт'}</div></div>
+          ${renderToggleHtml(`onchange="api('/api/profile',{method:'POST',body:JSON.stringify({notifySupportTg:this.checked})}).then(r=>{S.user=r.user;toast(this.checked?'Уведомления о жалобах включены':'Уведомления о жалобах отключены')})"`, u.notifySupportTg!==false)}
+        </label>
+        <label class="between" style="cursor:pointer">
+          <span>${canSupport?'Жалобы и статусы (APK-приложение)':'Статус ваших жалоб (APK-приложение)'}</span>
+          ${renderToggleHtml(`onchange="api('/api/profile',{method:'POST',body:JSON.stringify({notifySupportApp:this.checked})}).then(r=>{S.user=r.user;toast('Сохранено')})"`, u.notifySupportApp!==false)}
+        </label>
       </div>
 
       <div class="gcard col" style="gap:7px">
@@ -14008,7 +14018,7 @@ async function openSupportModal(preselectWarnId=null, presetCategory='', presetM
       <div class="muted" style="margin-top:4px">Мои обращения (${S.supportTickets.length}) — нажмите на жалобу, чтобы открыть полностью:</div>
       ${S.supportTickets.length ? S.supportTickets.map(t=>{
         const sm = ticketStatusMeta(t.status);
-        return `<div class="gcard pressable col" style="gap:5px;cursor:pointer;border-color:${sm.border}" onclick="openSupportTicketFullscreen(${t.id},false)">
+        return `<div class="gcard pressable col sup-card-glass" style="gap:5px;cursor:pointer;border-color:${sm.border};--st-c1:${sm.c1};--st-c2:${sm.c2}" onclick="openSupportTicketFullscreen(${t.id},false)">
           <div class="between"><b>${esc(t.category)}</b><span class="badge" style="background:${sm.badge}30;color:#F8FAFC;border:1px solid ${sm.border}">${esc(sm.label)}</span></div>
           <div class="muted" style="display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden">${esc(t.message)}</div>
           <div class="between"><span class="muted">${esc(t.createdAt)}</span><span style="color:var(--cyan);font-size:11.5px;font-weight:700">Открыть на весь экран →</span></div>
@@ -14605,7 +14615,7 @@ function renderAdminSupportSection(container){
         const isPrem = !!t.authorIsPremium;
         const isUrgentPrem = isPrem && (t.status==='PENDING' || t.status==='IN_REVIEW');
         const urgentBadge = isUrgentPrem ? `<span title="Приоритет Premium — ожидает ответа" style="display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;border-radius:50%;background:#EF4444;color:#fff;font-weight:900;font-size:13px;flex-shrink:0;box-shadow:0 0 10px rgba(239,68,68,.55)">!</span>` : '';
-        return `<div class="gcard pressable col" style="gap:6px;cursor:pointer;border-color:${isUrgentPrem?'rgba(239,68,68,.78)':(isPrem?'rgba(255,193,7,.65)':sm.border)}" onclick="openSupportTicketFullscreen(${t.id},true)">
+        return `<div class="gcard pressable col sup-card-glass" style="gap:6px;cursor:pointer;--st-c1:${sm.c1};--st-c2:${sm.c2};border-color:${isUrgentPrem?'rgba(239,68,68,.78)':(isPrem?'rgba(255,193,7,.65)':sm.border)}" onclick="openSupportTicketFullscreen(${t.id},true)">
           <div class="between" style="gap:6px"><div class="row" style="gap:6px;min-width:0;flex:1">${urgentBadge}<b style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(t.authorName)} (@${esc(t.authorLogin)})</b></div><div class="row" style="gap:5px;flex-shrink:0">${isPrem?'<span class="badge b-prem">⭐ PREMIUM</span>':''}<span class="badge" style="background:${sm.badge}30;color:#F8FAFC;border:1px solid ${sm.border}">${esc(sm.label)}</span></div></div>
           <div class="muted">${esc(t.category)} • ${esc(t.createdAt)}</div>
           <div style="display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden">${esc(t.message)}</div>
@@ -14635,7 +14645,12 @@ function openSupportTicketFullscreen(tid, isAdminMode=false){
   const canReply = isAdminMode && (u.isAdmin || p.answerSupportTickets);
   const isPremUrgent = !!t.authorIsPremium && (t.status==='PENDING' || t.status==='IN_REVIEW');
   const ov = document.getElementById('overlayRoot');
-  ov.innerHTML = `<div class="support-fs" id="supportFsOverlay" style="background:${sm.bg}">
+  const glassActive = document.body.classList.contains('glass-on');
+  const fsBgStyle = glassActive
+    ? `background:${sm.base};--st-c1:${sm.c1};--st-c2:${sm.c2}`
+    : `background:${sm.bg}`;
+  ov.innerHTML = `<div class="support-fs" id="supportFsOverlay" style="${fsBgStyle}">
+    <div class="support-aurora"><div class="sup-orb o1"></div><div class="sup-orb o2"></div><div class="sup-shimmer"></div></div>
     <div class="between" style="padding:12px 14px;border-bottom:1px solid rgba(255,255,255,.16);background:rgba(7,10,17,.36);flex-shrink:0">
       <div class="row" style="flex:1;min-width:0">
         <button class="btn btn-ghost btn-sm" style="min-width:38px;border-color:rgba(255,255,255,.28);color:#fff" onclick="closeSupportFullscreen()">←</button>
@@ -14887,158 +14902,197 @@ function render(){
   bindFloatingInteractiveControls();
 }
 
-function syncFloatingHud(){
-  const old = document.getElementById('floatingPillHud');
-  if (!isFloatingActive() || !S.user){ if (old) old.remove(); return; }
-  if (old) return;
-  const hud = document.createElement('div');
-  hud.id = 'floatingPillHud';
-  if (S.floatingHud.x != null && S.floatingHud.y != null){
-    hud.style.left = S.floatingHud.x + 'px';
-    hud.style.top = S.floatingHud.y + 'px';
-    hud.style.bottom = 'auto';
-  }
-  hud.style.transform = `rotate(${S.floatingHud.angle || 0}deg)`;
-  hud.innerHTML = `
-    <span class="hud-btn" id="fhDrag" title="Перетаскивать">⠿</span>
-    <button class="hud-btn" onclick="switchTab('catalog')">📚</button>
-    <button class="hud-btn" onclick="switchTab('chats')">💬</button>
-    <button class="hud-btn" onclick="switchTab('ai')">🤖</button>
-    <button class="hud-btn" onclick="switchTab('settings')">⚙️</button>
-    <button class="hud-btn" id="fhRot" title="Крутить">↻</button>
-  `;
-  document.body.appendChild(hud);
-  let dragging = false, sx=0, sy=0, bx=0, by=0;
-  hud.addEventListener('pointerdown', e=>{
-    if (e.target.id === 'fhRot' || e.target.closest('button')) return;
-    dragging = true;
-    const rc = hud.getBoundingClientRect();
-    sx = e.clientX; sy = e.clientY; bx = rc.left; by = rc.top;
-    hud.setPointerCapture?.(e.pointerId);
-  });
-  hud.addEventListener('pointermove', e=>{
-    if (!dragging) return;
-    const nx = Math.max(6, Math.min(window.innerWidth - hud.offsetWidth - 6, bx + (e.clientX - sx)));
-    const ny = Math.max(8, Math.min(window.innerHeight - hud.offsetHeight - 8, by + (e.clientY - sy)));
-    hud.style.left = nx + 'px'; hud.style.top = ny + 'px'; hud.style.bottom = 'auto';
-    S.floatingHud.x = nx; S.floatingHud.y = ny;
-  });
-  hud.addEventListener('pointerup', ()=>{ dragging = false; });
-  document.getElementById('fhRot').onclick = ()=>{
-    S.floatingHud.angle = ((S.floatingHud.angle || 0) + 45) % 360;
-    hud.style.transition = 'transform .26s cubic-bezier(.34,1.5,.64,1)';
-    hud.style.transform = `rotate(${S.floatingHud.angle}deg)`;
-  };
-}
 function applyFloatingMode(){
   const on = isFloatingActive();
   document.body.classList.toggle('floating-on', on);
-  syncFloatingHud();
 }
 function bindFloatingInteractiveControls(){
   if (!isFloatingActive()) return;
-  syncFloatingHud();
+
+  // 1) Floating Draggable Toggles (.tg-sw): smooth knob glide, commit ONLY on release
   document.querySelectorAll('.tg-sw:not([data-fb])').forEach(sw=>{
     sw.setAttribute('data-fb','1');
     const inp = sw.querySelector('input');
     const knob = sw.querySelector('.tg-sw-knob');
     if (!inp || !knob || inp.disabled) return;
-    let sx=0, dragging=false, baseTx=0;
+    const hostLabel = sw.closest('label') || sw;
+    if (!hostLabel.getAttribute('data-fb-clk')){
+      hostLabel.setAttribute('data-fb-clk','1');
+      hostLabel.addEventListener('click', e=>{
+        if (Date.now() < (sw._suppressClickUntil || 0)){
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      }, true);
+    }
+    let sx=0, dragging=false, baseTx=0, lastDx=0, activePid=null;
+    const finishDrag = (commit)=>{
+      if (activePid !== null){
+        try{ if (sw.hasPointerCapture?.(activePid)) sw.releasePointerCapture(activePid); }catch(_){}
+      }
+      if (dragging) S._activeDragCount = Math.max(0, (S._activeDragCount||1) - 1);
+      knob.style.transition = '';
+      knob.style.transform = '';
+      if (dragging){
+        sw._suppressClickUntil = Date.now() + 420;
+        if (commit){
+          const want = (baseTx + lastDx) >= 11;
+          if (want !== inp.checked){
+            inp.checked = want;
+            inp.dispatchEvent(new Event('change', { bubbles:true }));
+          }
+        }
+      }
+      dragging = false;
+      activePid = null;
+    };
     sw.addEventListener('pointerdown', e=>{
-      if (inp.disabled) return;
-      sx = e.clientX; dragging = false;
+      if (!isFloatingActive() || inp.disabled || (e.button !== undefined && e.button !== 0 && e.pointerType === 'mouse')) return;
+      activePid = e.pointerId;
+      sx = e.clientX; lastDx = 0; dragging = false;
       baseTx = inp.checked ? 22 : 0;
     });
     sw.addEventListener('pointermove', e=>{
-      const dx = e.clientX - sx;
-      if (Math.abs(dx) > 5) dragging = true;
-      if (!dragging) return;
-      const tx = Math.max(0, Math.min(22, baseTx + dx));
-      knob.style.transition = 'none';
-      knob.style.transform = `translateX(${tx}px)`;
-    });
-    sw.addEventListener('pointerup', e=>{
-      knob.style.transition = '';
-      knob.style.transform = '';
-      if (!dragging) return;
-      const dx = e.clientX - sx;
-      const want = (baseTx + dx) > 11;
-      if (want !== inp.checked){
-        inp.checked = want;
-        inp.dispatchEvent(new Event('change', { bubbles:true }));
+      if (activePid === null || e.pointerId !== activePid) return;
+      lastDx = e.clientX - sx;
+      if (!dragging && Math.abs(lastDx) > 4){
+        dragging = true;
+        S._activeDragCount = (S._activeDragCount||0) + 1;
+        try{ sw.setPointerCapture?.(e.pointerId); }catch(_){}
       }
+      if (!dragging) return;
       e.preventDefault();
+      const tx = Math.max(0, Math.min(22, baseTx + lastDx));
+      knob.style.transition = 'none';
+      knob.style.transform = `translateX(${tx}px) scale(1.06)`;
     });
+    sw.addEventListener('pointerup', e=>{ if (e.pointerId === activePid) finishDrag(true); });
+    sw.addEventListener('pointercancel', e=>{ if (e.pointerId === activePid) finishDrag(false); });
   });
+
+  // 2) Floating Segmented Sliders (.seg-box): glide thumb cleanly across slots, switch ONLY on release
   document.querySelectorAll('.seg-box:not([data-fb])').forEach(box=>{
     box.setAttribute('data-fb','1');
     const thumb = box.querySelector('.seg-thumb');
     const btns = Array.from(box.querySelectorAll('.seg-btn'));
     if (!thumb || btns.length < 2) return;
-    let sx=0, moved=false, activeIdx=Math.max(0, btns.findIndex(b=>b.classList.contains('active')));
-    box.addEventListener('pointerdown', e=>{ sx=e.clientX; moved=false; activeIdx=Math.max(0, btns.findIndex(b=>b.classList.contains('active'))); });
+    box.addEventListener('click', e=>{
+      if (Date.now() < (box._suppressClickUntil || 0)){
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    }, true);
+    let sx=0, moved=false, activePid=null, activeIdx=0, currentPx=0, slotW=1;
+    const finishSeg = (commit)=>{
+      if (activePid !== null){
+        try{ if (box.hasPointerCapture?.(activePid)) box.releasePointerCapture(activePid); }catch(_){}
+      }
+      if (moved) S._activeDragCount = Math.max(0, (S._activeDragCount||1) - 1);
+      let targetIdx = activeIdx;
+      if (moved && commit){
+        box._suppressClickUntil = Date.now() + 420;
+        const hovered = Math.max(0, Math.min(btns.length - 1, Math.round(currentPx / Math.max(1, slotW))));
+        if (btns[hovered] && !btns[hovered].disabled) targetIdx = hovered;
+      }
+      thumb.style.transition = 'transform .26s cubic-bezier(.34,1.35,.64,1)';
+      thumb.style.transform = `translateX(${targetIdx * 100}%)`;
+      if (moved && commit && targetIdx !== activeIdx && btns[targetIdx] && !btns[targetIdx].disabled){
+        btns[targetIdx].click();
+      }
+      moved = false;
+      activePid = null;
+    };
+    box.addEventListener('pointerdown', e=>{
+      if (!isFloatingActive() || (e.button !== undefined && e.button !== 0 && e.pointerType === 'mouse')) return;
+      activePid = e.pointerId;
+      sx = e.clientX;
+      moved = false;
+      activeIdx = Math.max(0, btns.findIndex(b=>b.classList.contains('active')));
+      slotW = Math.max(1, thumb.offsetWidth || ((box.clientWidth - 8) / btns.length));
+      currentPx = activeIdx * slotW;
+    });
     box.addEventListener('pointermove', e=>{
+      if (activePid === null || e.pointerId !== activePid) return;
       const dx = e.clientX - sx;
-      if (Math.abs(dx) > 6) moved = true;
+      if (!moved && Math.abs(dx) > 5){
+        moved = true;
+        S._activeDragCount = (S._activeDragCount||0) + 1;
+        try{ box.setPointerCapture?.(e.pointerId); }catch(_){}
+      }
       if (!moved) return;
-      const bw = box.clientWidth / btns.length;
-      const px = Math.max(0, Math.min(box.clientWidth - bw, activeIdx * bw + dx));
+      e.preventDefault();
+      slotW = Math.max(1, (box.clientWidth - 8) / btns.length);
+      const maxPx = (btns.length - 1) * slotW;
+      currentPx = Math.max(0, Math.min(maxPx, activeIdx * slotW + dx));
       thumb.style.transition = 'none';
-      thumb.style.transform = `translateX(${px}px)`;
+      thumb.style.transform = `translateX(${currentPx}px) scaleX(1.04) scaleY(0.96)`;
     });
-    box.addEventListener('pointerup', e=>{
-      thumb.style.transition = '';
-      thumb.style.transform = `translateX(${activeIdx * 100}%)`;
-      if (!moved) return;
-      const rc = box.getBoundingClientRect();
-      const idx = Math.max(0, Math.min(btns.length - 1, Math.floor(((e.clientX - rc.left) / Math.max(1, rc.width)) * btns.length)));
-      if (idx !== activeIdx && btns[idx] && !btns[idx].disabled) btns[idx].click();
-    });
+    box.addEventListener('pointerup', e=>{ if (e.pointerId === activePid) finishSeg(true); });
+    box.addEventListener('pointercancel', e=>{ if (e.pointerId === activePid) finishSeg(false); });
   });
+
+  // 3) Floating Bottom Nav Pill (.bottom-bar): smooth drag without premature tab switch
   const bb = document.querySelector('.bottom-bar:not([data-fb])');
   if (bb){
     bb.setAttribute('data-fb','1');
     const pill = bb.querySelector('.nav-pill');
     const items = Array.from(bb.querySelectorAll('.nav-item'));
     if (pill && items.length >= 2){
-      let sx=0, moved=false, curIdx=0;
-      bb.addEventListener('pointerdown', e=>{ sx=e.clientX; moved=false; curIdx=Math.max(0, items.findIndex(x=>x.classList.contains('active'))); });
+      bb.addEventListener('click', e=>{
+        if (Date.now() < (bb._suppressClickUntil || 0)){
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      }, true);
+      let sx=0, moved=false, activePid=null, curIdx=0, currentPx=0, slotW=1;
+      const finishNav = (commit)=>{
+        if (activePid !== null){
+          try{ if (bb.hasPointerCapture?.(activePid)) bb.releasePointerCapture(activePid); }catch(_){}
+        }
+        if (moved) S._activeDragCount = Math.max(0, (S._activeDragCount||1) - 1);
+        let targetIdx = curIdx;
+        if (moved && commit){
+          bb._suppressClickUntil = Date.now() + 420;
+          targetIdx = Math.max(0, Math.min(items.length - 1, Math.round(currentPx / Math.max(1, slotW))));
+        }
+        pill.style.transition = 'transform .32s cubic-bezier(.34,1.38,.64,1)';
+        pill.style.transform = `translateX(${targetIdx * 100}%)`;
+        if (moved && commit && targetIdx !== curIdx){
+          const tid = items[targetIdx]?.getAttribute('data-tab');
+          if (tid && tid !== S.tab) switchTab(tid);
+        }
+        moved = false;
+        activePid = null;
+      };
+      bb.addEventListener('pointerdown', e=>{
+        if (!isFloatingActive() || (e.button !== undefined && e.button !== 0 && e.pointerType === 'mouse')) return;
+        activePid = e.pointerId;
+        sx = e.clientX;
+        moved = false;
+        curIdx = Math.max(0, items.findIndex(x=>x.classList.contains('active')));
+        slotW = Math.max(1, pill.offsetWidth || ((bb.clientWidth - 10) / items.length));
+        currentPx = curIdx * slotW;
+      });
       bb.addEventListener('pointermove', e=>{
+        if (activePid === null || e.pointerId !== activePid) return;
         const dx = e.clientX - sx;
-        if (Math.abs(dx) > 8) moved = true;
+        if (!moved && Math.abs(dx) > 6){
+          moved = true;
+          S._activeDragCount = (S._activeDragCount||0) + 1;
+          try{ bb.setPointerCapture?.(e.pointerId); }catch(_){}
+        }
         if (!moved) return;
-        const iw = bb.clientWidth / items.length;
-        const px = Math.max(0, Math.min(bb.clientWidth - iw, curIdx * iw + dx));
+        e.preventDefault();
+        slotW = Math.max(1, (bb.clientWidth - 10) / items.length);
+        const maxPx = (items.length - 1) * slotW;
+        currentPx = Math.max(0, Math.min(maxPx, curIdx * slotW + dx));
         pill.style.transition = 'none';
-        pill.style.transform = `translateX(${px}px) rotate(${Math.max(-6,Math.min(6,dx*0.04))}deg)`;
+        pill.style.transform = `translateX(${currentPx}px) scaleX(1.04) scaleY(0.95)`;
       });
-      bb.addEventListener('pointerup', e=>{
-        pill.style.transition = '';
-        pill.style.transform = `translateX(${curIdx * 100}%)`;
-        if (!moved) return;
-        const rc = bb.getBoundingClientRect();
-        const idx = Math.max(0, Math.min(items.length - 1, Math.floor(((e.clientX - rc.left) / Math.max(1, rc.width)) * items.length)));
-        const tid = items[idx]?.getAttribute('data-tab');
-        if (tid && tid !== S.tab) switchTab(tid);
-      });
+      bb.addEventListener('pointerup', e=>{ if (e.pointerId === activePid) finishNav(true); });
+      bb.addEventListener('pointercancel', e=>{ if (e.pointerId === activePid) finishNav(false); });
     }
   }
-  document.querySelectorAll('.btn:not(.is-unavail):not([data-fb]), .chip:not([data-fb])').forEach(el=>{
-    el.setAttribute('data-fb','1');
-    let sx=0, sy=0, moved=false;
-    el.addEventListener('pointerdown', e=>{ sx=e.clientX; sy=e.clientY; moved=false; });
-    el.addEventListener('pointermove', e=>{
-      const dx=e.clientX-sx, dy=e.clientY-sy;
-      if (Math.hypot(dx,dy)>5) moved=true;
-      if (!moved) return;
-      const cx=Math.max(-14,Math.min(14,dx*0.35)), cy=Math.max(-10,Math.min(10,dy*0.35));
-      el.style.transition='none';
-      el.style.transform=`translate(${cx}px,${cy}px) rotate(${cx*0.45}deg) scale(1.04)`;
-    });
-    const resetEl = ()=>{ el.style.transition='transform .28s cubic-bezier(.34,1.5,.64,1)'; el.style.transform=''; };
-    el.addEventListener('pointerup', resetEl);
-    el.addEventListener('pointercancel', resetEl);
-  });
 }
 
 async function onUserReady(){
@@ -15048,7 +15102,7 @@ async function onUserReady(){
   if (hadCache) render();
   Promise.all([loadMaterials(), loadRooms(), loadAiChats(), loadSettingsData()]).then(()=>{
     const tag = document.activeElement && document.activeElement.tagName;
-    if (!S.aiCurrent.streaming && !S.activeRoom && tag !== 'INPUT' && tag !== 'TEXTAREA'){
+    if (!S.aiCurrent.streaming && !S.activeRoom && tag !== 'INPUT' && tag !== 'TEXTAREA' && !S._activeDragCount){
       const sc = document.querySelector('#tabStage .screen-scroll');
       const prevTop = sc ? sc.scrollTop : 0;
       render();
@@ -15058,7 +15112,7 @@ async function onUserReady(){
   }).catch(()=>{ if (!hadCache) render(); });
   if (S.activePollTimer) clearInterval(S.activePollTimer);
   S.activePollTimer = setInterval(async ()=>{
-    if (!S.user) return;
+    if (!S.user || S._activeDragCount > 0) return;
     try{
       const r = await api('/api/heartbeat', { method:'POST', body:JSON.stringify({ deltaSec:12, device:{ model:navigator.platform, os:'iOS/Web' } }) });
       S.user = r.user; S.settings = r.settings || S.settings;
