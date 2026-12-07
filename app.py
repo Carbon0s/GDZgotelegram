@@ -243,7 +243,11 @@ def init_bot_tables() -> None:
                     active_bg_id INT DEFAULT 0,
                     bg_crops_json TEXT DEFAULT '',
                     sim_purchase_json TEXT DEFAULT '',
-                    tg_user_id BIGINT NULL
+                    tg_user_id BIGINT NULL,
+                    notify_support_app BOOLEAN DEFAULT TRUE,
+                    notify_chats_app BOOLEAN DEFAULT TRUE,
+                    notify_support_tg BOOLEAN DEFAULT TRUE,
+                    notify_chats_tg BOOLEAN DEFAULT TRUE
                 );
                 ALTER TABLE banka_profiles_vault ADD COLUMN IF NOT EXISTS profile_bio TEXT DEFAULT '';
                 ALTER TABLE banka_profiles_vault ADD COLUMN IF NOT EXISTS avatar_accent VARCHAR(30) DEFAULT 'cyan';
@@ -285,6 +289,10 @@ def init_bot_tables() -> None:
                 ALTER TABLE banka_profiles_vault ADD COLUMN IF NOT EXISTS bg_crops_json TEXT DEFAULT '';
                 ALTER TABLE banka_profiles_vault ADD COLUMN IF NOT EXISTS sim_purchase_json TEXT DEFAULT '';
                 ALTER TABLE banka_profiles_vault ADD COLUMN IF NOT EXISTS tg_user_id BIGINT NULL;
+                ALTER TABLE banka_profiles_vault ADD COLUMN IF NOT EXISTS notify_support_app BOOLEAN DEFAULT TRUE;
+                ALTER TABLE banka_profiles_vault ADD COLUMN IF NOT EXISTS notify_chats_app BOOLEAN DEFAULT TRUE;
+                ALTER TABLE banka_profiles_vault ADD COLUMN IF NOT EXISTS notify_support_tg BOOLEAN DEFAULT TRUE;
+                ALTER TABLE banka_profiles_vault ADD COLUMN IF NOT EXISTS notify_chats_tg BOOLEAN DEFAULT TRUE;
                 CREATE INDEX IF NOT EXISTS idx_banka_profiles_tg ON banka_profiles_vault (tg_user_id) WHERE tg_user_id IS NOT NULL;
 
                 CREATE TABLE IF NOT EXISTS banka_user_sessions (
@@ -326,6 +334,7 @@ def init_bot_tables() -> None:
                     coins_per_star DOUBLE PRECISION DEFAULT {DEFAULT_COINS_PER_STAR},
                     force_disable_glass_app BOOLEAN DEFAULT FALSE,
                     force_disable_glass_miniapp BOOLEAN DEFAULT FALSE,
+                    force_disable_floating_controls_miniapp BOOLEAN DEFAULT FALSE,
                     tg_auth_disabled_apk BOOLEAN DEFAULT FALSE,
                     tg_auth_disabled_miniapp BOOLEAN DEFAULT FALSE,
                     pay_coins_disabled_apk BOOLEAN DEFAULT FALSE,
@@ -339,6 +348,7 @@ def init_bot_tables() -> None:
                 );
                 ALTER TABLE banka_system_config ADD COLUMN IF NOT EXISTS force_disable_glass_app BOOLEAN DEFAULT FALSE;
                 ALTER TABLE banka_system_config ADD COLUMN IF NOT EXISTS force_disable_glass_miniapp BOOLEAN DEFAULT FALSE;
+                ALTER TABLE banka_system_config ADD COLUMN IF NOT EXISTS force_disable_floating_controls_miniapp BOOLEAN DEFAULT FALSE;
                 ALTER TABLE banka_system_config ADD COLUMN IF NOT EXISTS tg_auth_disabled_apk BOOLEAN DEFAULT FALSE;
                 ALTER TABLE banka_system_config ADD COLUMN IF NOT EXISTS tg_auth_disabled_miniapp BOOLEAN DEFAULT FALSE;
                 ALTER TABLE banka_system_config ADD COLUMN IF NOT EXISTS pay_coins_disabled_apk BOOLEAN DEFAULT FALSE;
@@ -1283,6 +1293,7 @@ def full_admin_perms() -> dict[str, Any]:
         "toggleSummerMode": True,
         "toggleSpringMode": True,
         "toggleAutumnMode": True,
+        "toggleFloatingMiniApp": True,
     }
 
 
@@ -1322,6 +1333,7 @@ def moderator_default_perms() -> dict[str, Any]:
         "toggleSummerMode": False,
         "toggleSpringMode": False,
         "toggleAutumnMode": False,
+        "toggleFloatingMiniApp": False,
     }
 
 
@@ -1356,13 +1368,14 @@ def has_any_admin_hub(user: dict[str, Any]) -> bool:
         "deleteAllMaterials", "deleteAnswers", "answerSupportTickets", "viewTechSupport",
         "toggleMaintenance", "toggleAiDetailedMode", "toggleAiBriefMode", "toggleAiDisabled",
         "toggleSnowMode", "toggleHalloweenMode", "toggleSummerMode", "toggleSpringMode", "toggleAutumnMode",
+        "toggleFloatingMiniApp",
     ]
     return any(bool(p.get(k)) for k in keys)
 
 
 def count_active_perms(user: dict[str, Any]) -> int:
     if (user.get("role") or "").upper() == "ADMIN":
-        return 30
+        return 31
     p = effective_perms(user)
     if not p:
         return 0
@@ -1375,7 +1388,7 @@ def count_active_perms(user: dict[str, Any]) -> int:
         "answerSupportTickets", "viewTechSupport", "toggleMaintenance", "fastConnect",
         "toggleAiDetailedMode", "toggleAiBriefMode", "toggleAiDisabled",
         "toggleSnowMode", "toggleHalloweenMode", "toggleSummerMode",
-        "toggleSpringMode", "toggleAutumnMode",
+        "toggleSpringMode", "toggleAutumnMode", "toggleFloatingMiniApp",
     ]:
         if p.get(k):
             cnt += 1
@@ -4094,6 +4107,7 @@ USER_COLS = (
     "referral_earned_coins", "device_model", "device_custom_name", "device_os", "device_shell",
     "device_kernel", "last_wifi_ssid", "wifi_history_json", "privacy_messages", "privacy_online",
     "active_bg_id", "bg_crops_json", "tg_user_id",
+    "notify_support_app", "notify_chats_app", "notify_support_tg", "notify_chats_tg",
 )
 
 
@@ -4207,6 +4221,10 @@ def serialize_user(row: dict[str, Any], viewer_is_admin: bool = False, viewer_is
         "hasAnyAdminHub": has_any_admin_hub(u_stub),
         "activePermsCount": count_active_perms(u_stub),
         "tgUserId": int(row["tg_user_id"]) if row.get("tg_user_id") else None,
+        "notifySupportApp": True if row.get("notify_support_app") is None else bool(row.get("notify_support_app")),
+        "notifyChatsApp": True if row.get("notify_chats_app") is None else bool(row.get("notify_chats_app")),
+        "notifySupportTg": True if row.get("notify_support_tg") is None else bool(row.get("notify_support_tg")),
+        "notifyChatsTg": True if row.get("notify_chats_tg") is None else bool(row.get("notify_chats_tg")),
         "joinedAt": format_msk_dt(row.get("joined_stamp")),
     }
     if viewer_is_admin or viewer_is_self:
@@ -4259,6 +4277,7 @@ def serialize_settings(row: dict[str, Any]) -> dict[str, Any]:
         "coinsPerStar": float(row.get("coins_per_star") or DEFAULT_COINS_PER_STAR),
         "forceDisableGlassApp": bool(row.get("force_disable_glass_app")),
         "forceDisableGlassMiniApp": bool(row.get("force_disable_glass_miniapp")),
+        "forceDisableFloatingMiniApp": bool(row.get("force_disable_floating_controls_miniapp")),
         "tgAuthDisabledApk": bool(row.get("tg_auth_disabled_apk")),
         "tgAuthDisabledMiniApp": bool(row.get("tg_auth_disabled_miniapp")),
         "payCoinsDisabledApk": bool(row.get("pay_coins_disabled_apk")),
@@ -4553,13 +4572,13 @@ _GEOGRAPHY_RE = re.compile(
 _MATH_STEM_RE = re.compile(
     r"уравнен|неравенств|интеграл|производн|первообразн|логарифм|дроб|функци|график|парабол|гипербол|"
     r"дискриминант|прогресси|вероятност|статистик|комбинатор|матриц|определител|предел|лимит|"
-    r"физик|хими|закон\s+ома|ускорен|скорост|сил[аыу]\s|энерг|работ|мощност|давлен|напряжен|сопротивлен|"
-    r"моль|молярн|валентн|окислен|реакци|изотоп|формул|вычисл|упрост|разлож|"
+    r"физик|хими|информатик|закон\s+ома|ускорен|скорост|сил[аыу]\s|энерг|работ|мощност|давлен|напряжен|сопротивлен|"
+    r"моль|молярн|валентн|окислен|реакци|изотоп|формул|вычисл|упрост|разлож|плотн|байт|бит|объём|объем|алгоритм|вариант|"
     r"реши\s+(?:уравн|нерав|пример|систем|выраж)|\d+\s*[xхyуz]=?",
     re.IGNORECASE,
 )
 _GENERIC_RE = re.compile(
-    r"^(реши|помоги|сделай|ответь|объясни|проверь|найди|выполни|покажи|задание|задача|фото|фото задания|см\. фото)[.!?,\\s\\d-]*$",
+    r"^(реши|помоги|сделай|ответь|объясни|проверь|найди|выполни|покажи|дай\s+ответы?|только\s+ответы?|ответы?\s+без\s+решени[яй]|без\s+(?:решени[яй]|пояснени[яй]|объяснени[яй])|задание|задача|фото|фото задания|см\. фото)[.!?,:\s\d-]*$",
     re.IGNORECASE,
 )
 _CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]+")
@@ -4654,7 +4673,11 @@ def build_ai_system_prompt(
     parts = [
         hdr + "\n" + platform_rule + "\n\nБАЗОВЫЕ ПРАВИЛА GDZgo:\n"
         "1. ЯЗЫК ОТВЕТА — СТРОГО ТОЛЬКО РУССКИЙ. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНЫ иероглифы и случайные английские слова (`Wait`, `Note`, `Step`, `Side`, `Answer`).\n"
-        "2. ПОЛНОЕ ПРОЧТЕНИЕ УСЛОВИЯ ДО РЕШЕНИЯ (на фото и в тексте): проверь все 100% ограничений.",
+        "2. ПОЛНОЕ ПРОЧТЕНИЕ УСЛОВИЯ ДО РЕШЕНИЯ (КРИТИЧЕСКИ ВАЖНО):\n"
+        "   - ДОСЛОВНО прочитай ВЕСЬ текст запроса и ВЕСЬ текст на фото (номер, вариант, таблицы, схемы, шкалы, единицы измерения).\n"
+        "   - РАЗДЕЛЕНИЕ ВАРИАНТОВ: если на фото 2+ варианта или колонки («Вариант 1», «Вариант 2», I/II), СНАЧАЛА чётко отдели условия, команды и числа каждого варианта. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО смешивать данные из Варианта 1 и Варианта 2! Если запрошены пункты обоих — подпиши каждый раздел и реши все пункты без пропусков.\n"
+        "   - ПОСИМВОЛЬНОЕ ЧТЕНИЕ И СЧЁТ: различай кириллицу и латиницу (`А/A, В/B, Е/E, К/K, М/M, Н/H, О/O, Р/P, С/C, Т/T, Х/X`), проверяй единицы (`бит`/`байт`, `мин`/`с`, `г/см³` ↔ `кг/м³`) и арифметику перед ответом.\n"
+        "   - Если пользователь просил «только ответы / без решения» — выведи только полный пронумерованный список финальных ответов на все пункты.",
         app_guide,
         refusal_rules,
     ]
@@ -5967,19 +5990,30 @@ def _save_ai_chat_sync(conn: psycopg.Connection, chat_id: str, owner_uid: int, t
 
 def _openrouter_messages(history: list[dict[str, Any]], sys_prompt: str) -> list[dict[str, Any]]:
     msgs: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
-    for m in history[-14:]:
+    sliced = history[-14:]
+    last_img_idx = -1
+    for i, m in enumerate(sliced):
+        imgs_i = m.get("images") or ([m["imageBase64"]] if m.get("imageBase64") else [])
+        if (m.get("role") or "user") == "user" and imgs_i:
+            last_img_idx = i
+    for i, m in enumerate(sliced):
         role = m.get("role") or "user"
         txt = m.get("content") or ""
         imgs = m.get("images") or ([m["imageBase64"]] if m.get("imageBase64") else [])
         if role == "user" and imgs:
             content_arr: list[dict[str, Any]] = []
-            if txt.strip():
-                content_arr.append({"type": "text", "text": txt})
-            else:
-                content_arr.append({"type": "text", "text": "Внимательно прочитай задание на фото и полностью реши его."})
+            base_txt = txt.strip() or "Внимательно прочитай весь текст условия на изображении, точно проанализируй элементы и дай правильное решение."
+            if i == last_img_idx:
+                base_txt += (
+                    "\n\n[Строгие требования к анализу фото:\n"
+                    "1. ДОСЛОВНО прочитай ВЕСЬ текст условия, варианты, таблицы, шкалы и единицы измерения на фото.\n"
+                    "2. РАЗДЕЛЕНИЕ ВАРИАНТОВ: если на фото 2+ варианта (Вариант 1 и Вариант 2), не смешивай их данные, команды и числа; реши строго то, что запрошено, без пропусков.\n"
+                    "3. ПОСИМВОЛЬНАЯ ПРОВЕРКА: сверь кириллицу/латиницу, единицы (байты/биты, мин/с, г/см³ ↔ кг/м³) и арифметику; если просили «только ответы» — выведи точный нумерованный список ответов на все пункты.]"
+                )
+            content_arr.append({"type": "text", "text": base_txt})
             for im in imgs[:5]:
                 url = im if str(im).startswith("data:") else f"data:image/jpeg;base64,{clean_b64_for_storage(str(im))}"
-                content_arr.append({"type": "image_url", "image_url": {"url": url}})
+                content_arr.append({"type": "image_url", "image_url": {"url": url, "detail": "high"}})
             msgs.append({"role": "user", "content": content_arr})
         else:
             msgs.append({"role": role, "content": txt})
@@ -6042,7 +6076,7 @@ async def api_ai_stream(request: web.Request) -> web.Response:
             "HTTP-Referer": PUBLIC_URL or "https://gdzgo.app",
             "X-Title": "GDZgo Mini App",
         }
-        payload = {"model": OPENROUTER_MODEL, "messages": or_msgs, "stream": True, "temperature": 0.25}
+        payload = {"model": OPENROUTER_MODEL, "messages": or_msgs, "stream": True, "temperature": 0.08, "top_p": 0.80}
         async with HTTP_SESSION.post(
             "https://openrouter.ai/api/v1/chat/completions",
             headers=headers,
@@ -7090,6 +7124,10 @@ async def api_profile_update(request: web.Request) -> web.Response:
             nhide = bool(body["hideRolePrefix"]) if "hideRolePrefix" in body else bool(old["hide_role_prefix"])
             npm = (body["privacyMessages"][:24]) if "privacyMessages" in body else old["privacy_messages"]
             npo = (body["privacyOnline"][:20]) if "privacyOnline" in body else old["privacy_online"]
+            nsa = bool(body["notifySupportApp"]) if "notifySupportApp" in body else (True if old.get("notify_support_app") is None else bool(old.get("notify_support_app")))
+            nca = bool(body["notifyChatsApp"]) if "notifyChatsApp" in body else (True if old.get("notify_chats_app") is None else bool(old.get("notify_chats_app")))
+            nstg = bool(body["notifySupportTg"]) if "notifySupportTg" in body else (True if old.get("notify_support_tg") is None else bool(old.get("notify_support_tg")))
+            nctg = bool(body["notifyChatsTg"]) if "notifyChatsTg" in body else (True if old.get("notify_chats_tg") is None else bool(old.get("notify_chats_tg")))
             nav = old["avatar_b64"]
             if "avatarBase64" in body:
                 nav = clean_b64_for_storage(body["avatarBase64"]) or ""
@@ -7120,10 +7158,11 @@ async def api_profile_update(request: web.Request) -> web.Response:
                     title_first=%s, title_last=%s, profile_bio=%s, cohort_code=%s,
                     avatar_accent=%s, nick_color_1=%s, nick_color_2=%s, chat_username=%s,
                     hide_role_prefix=%s, privacy_messages=%s, privacy_online=%s, avatar_b64=%s,
-                    cipher_key=%s
+                    cipher_key=%s,
+                    notify_support_app=%s, notify_chats_app=%s, notify_support_tg=%s, notify_chats_tg=%s
                 WHERE rec_uid=%s RETURNING {USER_SELECT_SQL}
                 """,
-                (nf, nl, nbio, ncls, nacc, nc1, nc2, ncu, nhide, npm, npo, nav, ncipher, uid),
+                (nf, nl, nbio, ncls, nacc, nc1, nc2, ncu, nhide, npm, npo, nav, ncipher, nsa, nca, nstg, nctg, uid),
             )
             upd = cur.fetchone()
             cur.execute("SELECT COUNT(*) AS wc FROM banka_user_warnings WHERE target_uid=%s", (uid,))
@@ -8717,17 +8756,40 @@ async def api_support_list(request: web.Request) -> web.Response:
 
     def _load(conn):
         with conn.cursor() as cur:
+            ts_now = now_ms()
             cols = (
-                "ticket_uid, author_uid, author_name, author_login, author_class, "
-                "reason_category, user_message, attached_warn_id, attached_warn_summary, "
-                "attached_chat_id, attached_chat_title, attached_chat_json, status_tag, "
-                "reviewer_uid, reviewer_name, admin_reply, created_stamp, updated_stamp, "
-                "COALESCE(LENGTH(media_b64), 0) > 0 AS has_media, COALESCE(media_name, '') AS media_name"
+                "t.ticket_uid, t.author_uid, t.author_name, t.author_login, t.author_class, "
+                "t.reason_category, t.user_message, t.attached_warn_id, t.attached_warn_summary, "
+                "t.attached_chat_id, t.attached_chat_title, t.attached_chat_json, t.status_tag, "
+                "t.reviewer_uid, t.reviewer_name, t.admin_reply, t.created_stamp, t.updated_stamp, "
+                "COALESCE(LENGTH(t.media_b64), 0) > 0 AS has_media, COALESCE(t.media_name, '') AS media_name, "
+                "(COALESCE(u.vip_flag, FALSE) AND (u.premium_until_ms IS NULL OR u.premium_until_ms <= 0 OR u.premium_until_ms > %s)) AS is_prem"
             )
             if can_all and request.query.get("all") == "1":
-                cur.execute(f"SELECT {cols} FROM banka_support_tickets ORDER BY ticket_uid DESC LIMIT 120")
+                cur.execute(
+                    f"""
+                    SELECT {cols}
+                    FROM banka_support_tickets t
+                    LEFT JOIN banka_profiles_vault u ON u.rec_uid = t.author_uid
+                    ORDER BY is_prem DESC,
+                             CASE WHEN t.status_tag = 'PENDING' THEN 0 WHEN t.status_tag = 'IN_REVIEW' THEN 1 ELSE 2 END ASC,
+                             t.ticket_uid DESC
+                    LIMIT 150
+                    """,
+                    (ts_now,),
+                )
             else:
-                cur.execute(f"SELECT {cols} FROM banka_support_tickets WHERE author_uid=%s ORDER BY ticket_uid DESC LIMIT 60", (user["id"],))
+                cur.execute(
+                    f"""
+                    SELECT {cols}
+                    FROM banka_support_tickets t
+                    LEFT JOIN banka_profiles_vault u ON u.rec_uid = t.author_uid
+                    WHERE t.author_uid=%s
+                    ORDER BY t.ticket_uid DESC
+                    LIMIT 60
+                    """,
+                    (ts_now, user["id"]),
+                )
             return [
                 {
                     "id": int(r["ticket_uid"]),
@@ -8735,6 +8797,7 @@ async def api_support_list(request: web.Request) -> web.Response:
                     "authorName": r.get("author_name") or "",
                     "authorLogin": r.get("author_login") or "",
                     "authorClass": r.get("author_class") or "",
+                    "authorIsPremium": bool(r.get("is_prem")),
                     "category": r.get("reason_category") or "",
                     "message": r.get("user_message") or "",
                     "attachedWarnId": int(r["attached_warn_id"]) if r.get("attached_warn_id") else None,
@@ -8745,6 +8808,7 @@ async def api_support_list(request: web.Request) -> web.Response:
                     "hasMedia": bool(r.get("has_media")),
                     "mediaName": r.get("media_name") or "",
                     "status": (r.get("status_tag") or "PENDING").upper(),
+                    "reviewerUid": int(r.get("reviewer_uid") or 0),
                     "reviewerName": r.get("reviewer_name") or "",
                     "adminReply": r.get("admin_reply") or "",
                     "createdAt": format_msk_dt(r.get("created_stamp")),
@@ -8822,6 +8886,35 @@ async def api_support_media_blob(request: web.Request) -> web.Response:
     return web.Response(body=raw, content_type=mime, headers={"Cache-Control": "private, max-age=3600"})
 
 
+async def api_support_claim(request: web.Request) -> web.Response:
+    user = await get_current_miniapp_user(request)
+    if not user:
+        return web.json_response({"error": "Unauthorized"}, status=401)
+    if not (user["isAdmin"] or has_perm(user, "answerSupportTickets") or has_perm(user, "viewTechSupport")):
+        return web.json_response({"error": "Нет прав"}, status=403)
+    tid = int(request.match_info["ticket_id"])
+
+    def _claim(conn):
+        with conn.cursor() as cur:
+            cur.execute("SELECT status_tag FROM banka_support_tickets WHERE ticket_uid=%s", (tid,))
+            row = cur.fetchone()
+            if not row:
+                return None
+            cur_st = (row.get("status_tag") or "PENDING").upper()
+            if cur_st == "PENDING":
+                cur.execute(
+                    "UPDATE banka_support_tickets SET status_tag='IN_REVIEW', updated_stamp=CURRENT_TIMESTAMP WHERE ticket_uid=%s AND status_tag='PENDING'",
+                    (tid,),
+                )
+                return "IN_REVIEW"
+            return cur_st
+
+    st = await run_db(_claim)
+    if st is None:
+        return web.json_response({"error": "Обращение не найдено"}, status=404)
+    return web.json_response({"ok": True, "status": st})
+
+
 async def api_support_reply(request: web.Request) -> web.Response:
     user = await get_current_miniapp_user(request)
     if not user:
@@ -8831,21 +8924,46 @@ async def api_support_reply(request: web.Request) -> web.Response:
     tid = int(request.match_info["ticket_id"])
     body = await request.json()
     reply = (body.get("reply") or "").strip()
+    hide_nick = bool(body.get("hideNickname"))
     raw_st = (body.get("status") or "APPROVED").upper()
     if raw_st == "RESOLVED":
         raw_st = "APPROVED"
     if raw_st not in ("PENDING", "IN_REVIEW", "APPROVED", "REJECTED", "TECH_SECTION"):
         raw_st = "APPROVED"
+    reviewer_display = "Поддержка GDZgo" if hide_nick else (user.get("fullName") or user.get("login") or "Администратор")
+    st_ru = {
+        "PENDING": "Ожидает",
+        "IN_REVIEW": "На рассмотрении",
+        "APPROVED": "Одобрено",
+        "REJECTED": "Отказано",
+        "TECH_SECTION": "Передано в тех. раздел",
+    }.get(raw_st, raw_st)
 
     def _upd(conn):
         with conn.cursor() as cur:
+            cur.execute("SELECT author_uid, reason_category FROM banka_support_tickets WHERE ticket_uid=%s", (tid,))
+            trow = cur.fetchone()
             cur.execute(
                 "UPDATE banka_support_tickets SET admin_reply=%s, status_tag=%s, reviewer_uid=%s, reviewer_name=%s, updated_stamp=CURRENT_TIMESTAMP WHERE ticket_uid=%s",
-                (reply, raw_st, user["id"], user["fullName"], tid),
+                (reply, raw_st, user["id"], reviewer_display, tid),
             )
+            if trow:
+                cur.execute(
+                    """
+                    INSERT INTO banka_user_notices (target_uid, kind_tag, title_txt, body_txt, reason_txt, issuer_label)
+                    VALUES (%s, 'SUPPORT_REPLY', %s, %s, %s, %s)
+                    """,
+                    (
+                        int(trow["author_uid"]),
+                        f"Обращение #{tid}: {st_ru}",
+                        reply or f"Статус обращения изменён на «{st_ru}».",
+                        trow.get("reason_category") or "",
+                        reviewer_display,
+                    ),
+                )
 
     await run_db(_upd)
-    return web.json_response({"ok": True})
+    return web.json_response({"ok": True, "reviewerName": reviewer_display})
 
 
 # ---------- MINI APP IN-APP ADMIN HUB APIs ----------
@@ -9458,6 +9576,8 @@ async def api_ma_admin_settings(request: web.Request) -> web.Response:
                 cur_cfg["spring_flag"] = bool(body["springEnabled"])
             if "autumnEnabled" in body and has_perm(user, "toggleAutumnMode"):
                 cur_cfg["autumn_flag"] = bool(body["autumnEnabled"])
+            if "forceDisableFloatingMiniApp" in body and (user["isAdmin"] or has_perm(user, "toggleFloatingMiniApp") or has_perm(user, "toggleMaintenance")):
+                cur_cfg["force_disable_floating_controls_miniapp"] = bool(body["forceDisableFloatingMiniApp"])
             if user["isAdmin"]:
                 for bk, ck in [
                     ("premium30dRub", "prem_30d_rub"), ("premium10dRub", "prem_10d_rub"),
@@ -9467,6 +9587,7 @@ async def api_ma_admin_settings(request: web.Request) -> web.Response:
                     ("stars30dPrice", "stars_30d_price"), ("coinsPerStar", "coins_per_star"),
                     ("tonWalletAddress", "ton_wallet_addr"), ("forceDisableGlassApp", "force_disable_glass_app"),
                     ("forceDisableGlassMiniApp", "force_disable_glass_miniapp"),
+                    ("forceDisableFloatingMiniApp", "force_disable_floating_controls_miniapp"),
                     ("tgAuthDisabledApk", "tg_auth_disabled_apk"),
                     ("tgAuthDisabledMiniApp", "tg_auth_disabled_miniapp"),
                     ("payCoinsDisabledApk", "pay_coins_disabled_apk"),
@@ -9488,6 +9609,7 @@ async def api_ma_admin_settings(request: web.Request) -> web.Response:
                     gram_rub_rate=%s, payment_sandbox_flag=%s,
                     stars_bot_username=%s, stars_10d_price=%s, stars_30d_price=%s, coins_per_star=%s,
                     ton_wallet_addr=%s, force_disable_glass_app=%s, force_disable_glass_miniapp=%s,
+                    force_disable_floating_controls_miniapp=%s,
                     tg_auth_disabled_apk=%s, tg_auth_disabled_miniapp=%s,
                     pay_coins_disabled_apk=%s, pay_coins_disabled_tg=%s,
                     pay_gram_disabled_apk=%s, pay_gram_disabled_tg=%s,
@@ -9507,6 +9629,7 @@ async def api_ma_admin_settings(request: web.Request) -> web.Response:
                     int(cur_cfg.get("stars_30d_price") or DEFAULT_30D_STARS), float(cur_cfg.get("coins_per_star") or DEFAULT_COINS_PER_STAR),
                     str(cur_cfg.get("ton_wallet_addr") or DEFAULT_ADMIN_WALLET),
                     bool(cur_cfg.get("force_disable_glass_app")), bool(cur_cfg.get("force_disable_glass_miniapp")),
+                    bool(cur_cfg.get("force_disable_floating_controls_miniapp")),
                     bool(cur_cfg.get("tg_auth_disabled_apk")), bool(cur_cfg.get("tg_auth_disabled_miniapp")),
                     bool(cur_cfg.get("pay_coins_disabled_apk")), bool(cur_cfg.get("pay_coins_disabled_tg")),
                     bool(cur_cfg.get("pay_gram_disabled_apk")), bool(cur_cfg.get("pay_gram_disabled_tg")),
@@ -9896,8 +10019,8 @@ body.light-theme .aurora-bg{opacity:.45}
 .screen-scroll{flex:1;overflow-y:auto;overflow-x:hidden;-webkit-overflow-scrolling:touch;width:100%;max-width:100%;
   padding:calc(12px + var(--safe-t)) 14px calc(106px + var(--safe-b)) 14px}
 .screen-fixed{flex:1;display:flex;flex-direction:column;overflow:hidden;width:100%;max-width:100%;padding-top:var(--safe-t)}
-.screen-anim{animation:screenIn .24s cubic-bezier(.22,1,.36,1)}
-@keyframes screenIn{from{opacity:0;transform:translateY(10px) scale(.99)}to{opacity:1;transform:none}}
+.tab-enter .screen-anim{animation:screenIn .22s cubic-bezier(.22,1,.36,1)}
+@keyframes screenIn{from{opacity:0;transform:translateY(8px) scale(.99)}to{opacity:1;transform:none}}
 
 /* Cards & Liquid Glass */
 .gcard{position:relative;border-radius:var(--radius);background:var(--card);border:1px solid var(--border);
@@ -10023,6 +10146,7 @@ body.glass-on .modal-backdrop{backdrop-filter:blur(10px);-webkit-backdrop-filter
   border-radius:26px 26px 0 0;display:flex;flex-direction:column;overflow:hidden;
   padding-bottom:calc(12px + var(--safe-b));box-shadow:0 -12px 44px rgba(0,0,0,.6);animation:sheetUp .26s cubic-bezier(.22,1,.36,1) forwards}
 .modal-backdrop.closing .modal-sheet{animation:sheetDown .18s ease forwards}
+.modal-sheet.half-notice{min-height:54vh;max-height:82vh}
 .modal-dialog{margin:auto;width:calc(100% - 28px);max-width:520px;max-height:88vh;background:var(--obsidian);border:1px solid var(--border);
   border-radius:24px;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 20px 50px rgba(0,0,0,.65);animation:popIn .24s cubic-bezier(.34,1.3,.64,1) forwards}
 .modal-backdrop.closing .modal-dialog{animation:popOut .16s ease forwards}
@@ -10040,8 +10164,39 @@ body.glass-on .modal-backdrop{backdrop-filter:blur(10px);-webkit-backdrop-filter
   border-top:1px solid var(--border);box-shadow:0 -10px 36px rgba(0,0,0,.45);animation:sheetUp .26s cubic-bezier(.22,1,.36,1);overflow:hidden}
 body.light-theme .admin-subscreen{background:var(--void)}
 
+/* Fullscreen Support Ticket Detail */
+.support-fs{position:fixed;inset:0;z-index:115;display:flex;flex-direction:column;padding-top:var(--safe-t);padding-bottom:var(--safe-b);
+  overflow:hidden;color:#F8FAFC;animation:sheetUp .22s cubic-bezier(.22,1,.36,1)}
+.support-fs .gcard{background:rgba(7,10,17,.58);border:1px solid rgba(255,255,255,.22);color:#F8FAFC;
+  backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)}
+.support-fs .muted{color:rgba(248,250,252,.78)}
+.support-fs .inp,.support-fs .txtarea{background:rgba(7,10,17,.74);border-color:rgba(255,255,255,.26);color:#F8FAFC}
+
+/* Toggle Switch (replaces raw HTML checkboxes) */
+.tg-sw{position:relative;display:inline-flex;align-items:center;width:52px;height:30px;flex-shrink:0;cursor:pointer;vertical-align:middle;touch-action:pan-y}
+.tg-sw input{position:absolute;opacity:0;width:100%;height:100%;margin:0;cursor:pointer;z-index:2}
+.tg-sw-track{position:relative;width:52px;height:30px;border-radius:999px;background:rgba(148,163,184,.24);border:1px solid var(--border);
+  transition:background .22s,border-color .22s,box-shadow .22s}
+body.light-theme .tg-sw-track{background:rgba(100,116,139,.22)}
+.tg-sw-knob{position:absolute;top:3px;left:3px;width:22px;height:22px;border-radius:50%;background:#FFFFFF;
+  box-shadow:0 2px 7px rgba(0,0,0,.4);transition:transform .24s cubic-bezier(.34,1.5,.64,1),background .2s}
+.tg-sw input:checked + .tg-sw-track{background:linear-gradient(135deg,#22D3EE,#38BDF8);border-color:rgba(34,211,238,.82);box-shadow:0 0 14px rgba(34,211,238,.28)}
+.tg-sw input:checked + .tg-sw-track .tg-sw-knob{transform:translateX(22px);background:#04101B}
+.tg-sw input:disabled + .tg-sw-track{opacity:.42;filter:grayscale(.7);cursor:not-allowed}
+
+/* Floating Interactive Controls HUD */
+body.floating-on .tg-sw-knob,body.floating-on .seg-thumb,body.floating-on .nav-pill{box-shadow:0 4px 16px rgba(34,211,238,.42)}
+#floatingPillHud{position:fixed;left:14px;bottom:calc(88px + var(--safe-b));z-index:82;display:inline-flex;align-items:center;gap:4px;
+  padding:5px 7px;border-radius:999px;background:rgba(13,18,31,.88);border:1px solid rgba(34,211,238,.55);
+  box-shadow:0 12px 30px rgba(0,0,0,.55),0 0 18px rgba(34,211,238,.24);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);
+  touch-action:none;user-select:none;-webkit-user-select:none;transform-origin:center center}
+#floatingPillHud .hud-btn{min-width:30px;height:30px;padding:0 7px;border-radius:999px;font-size:12px;font-weight:800;color:var(--txt);
+  display:inline-flex;align-items:center;justify-content:center;background:rgba(255,255,255,.08)}
+#floatingPillHud .hud-btn:active{background:rgba(34,211,238,.25);color:var(--cyan)}
+.btn.is-unavail{opacity:.54;filter:grayscale(.45);border:1px dashed rgba(239,68,68,.55);background:rgba(255,255,255,.04);color:var(--txt2)}
+
 /* Security Watermark Overlay */
-.wm-layer{position:absolute;inset:0;pointer-events:none;overflow:hidden;z-index:12;background-repeat:repeat;background-position:0 0;opacity:.24}
+.wm-layer{position:absolute;inset:0;pointer-events:none;overflow:hidden;z-index:12;background-repeat:repeat;background-position:0 0;opacity:.30}
 .viewer-stage{position:relative;overflow:hidden;touch-action:none;user-select:none;-webkit-user-select:none}
 
 /* Messenger & AI Chat Bubbles (Zero horizontal overflow!) */
@@ -10079,9 +10234,43 @@ body.light-theme .msg-row.me .bubble{background:linear-gradient(145deg,#CFFAFE,#
 .morph-txt{font-size:16px;font-weight:800;letter-spacing:.4px}
 .morph-stem{border-bottom:2.5px solid #22D3EE;padding-bottom:3px}
 
+/* Outlined Cards for AI Responses & Study Descriptions */
+.ai-rich-wrap{display:flex;flex-direction:column;gap:7px;max-width:100%}
+.ai-card-hdr{padding:7px 11px;border-radius:12px;background:rgba(34,211,238,.09);border:1px solid rgba(34,211,238,.36);
+  color:#22D3EE;font-weight:800;font-size:14.5px;line-height:1.35}
+.ai-card-hdr.lvl1{font-size:16px;color:#38BDF8;border-color:rgba(56,189,248,.46)}
+.ai-card-sec{padding:9px 12px;border-radius:13px;background:#0E172A;border:1px solid rgba(129,140,248,.36);
+  color:#F8FAFC;line-height:1.48;font-size:13.5px}
+.ai-card-step{display:flex;align-items:flex-start;gap:8px;padding:9px 12px;border-radius:13px;background:#0E172A;
+  border:1px solid rgba(129,140,248,.38);color:#F8FAFC;line-height:1.46;font-size:13.5px}
+.ai-step-num{color:#22D3EE;font-weight:800;flex-shrink:0}
+.ai-step-body{flex:1;min-width:0}
+.ai-card-math{padding:9px 12px;border-radius:13px;background:#091122;border:1px solid rgba(34,211,238,.42);
+  color:#38BDF8;text-align:center;max-width:100%;overflow-x:auto;overflow-y:hidden}
+.ai-card-ans{padding:10px 12px;border-radius:13px;background:linear-gradient(145deg,rgba(0,230,118,.13),rgba(34,211,238,.1));
+  border:1.5px solid rgba(0,230,118,.52);color:#F8FAFC;line-height:1.46;font-size:13.5px}
+.ai-card-code{padding:9px 11px;border-radius:12px;background:#09101D;border:1px solid rgba(148,163,184,.28);
+  color:#E2E8F0;font-family:monospace;font-size:12px;overflow-x:auto;margin:2px 0}
+.ai-card-tbl{border-radius:13px;background:#0E172A;border:1px solid rgba(129,140,248,.38);padding:8px 10px;overflow-x:auto;max-width:100%}
+.ai-card-tbl table{width:100%;border-collapse:collapse;font-size:12.5px}
+.ai-card-tbl th{color:#22D3EE;font-weight:800;text-align:left;padding:5px 8px;border-bottom:1px solid rgba(129,140,248,.35)}
+.ai-card-tbl td{color:#F8FAFC;padding:5px 8px;border-bottom:1px solid rgba(148,163,184,.14);vertical-align:top}
+.ai-card-tbl tr:last-child td{border-bottom:none}
+.ai-card-hr{border:none;border-top:1px solid rgba(148,163,184,.26);margin:2px 0}
+body.light-theme .ai-card-hdr{background:rgba(8,145,178,.1);border-color:rgba(8,145,178,.36);color:#0E7490}
+body.light-theme .ai-card-hdr.lvl1{color:#0369A1}
+body.light-theme .ai-card-sec,body.light-theme .ai-card-step,body.light-theme .ai-card-tbl{background:#F8FAFC;border-color:rgba(99,102,241,.32);color:#0F172A}
+body.light-theme .ai-card-tbl th{color:#0E7490}
+body.light-theme .ai-card-tbl td{color:#0F172A}
+body.light-theme .ai-step-num{color:#0E7490}
+body.light-theme .ai-card-math{background:#F1F5F9;border-color:rgba(8,145,178,.38);color:#0369A1}
+body.light-theme .ai-card-ans{background:linear-gradient(145deg,rgba(16,185,129,.14),rgba(14,165,233,.1));border-color:rgba(16,185,129,.52);color:#0F172A}
+body.light-theme .ai-card-code{background:#F1F5F9;border-color:#CBD5E1;color:#0F172A}
+
 /* Dropdown menu */
 .menu-pop{position:absolute;right:14px;bottom:52px;z-index:75;min-width:255px;max-width:calc(100vw - 32px);border-radius:18px;background:var(--obsidian);
   border:1px solid var(--border);box-shadow:0 16px 40px rgba(0,0,0,.65);padding:6px;animation:popIn .18s cubic-bezier(.34,1.3,.64,1)}
+.menu-pop.compact{right:auto;bottom:auto;min-width:170px;width:max-content}
 .menu-item{width:100%;display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:12px;text-align:left;font-size:13px;font-weight:600;transition:background .15s}
 .menu-item:hover,.menu-item:active{background:rgba(34,211,238,.12);color:var(--cyan)}
 
@@ -10160,8 +10349,15 @@ const S = {
   localGlassOn: localStorage.getItem('gdz_local_glass') !== '0',
   localTheme: localStorage.getItem('gdz_local_theme') || 'dark',
   localEnhancedAi: localStorage.getItem('gdz_enhanced_ai') !== '0',
+  localFloatingControls: localStorage.getItem('gdz_local_floating') === '1',
   localSeasons: JSON.parse(localStorage.getItem('gdz_local_seasons') || '{"snow":true,"halloween":true,"summer":true,"spring":true,"autumn":true}'),
   noticesShown: false,
+  noticesCache: [],
+  _hideSupportNick: false,
+  _animateTab: false,
+  _navSeq: 0,
+  _lastTabSigs: {},
+  floatingHud: { x: null, y: null, angle: 0 },
   activePollTimer: null,
 };
 
@@ -10192,6 +10388,20 @@ function formatTicketStatusRu(st){
   const k = String(st || 'PENDING').toUpperCase();
   return TICKET_STATUS_RU[k] || k;
 }
+function ticketStatusMeta(st){
+  const k = String(st || 'PENDING').toUpperCase();
+  if (k === 'IN_REVIEW') return { label:'На рассмотрении', bg:'linear-gradient(160deg,#0F172A,#1E3A8A 55%,#1D4ED8)', badge:'#3B82F6', border:'rgba(59,130,246,.65)' };
+  if (k === 'APPROVED' || k === 'RESOLVED') return { label:'Одобрено', bg:'linear-gradient(160deg,#062C22,#065F46 55%,#047857)', badge:'#10B981', border:'rgba(16,185,129,.65)' };
+  if (k === 'REJECTED') return { label:'Отказано', bg:'linear-gradient(160deg,#2C0B0E,#7F1D1D 55%,#B91C1C)', badge:'#EF4444', border:'rgba(239,68,68,.65)' };
+  if (k === 'TECH_SECTION') return { label:'Передано в тех. раздел', bg:'linear-gradient(160deg,#1E1038,#4C1D95 55%,#6D28D9)', badge:'#8B5CF6', border:'rgba(139,92,246,.65)' };
+  return { label:'Ожидает', bg:'linear-gradient(160deg,#1E293B,#334155 55%,#475569)', badge:'#64748B', border:'rgba(148,163,184,.55)' };
+}
+function renderToggleHtml(attrsStr, checked, disabled=false){
+  return `<span class="tg-sw"><input type="checkbox" ${attrsStr||''} ${checked?'checked':''} ${disabled?'disabled':''}/><span class="tg-sw-track"><span class="tg-sw-knob"></span></span></span>`;
+}
+function isFloatingActive(){
+  return !(S.settings && S.settings.forceDisableFloatingMiniApp) && !!S.localFloatingControls;
+}
 
 const tgApp = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
 if (tgApp) {
@@ -10205,6 +10415,7 @@ function openModal(html, sheet=true){
   const bd = document.getElementById('activeBackdrop');
   if (bd) bd.addEventListener('click', e=>{ if (e.target === bd) closeModal(); });
   syncTgBackButton();
+  setTimeout(bindFloatingInteractiveControls, 20);
 }
 function closeModal(immediate=false){
   const mr = document.getElementById('modalRoot');
@@ -10219,10 +10430,16 @@ function closeModal(immediate=false){
     syncTgBackButton();
   }
 }
+function closeSupportFullscreen(){
+  const fs = document.getElementById('supportFsOverlay');
+  if (fs) fs.remove();
+  syncTgBackButton();
+}
 function syncTgBackButton(){
   if (!tgApp || !tgApp.BackButton) return;
+  const hasFs = !!document.getElementById('supportFsOverlay');
   const hasModal = !!(document.getElementById('modalRoot')?.innerHTML);
-  const canBack = hasModal || !!(S.activeRoom) || (S.tab === 'admin' && S.adminSection !== 'menu');
+  const canBack = hasFs || hasModal || !!(S.activeRoom) || (S.tab === 'admin' && S.adminSection !== 'menu');
   try{
     if (canBack) tgApp.BackButton.show();
     else tgApp.BackButton.hide();
@@ -10230,6 +10447,7 @@ function syncTgBackButton(){
 }
 if (tgApp && tgApp.BackButton){
   tgApp.BackButton.onClick(()=>{
+    if (document.getElementById('supportFsOverlay')) return closeSupportFullscreen();
     if (document.getElementById('modalRoot')?.innerHTML) return closeModal();
     if (S.tab === 'chats' && S.activeRoom){ S.activeRoom = null; loadRooms().then(render); return; }
     if (S.tab === 'admin' && S.adminSection !== 'menu'){ S.adminSection = 'menu'; render(); return; }
@@ -10308,8 +10526,41 @@ async function apiStream(path, body, onDelta, onDone, onErr){
 
 function fileToBase64(file){
   return new Promise((resolve,reject)=>{
+    const isImg = String(file && file.type || '').startsWith('image/');
     const r = new FileReader();
-    r.onload = ()=> resolve(String(r.result || ''));
+    r.onload = ()=>{
+      const rawUrl = String(r.result || '');
+      if (!isImg || !rawUrl.startsWith('data:image/')) return resolve(rawUrl);
+      const img = new Image();
+      img.onload = ()=>{
+        try{
+          const w = img.naturalWidth || img.width || 0, h = img.naturalHeight || img.height || 0;
+          if (!w || !h) return resolve(rawUrl);
+          const maxDim = 2048;
+          const largest = Math.max(w, h);
+          let tw = w, th = h;
+          if (largest > maxDim){
+            const k = maxDim / largest;
+            tw = Math.max(1, Math.round(w * k));
+            th = Math.max(1, Math.round(h * k));
+          } else if (largest < 1200 && rawUrl.length < 350000){
+            const k = Math.min(2.0, 1440 / largest);
+            tw = Math.max(1, Math.round(w * k));
+            th = Math.max(1, Math.round(h * k));
+          } else if (rawUrl.length <= 2400000){
+            return resolve(rawUrl);
+          }
+          const cv = document.createElement('canvas');
+          cv.width = tw; cv.height = th;
+          const ctx = cv.getContext('2d');
+          if (!ctx) return resolve(rawUrl);
+          ctx.drawImage(img, 0, 0, tw, th);
+          resolve(cv.toDataURL('image/jpeg', 0.92));
+        }catch(_){ resolve(rawUrl); }
+      };
+      img.onerror = ()=> resolve(rawUrl);
+      img.src = rawUrl;
+    };
     r.onerror = ()=> reject(new Error('Ошибка чтения файла'));
     r.readAsDataURL(file);
   });
@@ -10414,8 +10665,8 @@ function renderWatermarkHtml(){
     + `<g transform="rotate(-24 84 52)" fill="#22D3EE" font-family="monospace" font-size="13" font-weight="800">`
     + `<text x="6" y="28">${code}</text><text x="86" y="64">${code}</text><text x="12" y="96">${code}</text>`
     + `</g></svg>`;
-  const bg = `url("data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}")`;
-  return `<div class="wm-layer" style="background-image:${bg};background-size:168px 104px"></div>`;
+  const enc = encodeURIComponent(svg).replace(/'/g, '%27').replace(/\(/g, '%28').replace(/\)/g, '%29');
+  return `<div class="wm-layer" style="background-image:url(data:image/svg+xml;charset=utf-8,${enc});background-size:168px 104px"></div>`;
 }
 function _uCacheKey(slot){
   const uid = S.user && S.user.id ? S.user.id : 0;
@@ -10463,6 +10714,7 @@ function applyThemeAndGlass(){
   const useGlass = !forcedOff && S.localGlassOn;
   document.body.classList.toggle('glass-on', useGlass);
   document.body.classList.toggle('light-theme', S.localTheme === 'light');
+  if (typeof applyFloatingMode === 'function') applyFloatingMode();
 }
 
 // Seasonal Canvas Animation Loop
@@ -10630,20 +10882,29 @@ function showStreakMilestoneOverlay(day){
   document.getElementById('streakCloseBtn').onclick = closeOv;
   document.getElementById('streakOv').onclick = e=>{ if(e.target.id==='streakOv') closeOv(); };
 }
+function noticeKindMeta(k){
+  const up = String(k || 'NOTICE').toUpperCase();
+  if (up === 'WARNING') return { hdr:'⚠️ Предупреждение', tag:'Предупреждение', col:'#EF4444', border:'rgba(239,68,68,.55)' };
+  if (up === 'SUPPORT_REPLY') return { hdr:'🎧 Ответ техподдержки', tag:'Техподдержка', col:'#10B981', border:'rgba(16,185,129,.55)' };
+  return { hdr:'📩 Сообщение от администрации', tag:'Администрация', col:'#22D3EE', border:'rgba(34,211,238,.45)' };
+}
 function showNoticesIfAny(notices){
   if (!notices || !notices.length || S.noticesShown) return;
   S.noticesShown = true;
   const n = notices[0];
   const ids = notices.map(x=>x.id);
-  openModal(`<div class="modal-dialog">
-    <div class="modal-hdr"><b>${n.kind==='WARNING'?'⚠️ Предупреждение':'📩 Сообщение от администрации'}</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
-    <div class="modal-body col">
+  const km = noticeKindMeta(n.kind);
+  openModal(`<div class="modal-sheet half-notice">
+    <div class="sheet-handle"></div>
+    <div class="modal-hdr"><b>${km.hdr}</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+    <div class="modal-body col" style="gap:12px">
+      <div class="between"><span class="badge" style="background:${km.col}26;color:${km.col};border:1px solid ${km.border}">${km.tag}</span><span class="muted">${esc(n.createdAt)}</span></div>
       <div class="h2">${esc(n.title)}</div>
-      <div>${esc(n.body || n.reason)}</div>
-      <div class="muted">От: ${esc(n.issuer)} • ${esc(n.createdAt)}</div>
+      <div class="gcard" style="line-height:1.5;white-space:pre-wrap;border-color:${km.border}">${esc(n.body || n.reason)}</div>
+      <div class="muted">От: <b>${esc(n.issuer || 'Администратор')}</b></div>
     </div>
     <div style="padding:12px 16px"><button class="btn btn-cyan" style="width:100%" id="ackNoticesBtn">Понятно (${notices.length})</button></div>
-  </div>`, false);
+  </div>`);
   document.getElementById('ackNoticesBtn').onclick = async ()=>{
     closeModal();
     S.unseenNoticeCount = 0;
@@ -10651,21 +10912,45 @@ function showNoticesIfAny(notices){
     render();
   };
 }
+function openNotificationDetailSheet(nid){
+  const n = (S.noticesCache || []).find(x=>x.id === nid);
+  if (!n) return;
+  const km = noticeKindMeta(n.kind);
+  openModal(`<div class="modal-sheet half-notice">
+    <div class="sheet-handle"></div>
+    <div class="modal-hdr"><b>${km.hdr}</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+    <div class="modal-body col" style="gap:12px">
+      <div class="between"><span class="badge" style="background:${km.col}26;color:${km.col};border:1px solid ${km.border}">${km.tag}</span><span class="muted">${esc(n.createdAt)}</span></div>
+      <div class="h1" style="font-size:18px;line-height:1.3">${esc(n.title)}</div>
+      <div class="gcard" style="line-height:1.55;white-space:pre-wrap;border-color:${km.border}">${esc(n.body || n.reason || 'Без текста')}</div>
+      <div class="muted">Отправитель: <b>${esc(n.issuer || 'Администратор')}</b></div>
+    </div>
+    <div class="row" style="padding:10px 16px 4px;gap:8px">
+      <button class="btn btn-ghost" style="flex:1" onclick="openUserNotificationsModal()">← Все уведомления</button>
+      <button class="btn btn-cyan" style="flex:1" onclick="closeModal()">Понятно</button>
+    </div>
+  </div>`);
+}
 async function openUserNotificationsModal(){
   try{
     const r = await api('/api/notices');
     const items = r.notices || [];
+    S.noticesCache = items;
     S.unseenNoticeCount = 0;
     api('/api/notices/ack', { method:'POST', body:JSON.stringify({ all:true }) }).catch(()=>{});
     openModal(`<div class="modal-sheet">
       <div class="sheet-handle"></div>
       <div class="modal-hdr"><b>🔔 Уведомления</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
-      <div class="modal-body col">
-        ${items.length ? items.map(n=>`<div class="gcard col" style="gap:4px;border-color:${n.kind==='WARNING'?'rgba(239,68,68,.5)':'rgba(34,211,238,.35)'}">
-          <div class="between"><b>${n.kind==='WARNING'?'⚠️ Предупреждение':'📩 От администрации'}: ${esc(n.title)}</b><span class="muted">${esc(n.createdAt)}</span></div>
-          <div>${esc(n.body || n.reason)}</div>
-          <div class="muted">От: ${esc(n.issuer || 'Администратор')}</div>
-        </div>`).join('') : '<div class="gcard" style="text-align:center;padding:26px"><div class="muted">Уведомлений пока нет</div></div>'}
+      <div class="modal-body col" style="gap:8px">
+        ${items.length ? items.map(n=>{
+          const km = noticeKindMeta(n.kind);
+          return `<div class="gcard pressable col" style="gap:5px;cursor:pointer;border-color:${km.border}" onclick="openNotificationDetailSheet(${n.id})">
+            <div class="between"><b style="color:${km.col};font-size:13px">${km.hdr}</b><span class="muted">${esc(n.createdAt)}</span></div>
+            <div style="font-weight:800">${esc(n.title)}</div>
+            <div class="muted" style="display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden">${esc(n.body || n.reason)}</div>
+            <div class="between" style="margin-top:2px"><span class="muted">От: ${esc(n.issuer || 'Администратор')}</span><span style="color:var(--cyan);font-size:11.5px;font-weight:700">Открыть →</span></div>
+          </div>`;
+        }).join('') : '<div class="gcard" style="text-align:center;padding:26px"><div class="muted">Уведомлений пока нет</div></div>'}
       </div>
     </div>`);
   }catch(e){ toast(e.message,'err'); }
@@ -10835,21 +11120,14 @@ function renderRusParseHtml(raw){
   </div>`;
 }
 
-function formatInlineMarkdownAndMath(text){
-  const mathTokens = [];
-  let s = String(text || '');
-  s = s.replace(/\$\$([\s\S]+?)\$\$/g, (_, m)=>{ const idx=mathTokens.length; mathTokens.push({tex:m, disp:true}); return `@@MATH${idx}@@`; });
-  s = s.replace(/\\\[([\s\S]+?)\\\]/g, (_, m)=>{ const idx=mathTokens.length; mathTokens.push({tex:m, disp:true}); return `@@MATH${idx}@@`; });
-  s = s.replace(/(?<!\\)\$([^$\n]+?)\$/g, (_, m)=>{ const idx=mathTokens.length; mathTokens.push({tex:m, disp:false}); return `@@MATH${idx}@@`; });
-  s = s.replace(/\\\((.+?)\\\)/g, (_, m)=>{ const idx=mathTokens.length; mathTokens.push({tex:m, disp:false}); return `@@MATH${idx}@@`; });
-
-  let h = esc(s);
-  h = h.replace(/^###\s+(.+)$/gm, '<div style="font-size:15px;font-weight:800;color:#22D3EE;margin:10px 0 4px">$1</div>');
-  h = h.replace(/^##\s+(.+)$/gm, '<div style="font-size:16px;font-weight:800;color:#38BDF8;margin:12px 0 4px">$1</div>');
-  h = h.replace(/\*\*(.+?)\*\*/g, '<b>$1</b>');
-  h = h.replace(/`([^`]+)`/g, '<code style="background:rgba(34,211,238,.12);padding:1px 5px;border-radius:5px;font-family:monospace">$1</code>');
-  h = h.replace(/\n/g, '<br/>');
-
+function _applyInlineMdAndRestore(rawLine, mathTokens, codeTokens){
+  let h = esc(rawLine);
+  h = h.replace(/\*\*([\s\S]+?)\*\*/g, '<b>$1</b>');
+  h = h.replace(/`([^`]+)`/g, '<code style="background:rgba(34,211,238,.13);padding:1px 5px;border-radius:5px;font-family:monospace">$1</code>');
+  h = h.replace(/@@ICODE(\d+)@@/g, (_, idxStr)=>{
+    const c = (codeTokens && codeTokens[Number(idxStr)]) || '';
+    return `<code style="background:rgba(34,211,238,.13);padding:1px 5px;border-radius:5px;font-family:monospace">${esc(c)}</code>`;
+  });
   h = h.replace(/@@MATH(\d+)@@/g, (_, idxStr)=>{
     const item = mathTokens[Number(idxStr)];
     if (!item) return '';
@@ -10859,9 +11137,132 @@ function formatInlineMarkdownAndMath(text){
         return item.disp ? `<div style="max-width:100%;overflow-x:auto">${rendered}</div>` : rendered;
       }catch(_){}
     }
-    return item.disp ? `<div style="margin:6px 0;padding:8px;border-radius:10px;background:#09101D;font-family:monospace;color:#38BDF8;text-align:center;overflow-x:auto">${esc(item.tex)}</div>` : `<code style="color:#38BDF8">${esc(item.tex)}</code>`;
+    return item.disp
+      ? `<div style="font-family:monospace;font-weight:700;overflow-x:auto">${esc(item.tex)}</div>`
+      : `<code style="color:#38BDF8">${esc(item.tex)}</code>`;
   });
   return h;
+}
+
+function formatInlineMarkdownAndMath(text, opts={}){
+  const useCards = opts.richCards !== false;
+  const mathTokens = [];
+  const codeTokens = [];
+  const fencedTokens = [];
+  let s = String(text || '').replace(/\r\n/g, '\n');
+
+  s = s.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, body)=>{
+    const idx = fencedTokens.length;
+    fencedTokens.push({ lang: (lang||'').trim(), body });
+    return `\n@@FENCE${idx}@@\n`;
+  });
+  s = s.replace(/\$\$([\s\S]+?)\$\$/g, (_, m)=>{ const idx=mathTokens.length; mathTokens.push({tex:m, disp:true}); return `@@MATH${idx}@@`; });
+  s = s.replace(/\\\[([\s\S]+?)\\\]/g, (_, m)=>{ const idx=mathTokens.length; mathTokens.push({tex:m, disp:true}); return `@@MATH${idx}@@`; });
+  s = s.replace(/(?<!\\)\$([^$\n]+?)\$/g, (_, m)=>{ const idx=mathTokens.length; mathTokens.push({tex:m, disp:false}); return `@@MATH${idx}@@`; });
+  s = s.replace(/\\\((.+?)\\\)/g, (_, m)=>{ const idx=mathTokens.length; mathTokens.push({tex:m, disp:false}); return `@@MATH${idx}@@`; });
+  s = s.replace(/`([^`\n]+)`/g, (_, c)=>{ const idx=codeTokens.length; codeTokens.push(c); return `@@ICODE${idx}@@`; });
+
+  if (!useCards){
+    let plain = _applyInlineMdAndRestore(s, mathTokens, codeTokens)
+      .replace(/^###\s+(.+)$/gm, '<div style="font-size:15px;font-weight:800;color:#22D3EE;margin:8px 0 4px">$1</div>')
+      .replace(/^##\s+(.+)$/gm, '<div style="font-size:16px;font-weight:800;color:#38BDF8;margin:10px 0 4px">$1</div>')
+      .replace(/\n/g, '<br/>');
+    plain = plain.replace(/@@FENCE(\d+)@@/g, (_, i)=>{
+      const f = fencedTokens[Number(i)];
+      return f ? `<div class="ai-card-code">${esc(f.body)}</div>` : '';
+    });
+    return plain;
+  }
+
+  const lines = s.split('\n');
+  const htmlParts = [];
+  let paraBuf = [];
+  const flushPara = ()=>{
+    if (!paraBuf.length) return;
+    const joined = paraBuf.join('\n').trim();
+    paraBuf = [];
+    if (!joined) return;
+    const low = joined.replace(/\*\*/g, '').trim().toLowerCase();
+    const isAnswer = /^(ответ|итоговый ответ|краткий ответ|вывод)\s*[:—-]/i.test(low);
+    const rendered = _applyInlineMdAndRestore(joined, mathTokens, codeTokens).replace(/\n/g, '<br/>');
+    htmlParts.push(`<div class="${isAnswer ? 'ai-card-ans' : 'ai-card-sec'}">${rendered}</div>`);
+  };
+
+  let idxLine = 0;
+  while (idxLine < lines.length){
+    const rawLn = lines[idxLine];
+    const trimmed = rawLn.trim();
+    if (!trimmed){
+      flushPara();
+      idxLine++;
+      continue;
+    }
+    const fenceM = trimmed.match(/^@@FENCE(\d+)@@$/);
+    if (fenceM){
+      flushPara();
+      const f = fencedTokens[Number(fenceM[1])];
+      if (f){
+        const lbl = f.lang ? `<div style="font-size:10.5px;color:#22D3EE;font-weight:800;margin-bottom:4px">${esc(f.lang.toUpperCase())}</div>` : '';
+        htmlParts.push(`<div class="ai-card-code">${lbl}<pre style="margin:0;white-space:pre-wrap;word-break:break-word">${esc(f.body)}</pre></div>`);
+      }
+      idxLine++;
+      continue;
+    }
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)){
+      flushPara();
+      htmlParts.push('<hr class="ai-card-hr"/>');
+      idxLine++;
+      continue;
+    }
+    const hdrM = trimmed.match(/^(#{1,3})\s+(.+)$/);
+    if (hdrM){
+      flushPara();
+      const lvl = hdrM[1].length;
+      htmlParts.push(`<div class="ai-card-hdr ${lvl<=2?'lvl1':''}">${_applyInlineMdAndRestore(hdrM[2], mathTokens, codeTokens)}</div>`);
+      idxLine++;
+      continue;
+    }
+    const dispMathM = trimmed.match(/^@@MATH(\d+)@@$/);
+    if (dispMathM && mathTokens[Number(dispMathM[1])] && mathTokens[Number(dispMathM[1])].disp){
+      flushPara();
+      htmlParts.push(`<div class="ai-card-math">${_applyInlineMdAndRestore(trimmed, mathTokens, codeTokens)}</div>`);
+      idxLine++;
+      continue;
+    }
+    if (trimmed.startsWith('|') && trimmed.includes('|', 1)){
+      flushPara();
+      const tblLines = [];
+      while (idxLine < lines.length && lines[idxLine].trim().startsWith('|')){
+        tblLines.push(lines[idxLine].trim());
+        idxLine++;
+      }
+      const parsedRows = tblLines
+        .filter(ln => !/^\|?[\s:|-]+\|?$/.test(ln))
+        .map(ln => ln.replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim()));
+      if (parsedRows.length){
+        const head = parsedRows[0];
+        const body = parsedRows.slice(1);
+        htmlParts.push(`<div class="ai-card-tbl"><table><thead><tr>${head.map(c=>`<th>${_applyInlineMdAndRestore(c, mathTokens, codeTokens)}</th>`).join('')}</tr></thead>${body.length?`<tbody>${body.map(r=>`<tr>${r.map(c=>`<td>${_applyInlineMdAndRestore(c, mathTokens, codeTokens)}</td>`).join('')}</tr>`).join('')}</tbody>`:''}</table></div>`);
+      }
+      continue;
+    }
+    const listM = trimmed.match(/^(\d+[.)]|[-•*])\s+(.+)$/);
+    if (listM){
+      flushPara();
+      const bulletRaw = listM[1];
+      const itemBody = listM[2];
+      const lowItem = itemBody.replace(/\*\*/g, '').trim().toLowerCase();
+      const isAnsItem = /^(ответ|итоговый ответ|краткий ответ)\s*[:—-]/i.test(lowItem);
+      const dispBullet = bulletRaw === '-' || bulletRaw === '*' ? '•' : bulletRaw;
+      htmlParts.push(`<div class="${isAnsItem ? 'ai-card-ans' : 'ai-card-step'}"><span class="ai-step-num">${esc(dispBullet)}</span><div class="ai-step-body">${_applyInlineMdAndRestore(itemBody, mathTokens, codeTokens)}</div></div>`);
+      idxLine++;
+      continue;
+    }
+    paraBuf.push(rawLn);
+    idxLine++;
+  }
+  flushPara();
+  return htmlParts.length ? `<div class="ai-rich-wrap">${htmlParts.join('')}</div>` : '';
 }
 
 const _plotCache = new Map();
@@ -11311,7 +11712,12 @@ function renderAuthGate(){
           `:''}
           <button class="btn btn-cyan" id="aSubmitBtn">${isReg?'Создать аккаунт':'Войти в GDZgo'}</button>
           ${tgAuthOff ? `
-            <div class="gcard muted" style="text-align:center;font-size:12px;border-color:rgba(255,107,107,.35)">🔐 Вход и регистрация через Telegram для Mini App / Web временно отключены администратором.</div>
+            ${!isReg ? `
+              ${pinnedHint ? `<button class="btn is-unavail" disabled>⚡ Войти в @${esc(pinnedHint.login)} без пароля • ⛔ Временно недоступно</button>` : ''}
+              <button class="btn is-unavail" disabled>🔑 Войти без пароля через Telegram • ⛔ Временно недоступно</button>
+            ` : ''}
+            <button class="btn is-unavail" disabled>🔐 ${isReg?'Регистрация':'Вход / Регистрация'} через Telegram • ⛔ Временно недоступно</button>
+            <div class="muted" style="text-align:center;font-size:11.5px;color:#FCA5A5">⛔ Вход и регистрация через Telegram временно недоступны (отключено администратором)</div>
           ` : (!isReg ? `
             ${pinnedHint ? `<button class="btn btn-ghost" id="aTgPinnedHintBtn" style="border-color:rgba(34,211,238,.55);color:var(--cyan)">⚡ Войти в @${esc(pinnedHint.login)} без пароля</button>` : ''}
             <button class="btn btn-ghost" id="aTgPinnedByLoginBtn">🔑 Войти без пароля через Telegram</button>
@@ -11507,7 +11913,8 @@ async function setCatFilter(k, v){
 }
 
 function fmtGramNum(g){ const n=Number(g||0); if(!isFinite(n)||n<=0) return '0'; return Number(n.toFixed(4)).toString(); }
-function openPremiumStoreModal(){
+function openPremiumStoreModal(){ openShopPremiumWindow(); }
+function openShopPremiumWindow(){
   const u = S.user, st = S.settings || {};
   const disc = Number(st.premiumDiscountPercent || 0);
   const s10 = st.effective10dStars || st.stars10dPrice || 50;
@@ -11519,35 +11926,100 @@ function openPremiumStoreModal(){
   const coinsOff = Boolean(st.payCoinsDisabledTg);
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
-    <div class="modal-hdr"><b>⭐ GDZgo Premium и монеты ${disc>0?`<span class="badge b-gold">-${disc}%</span>`:''}</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+    <div class="modal-hdr"><div class="row" style="gap:7px"><b>⭐ Подписка GDZgo Premium ${disc>0?`<span class="badge b-gold">-${disc}%</span>`:''}</b><button type="button" class="icon-circle" style="width:26px;height:26px;font-size:12.5px;font-weight:900;background:rgba(148,163,184,.24);border-color:rgba(148,163,184,.45);color:#E2E8F0;flex-shrink:0" title="Что даёт Premium" onclick="openPremiumHelpModal()">?</button></div><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
     <div class="modal-body col" style="gap:12px">
       <div class="gcard col" style="border-color:rgba(255,193,7,.45);gap:8px">
         <div class="between"><b>Статус подписки</b><span class="badge ${u.isPremium?'b-prem':''}">${u.isPremium?'⭐ Активен':'Базовый'}</span></div>
         <div class="muted">• Доступ ко всем закрытым материалам и ответам<br/>• Ежедневный бонус +3 монеты 🪙<br/>• Расширенные возможности в ИИ и чатах</div>
       </div>
-      ${!starsOff ? `<div class="gcard col" style="gap:8px;border-color:rgba(34,211,238,.45)">
-        <b>⭐ Оплата Telegram Stars (моментально)</b>
+      <div class="gcard col" style="gap:8px;border-color:${starsOff?'var(--border)':'rgba(34,211,238,.45)'}">
+        <div class="between"><b>⭐ Оплата Telegram Stars</b>${starsOff?'<span class="badge b-admin">⛔ Временно недоступно</span>':''}</div>
         <div class="row">
-          <button class="btn btn-gold" style="flex:1" onclick="closeModal(true);buyViaStars('PREMIUM_10')">10 дней • ${s10} ⭐</button>
-          <button class="btn btn-gold" style="flex:1" onclick="closeModal(true);buyViaStars('PREMIUM_30')">30 дней • ${s30} ⭐</button>
+          <button class="btn ${starsOff?'is-unavail':'btn-gold'}" style="flex:1" ${starsOff?'disabled':`onclick="closeModal(true);buyViaStars('PREMIUM_10')"`}>10 дней • ${s10} ⭐</button>
+          <button class="btn ${starsOff?'is-unavail':'btn-gold'}" style="flex:1" ${starsOff?'disabled':`onclick="closeModal(true);buyViaStars('PREMIUM_30')"`}>30 дней • ${s30} ⭐</button>
         </div>
-      </div>` : ''}
-      ${!gramOff ? `<div class="gcard col" style="gap:8px;border-color:rgba(56,189,248,.45)">
-        <b>💎 Оплата через GRAM (TON)</b>
+      </div>
+      <div class="gcard col" style="gap:8px;border-color:${gramOff?'var(--border)':'rgba(56,189,248,.45)'}">
+        <div class="between"><b>💎 Оплата через GRAM (TON)</b>${gramOff?'<span class="badge b-admin">⛔ Временно недоступно</span>':''}</div>
         <div class="row">
-          <button class="btn btn-cyan" style="flex:1" onclick="openGramPaymentModal('PREMIUM',10,0,0,0)">10д • ${fmtGramNum(g10)} GRAM</button>
-          <button class="btn btn-cyan" style="flex:1" onclick="openGramPaymentModal('PREMIUM',30,0,0,0)">30д • ${fmtGramNum(g30)} GRAM</button>
+          <button class="btn ${gramOff?'is-unavail':'btn-cyan'}" style="flex:1" ${gramOff?'disabled':`onclick="openGramPaymentModal('PREMIUM',10,0,0,0)"`}>10д • ${fmtGramNum(g10)} GRAM</button>
+          <button class="btn ${gramOff?'is-unavail':'btn-cyan'}" style="flex:1" ${gramOff?'disabled':`onclick="openGramPaymentModal('PREMIUM',30,0,0,0)"`}>30д • ${fmtGramNum(g30)} GRAM</button>
         </div>
-      </div>` : ''}
-      ${!coinsOff ? `<div class="gcard col" style="gap:8px">
-        <b>🪙 Активация за монеты (баланс: ${u.coins} 🪙)</b>
+      </div>
+      <div class="gcard col" style="gap:8px">
+        <div class="between"><b>🪙 Активация за монеты (${u.coins} 🪙)</b>${coinsOff?'<span class="badge b-admin">⛔ Временно недоступно</span>':''}</div>
         <div class="row">
-          <button class="btn btn-ghost" style="flex:1" onclick="buyPremCoins(10)">10 дней • 100 🪙</button>
-          <button class="btn btn-ghost" style="flex:1" onclick="buyPremCoins(30)">30 дней • 190 🪙</button>
+          <button class="btn ${coinsOff?'is-unavail':'btn-ghost'}" style="flex:1" ${coinsOff?'disabled':`onclick="buyPremCoins(10)"`}>10 дней • 100 🪙</button>
+          <button class="btn ${coinsOff?'is-unavail':'btn-ghost'}" style="flex:1" ${coinsOff?'disabled':`onclick="buyPremCoins(30)"`}>30 дней • 190 🪙</button>
         </div>
-      </div>` : ''}
-      ${(starsOff && gramOff && coinsOff) ? `<div class="gcard muted" style="text-align:center">⛔ Все способы оплаты в Telegram сейчас отключены администратором.</div>` : ''}
-      <button class="btn btn-cyan" onclick="closeModal(true);S.tab='settings';S.settingsTab='shop';render()">Открыть весь магазин и фоны →</button>
+      </div>
+    </div>
+  </div>`);
+}
+function openShopCoinsWindow(){
+  const u = S.user, st = S.settings || {};
+  const starsOff = Boolean(st.payStarsDisabledTg);
+  const gramOff = Boolean(st.payGramDisabledTg);
+  openModal(`<div class="modal-sheet">
+    <div class="sheet-handle"></div>
+    <div class="modal-hdr"><b>🪙 Пополнение монет</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+    <div class="modal-body col" style="gap:12px">
+      <div class="gcard between"><b>Текущий баланс</b><span class="badge b-gold" style="font-size:13px">🪙 ${u.coins}</span></div>
+      <div class="gcard col" style="gap:8px">
+        <div class="muted">Быстрый выбор количества монет:</div>
+        <div class="wrap">${[50,100,250,500].map(v=>`<button class="chip" onclick="document.getElementById('shopCoinsQty').value='${v}'">${v} 🪙</button>`).join('')}</div>
+        <input id="shopCoinsQty" type="number" min="10" class="inp" value="100" placeholder="Количество монет"/>
+      </div>
+      <div class="gcard col" style="gap:8px;border-color:${starsOff?'var(--border)':'rgba(255,193,7,.45)'}">
+        <div class="between"><b>⭐ Купить за Telegram Stars</b>${starsOff?'<span class="badge b-admin">⛔ Временно недоступно</span>':''}</div>
+        <button class="btn ${starsOff?'is-unavail':'btn-gold'}" ${starsOff?'disabled':`onclick="buyViaStars('COINS',Number(document.getElementById('shopCoinsQty').value||100))"`}>${starsOff?'⛔ Оплата Stars временно недоступна':'⭐ Оплатить через Telegram Stars'}</button>
+      </div>
+      <div class="gcard col" style="gap:8px;border-color:${gramOff?'var(--border)':'rgba(34,211,238,.45)'}">
+        <div class="between"><b>💎 Купить за GRAM (TON)</b>${gramOff?'<span class="badge b-admin">⛔ Временно недоступно</span>':''}</div>
+        <button class="btn ${gramOff?'is-unavail':'btn-cyan'}" ${gramOff?'disabled':`onclick="openGramPaymentModal('COINS',0,Number(document.getElementById('shopCoinsQty').value||100),0,0)"`}>${gramOff?'⛔ Оплата GRAM временно недоступна':'💎 Оплатить через GRAM'}</button>
+      </div>
+    </div>
+  </div>`);
+}
+function openShopBackgroundsWindow(){
+  const u = S.user, storeBgs = S.shopBgs || [];
+  openModal(`<div class="modal-sheet">
+    <div class="sheet-handle"></div>
+    <div class="modal-hdr"><b>🎨 Магазин фонов (${storeBgs.length})</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+    <div class="modal-body col" style="gap:10px">
+      ${storeBgs.length ? `<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+        ${storeBgs.map(b=>`<div class="gcard pressable col" style="padding:8px;gap:6px;cursor:pointer;border-color:${u.activeBgId===b.id?'var(--cyan)':'var(--border)'}" onclick="openShopSingleBgWindow(${b.id})">
+          <img src="${blobUrl(b.url)}" style="width:100%;height:92px;object-fit:cover;border-radius:11px"/>
+          <b style="font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(b.title)}</b>
+          <div class="muted">${b.isOwned?(u.activeBgId===b.id?'✓ Активен':'✅ Куплен'):`от ${b.priceCoins>0?b.priceCoins+' 🪙':(b.priceStars+' ⭐')}`}</div>
+        </div>`).join('')}
+      </div>` : `<div class="gcard muted" style="text-align:center;padding:24px">Фонов в магазине пока нет</div>`}
+    </div>
+  </div>`);
+}
+function openShopSingleBgWindow(bgId){
+  const u = S.user, st = S.settings || {};
+  const b = (S.shopBgs||[]).find(x=>x.id===bgId);
+  if (!b) return;
+  const rateGram = st.gramRubRate || 350;
+  const bgGram = b.priceRub>0 ? Math.max(0.0001, (b.priceRub*(100-Math.min(99,Math.max(0,b.discountPct||0)))/100)/rateGram) : 0;
+  const coinsOff = Boolean(st.payCoinsDisabledTg), starsOff = Boolean(st.payStarsDisabledTg), gramOff = Boolean(st.payGramDisabledTg);
+  openModal(`<div class="modal-sheet">
+    <div class="sheet-handle"></div>
+    <div class="modal-hdr">
+      <div class="row"><button class="btn btn-ghost btn-sm" onclick="openShopBackgroundsWindow()">←</button><b>🎨 ${esc(b.title)}</b></div>
+      <button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button>
+    </div>
+    <div class="modal-body col" style="gap:10px">
+      <img src="${blobUrl(b.url)}" style="width:100%;max-height:220px;object-fit:cover;border-radius:16px;cursor:pointer" onclick="openBgLightbox(${b.id})"/>
+      <div class="between"><b>${esc(b.title)}</b><span class="badge">${esc(b.kind||'STATIC')}</span></div>
+      ${b.isOwned ? `<button class="btn btn-emerald" onclick="equipBg(${b.id});closeModal()">${u.activeBgId===b.id?'✓ Уже активен':'Надеть этот фон'}</button>` : `
+        <div class="col" style="gap:8px">
+          ${b.priceCoins>0 ? `<button class="btn ${coinsOff?'is-unavail':'btn-cyan'}" ${coinsOff?'disabled':`onclick="buyBgCoins(${b.id})"`}>🪙 ${b.priceCoins} монет ${coinsOff?'• ⛔ Временно недоступно':''}</button>`:''}
+          ${b.priceStars>0 ? `<button class="btn ${starsOff?'is-unavail':'btn-gold'}" ${starsOff?'disabled':`onclick="buyViaStars('BACKGROUND',0,${b.id})"`}>⭐ ${b.priceStars} Stars ${starsOff?'• ⛔ Временно недоступно':''}</button>`:''}
+          ${b.priceRub>0 ? `<button class="btn ${gramOff?'is-unavail':'btn-ghost'}" ${gramOff?'disabled':`onclick="openGramPaymentModal('BACKGROUND',0,0,${b.id},0)"`}>💎 ${fmtGramNum(bgGram)} GRAM ${gramOff?'• ⛔ Временно недоступно':''}</button>`:''}
+        </div>
+      `}
     </div>
   </div>`);
 }
@@ -11743,8 +12215,8 @@ async function openMaterialDetail(matId){
         <div style="font-size:40px">⭐🔒</div>
         <div class="h2">${esc(m.title)}</div>
         <div class="muted">${esc(m.subject)} • ${esc(m.workType)}</div>
-        <div class="gcard" style="font-size:13px">Этот материал относится к GDZgo Premium. ${coinsOff ? 'Оформите подписку Premium для доступа.' : `Вы можете открыть его навсегда за <b>1 монету 🪙</b> (у вас: ${S.user.coins} 🪙) или оформить подписку Premium.`}</div>
-        ${!coinsOff ? `<button class="btn btn-gold" onclick="unlockMaterialByCoin(${m.id})">🪙 Открыть этот материал за 1 монету</button>` : `<div class="muted" style="font-size:12px">Оплата монетами сейчас отключена администратором</div>`}
+        <div class="gcard" style="font-size:13px">Этот материал относится к GDZgo Premium. Вы можете открыть его навсегда за <b>1 монету 🪙</b> (у вас: ${S.user.coins} 🪙) или оформить подписку Premium.</div>
+        <button class="btn ${coinsOff?'is-unavail':'btn-gold'}" ${coinsOff?'disabled':`onclick="unlockMaterialByCoin(${m.id})"`}>🪙 Открыть за 1 монету ${coinsOff?'• ⛔ Временно недоступно':''}</button>
         <button class="btn btn-cyan" onclick="closeModal(true);openPremiumStoreModal()">⭐ Оформить GDZgo Premium</button>
       </div>
     </div>`, false);
@@ -11764,10 +12236,10 @@ async function openMaterialDetail(matId){
       <button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button>
     </div>
     <div class="modal-body col" style="gap:12px">
-      ${m.description?`<div class="col"><b style="color:var(--cyan)">📘 Задание / Описание</b><div class="gcard">${formatInlineMarkdownAndMath(m.description)}</div></div>`:''}
+      ${m.description?`<div class="col"><b style="color:var(--cyan)">📘 Задание / Описание</b><div class="gcard" style="position:relative;overflow:hidden"><div style="position:relative;z-index:1">${formatInlineMarkdownAndMath(m.description)}</div>${renderWatermarkHtml()}</div></div>`:''}
       ${m.hasLessonBlob?`<div class="col"><b style="color:var(--cyan)">📄 Материал урока</b><div id="lessonBlobBox"></div></div>`:''}
       ${(m.answerDescription || m.hasAnswerBlob)?`<div class="col" style="margin-top:4px"><b style="color:var(--emerald)">✅ Ответы и решение</b>
-        ${m.answerDescription?`<div class="gcard">${formatInlineMarkdownAndMath(m.answerDescription)}</div>`:''}
+        ${m.answerDescription?`<div class="gcard" style="position:relative;overflow:hidden"><div style="position:relative;z-index:1">${formatInlineMarkdownAndMath(m.answerDescription)}</div>${renderWatermarkHtml()}</div>`:''}
         ${m.hasAnswerBlob?`<div id="answerBlobBox"></div>`:''}
       </div>`:''}
       <div class="wrap" style="padding-top:6px">
@@ -11810,7 +12282,7 @@ function openMaterialForm(matId){
       </div>
       <div class="row">
         <input id="mfDate" class="inp" placeholder="Дата (ДД.ММ.ГГГГ)" value="${esc(m?.dateFor||'')}"/>
-        <label class="row" style="white-space:nowrap"><input type="checkbox" id="mfPrem" ${m?.isPremium?'checked':''}/> <span>⭐ Premium</span></label>
+        <label class="row" style="white-space:nowrap;gap:8px">${renderToggleHtml('id="mfPrem"', m?.isPremium)} <span>⭐ Premium</span></label>
       </div>
       <textarea id="mfDesc" class="txtarea" rows="3" placeholder="Описание / условие">${esc(m?.description||'')}</textarea>
       <div class="row"><label class="btn btn-ghost btn-sm" style="flex:1">📎 Файл урока (Фото/PDF)<input type="file" accept="image/*,.pdf" id="mfFile1" hidden/></label><span id="mfF1Lbl" class="muted" style="max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(lessonName||'Не выбран')}</span></div>
@@ -12008,9 +12480,11 @@ function toggleAiRetryPop(ev, idx){
   const rect = ev.currentTarget.getBoundingClientRect();
   const pop = document.createElement('div');
   pop.id = 'aiRetryPop';
-  pop.className = 'menu-pop';
+  pop.className = 'menu-pop compact';
   pop.setAttribute('data-idx', String(idx));
   pop.style.position = 'fixed';
+  pop.style.right = 'auto';
+  pop.style.bottom = 'auto';
   pop.style.zIndex = '220';
   pop.innerHTML = `<button class="menu-item" onclick="closeAiRetryPop();retryAiMsg(${idx})">🔄 Повторить ответ</button>`;
   document.body.appendChild(pop);
@@ -12100,10 +12574,12 @@ async function openChatRoom(roomId){
 }
 function renderChatsScreen(container){
   if (S.activeRoom) return renderChatRoomScreen(container);
+  const chatsNotifOn = S.user?.notifyChatsTg !== false;
   container.innerHTML = `<div class="screen-scroll screen-anim col" style="gap:10px">
     <div class="between">
       <div class="h1">💬 Чаты</div>
-      <div class="row">
+      <div class="row" style="gap:6px">
+        <button class="icon-circle" style="width:36px;height:36px;font-size:15px" title="Уведомления о сообщениях в Telegram" onclick="toggleChatNotifPref()">${chatsNotifOn?'🔔':'🔕'}</button>
         <button class="btn btn-ghost btn-sm" onclick="openNewDmModal()">＋ ЛС</button>
         <button class="btn btn-cyan btn-sm" onclick="openNewGroupModal()">👥 Группа</button>
       </div>
@@ -12185,8 +12661,10 @@ function renderChatRoomScreen(container){
     const rect = rab.getBoundingClientRect();
     const pop = document.createElement('div');
     pop.id = 'roomAttachPop';
-    pop.className = 'menu-pop';
+    pop.className = 'menu-pop compact';
     pop.style.position = 'fixed';
+    pop.style.right = 'auto';
+    pop.style.bottom = 'auto';
     pop.style.zIndex = '220';
     pop.innerHTML = `
       <button class="menu-item" onclick="closeRoomAttachPop();document.getElementById('chatPhotoInp')?.click()">📷 Фото</button>
@@ -12291,7 +12769,7 @@ function renderChatMsgHtml(m){
       bodyHtml = `<div class="col" style="text-align:center;padding:8px">
         <div style="font-size:28px">🔒📷</div>
         <b>Платное фото • ${m.coinPrice} 🪙</b>
-        ${!coinsOff ? `<button class="btn btn-gold btn-sm" onclick="event.stopPropagation();unlockMsg(${m.id})">Открыть за ${m.coinPrice} монет</button>` : `<div class="muted" style="font-size:11.5px">Оплата монетами отключена</div>`}
+        <button class="btn ${coinsOff?'is-unavail':'btn-gold'} btn-sm" ${coinsOff?'disabled':`onclick="event.stopPropagation();unlockMsg(${m.id})"`}>${coinsOff?'⛔ Оплата монетами недоступна':`Открыть за ${m.coinPrice} монет`}</button>
       </div>`;
     } else {
       bodyHtml = `<div style="position:relative;overflow:hidden;border-radius:12px;background:#090F1D;min-height:90px">
@@ -12321,13 +12799,12 @@ function renderChatMsgHtml(m){
       <b style="color:${isPaid?'#00E676':'#FFD54F'}">${isPaid?'✅ Оплачено':'⭐ Запрос оплаты'}: ${label}</b>
       <div class="muted">Стоимость: ${pr.coinCost} монет ${isPaid?('• Оплатил: '+esc(pr.paidByName)):''}</div>
       ${!isPaid && !isMe ? `
-        ${!coinsOff ? `<button class="btn btn-gold btn-sm" onclick="event.stopPropagation();payChatRequest(${pr.id})">🪙 Монетами за ${esc(pr.requesterName)} (+15 🪙)</button>` : ''}
-        ${!gramOff ? `<button class="btn btn-cyan btn-sm" onclick="event.stopPropagation();openGramPaymentModal('${pr.itemKind==='COINS'?'COINS':'PREMIUM'}',${pr.planDays||30},${pr.coinsAmount||0},0,${pr.id})">💎 Оплатить через GRAM (+15 🪙)</button>` : ''}
-        ${(coinsOff && gramOff) ? `<div class="muted" style="font-size:11.5px">Способы оплаты в Telegram отключены</div>` : ''}
+        <button class="btn ${coinsOff?'is-unavail':'btn-gold'} btn-sm" ${coinsOff?'disabled':`onclick="event.stopPropagation();payChatRequest(${pr.id})"`}>🪙 Монетами за ${esc(pr.requesterName)} (+15 🪙) ${coinsOff?'• ⛔ Недоступно':''}</button>
+        <button class="btn ${gramOff?'is-unavail':'btn-cyan'} btn-sm" ${gramOff?'disabled':`onclick="event.stopPropagation();openGramPaymentModal('${pr.itemKind==='COINS'?'COINS':'PREMIUM'}',${pr.planDays||30},${pr.coinsAmount||0},0,${pr.id})"`}>💎 Оплатить через GRAM (+15 🪙) ${gramOff?'• ⛔ Недоступно':''}</button>
       ` : ''}
     </div>`;
   } else {
-    bodyHtml = `<div>${formatInlineMarkdownAndMath(m.text)}</div>`;
+    bodyHtml = `<div>${formatInlineMarkdownAndMath(m.text, { richCards:false })}</div>`;
   }
 
   const reactsHtml = (m.reactions||[]).length ? `<div class="react-row">${m.reactions.map(r=>`<button class="react-pill ${r.me?'me':''}" onclick="toggleReaction(${m.id},'${r.emoji}')">${r.emoji} ${r.count}</button>`).join('')}</div>` : '';
@@ -12528,7 +13005,7 @@ function searchNewGroupUsers(q){
       const r = await api('/api/chats/users-search?q=' + encodeURIComponent(clean));
       const list = r.users || [];
       window._ngLastResults = list;
-      if (box) box.innerHTML = list.length ? list.map(u=>`<label class="gcard row" style="cursor:pointer"><input type="checkbox" ${_ngSelected.has(u.id)?'checked':''} onchange="if(this.checked){const uu=(window._ngLastResults||[]).find(x=>x.id===${u.id});if(uu)_ngSelected.set(${u.id},uu);}else{_ngSelected.delete(${u.id});}_renderNgSelected()"/> ${renderAvatarHtml(u,32,false,false)} <span>${esc(u.fullName)} (@${esc(u.login)})</span></label>`).join('') : `<div class="muted" style="text-align:center;padding:12px">Никого не найдено</div>`;
+      if (box) box.innerHTML = list.length ? list.map(u=>`<label class="gcard between" style="cursor:pointer"><div class="row">${renderAvatarHtml(u,32,false,false)} <span>${esc(u.fullName)} (@${esc(u.login)})</span></div>${renderToggleHtml(`onchange="if(this.checked){const uu=(window._ngLastResults||[]).find(x=>x.id===${u.id});if(uu)_ngSelected.set(${u.id},uu);}else{_ngSelected.delete(${u.id});}_renderNgSelected()"`, _ngSelected.has(u.id))}</label>`).join('') : `<div class="muted" style="text-align:center;padding:12px">Никого не найдено</div>`;
     }catch(e){ toast(e.message,'err'); }
   }, 240);
 }
@@ -12586,15 +13063,15 @@ function openGroupManageModal(){
       ${isAdm?`
         <div class="gcard col" style="gap:7px">
           <b>🛡️ Разрешения участников</b>
-          <label class="between"><span>Менять название и фото</span><input type="checkbox" ${st.allowMembersChangeInfo?'checked':''} onchange="saveGroupSettings({allowMembersChangeInfo:this.checked})"/></label>
-          <label class="between"><span>Приглашать новых</span><input type="checkbox" ${st.allowMembersInviteUsers!==false?'checked':''} onchange="saveGroupSettings({allowMembersInviteUsers:this.checked})"/></label>
-          <label class="between"><span>Закреплять сообщения</span><input type="checkbox" ${st.allowMembersPin?'checked':''} onchange="saveGroupSettings({allowMembersPin:this.checked})"/></label>
+          <label class="between"><span>Менять название и фото</span>${renderToggleHtml(`onchange="saveGroupSettings({allowMembersChangeInfo:this.checked})"`, st.allowMembersChangeInfo)}</label>
+          <label class="between"><span>Приглашать новых</span>${renderToggleHtml(`onchange="saveGroupSettings({allowMembersInviteUsers:this.checked})"`, st.allowMembersInviteUsers!==false)}</label>
+          <label class="between"><span>Закреплять сообщения</span>${renderToggleHtml(`onchange="saveGroupSettings({allowMembersPin:this.checked})"`, st.allowMembersPin)}</label>
           <div class="between"><span>Медленный режим:</span>
             <select class="sel" style="width:auto;padding:6px 10px" onchange="saveGroupSettings({slowModeSec:Number(this.value)})">
               ${[[0,'Выкл'],[5,'5 сек'],[15,'15 сек'],[30,'30 сек'],[60,'1 мин'],[300,'5 мин']].map(([v,lbl])=>`<option value="${v}" ${Number(st.slowModeSec||0)===v?'selected':''}>${lbl}</option>`).join('')}
             </select>
           </div>
-          ${me.isAdmin?`<label class="between"><span>👻 Режим Невидимки (Админ)</span><input type="checkbox" ${myM.isStealth?'checked':''} onchange="api('/api/chats/${r.id}/group/stealth',{method:'POST',body:JSON.stringify({stealth:this.checked})}).then(()=>{toast('Обновлено');openChatRoom(${r.id}).then(openGroupManageModal);})"/></label>`:''}
+          ${me.isAdmin?`<label class="between"><span>👻 Режим Невидимки (Админ)</span>${renderToggleHtml(`onchange="api('/api/chats/${r.id}/group/stealth',{method:'POST',body:JSON.stringify({stealth:this.checked})}).then(()=>{toast('Обновлено');openChatRoom(${r.id}).then(openGroupManageModal);})"`, myM.isStealth)}</label>`:''}
         </div>
       `:''}
 
@@ -12680,11 +13157,11 @@ function openGroupMemberModModal(targetUid){
           <option value="MODERATOR" ${curRole==='MODERATOR'?'selected':''}>Модератор группы</option>
           ${(me.isAdmin || ['CREATOR','OWNER'].includes(String((r.myMember||{}).role||'').toUpperCase()))?`<option value="ADMIN" ${curRole==='ADMIN'||curRole==='OWNER'||curRole==='CREATOR'?'selected':''}>Администратор группы</option>`:''}
         </select>
-        <label class="between"><span>Банить и мутить участников</span><input type="checkbox" class="gmPermChk" data-k="banUsers" ${gp.banUsers?'checked':''}/></label>
-        <label class="between"><span>Удалять сообщения</span><input type="checkbox" class="gmPermChk" data-k="deleteMessages" ${gp.deleteMessages?'checked':''}/></label>
-        <label class="between"><span>Закреплять сообщения</span><input type="checkbox" class="gmPermChk" data-k="pinMessages" ${gp.pinMessages?'checked':''}/></label>
-        <label class="between"><span>Менять оформление и приглашать</span><input type="checkbox" class="gmPermChk" data-k="changeGroupInfo" ${gp.changeGroupInfo?'checked':''}/></label>
-        <label class="between"><span>Назначать модераторов</span><input type="checkbox" class="gmPermChk" data-k="appointModerators" ${gp.appointModerators?'checked':''}/></label>
+        <label class="between"><span>Банить и мутить участников</span>${renderToggleHtml('class="gmPermChk" data-k="banUsers"', gp.banUsers)}</label>
+        <label class="between"><span>Удалять сообщения</span>${renderToggleHtml('class="gmPermChk" data-k="deleteMessages"', gp.deleteMessages)}</label>
+        <label class="between"><span>Закреплять сообщения</span>${renderToggleHtml('class="gmPermChk" data-k="pinMessages"', gp.pinMessages)}</label>
+        <label class="between"><span>Менять оформление и приглашать</span>${renderToggleHtml('class="gmPermChk" data-k="changeGroupInfo"', gp.changeGroupInfo)}</label>
+        <label class="between"><span>Назначать модераторов</span>${renderToggleHtml('class="gmPermChk" data-k="appointModerators"', gp.appointModerators)}</label>
         <button class="btn btn-cyan btn-sm" id="gmSaveRoleBtn">Применить роль и права</button>
       </div>`:''}
     </div>
@@ -12739,7 +13216,7 @@ function searchAddGroupUsers(rid, q){
       const r = await api('/api/chats/users-search?q=' + encodeURIComponent(clean));
       const candidates = (r.users||[]).filter(u=>!existing.has(u.id));
       window._agmLastResults = candidates;
-      if (box) box.innerHTML = candidates.length ? candidates.map(u=>`<label class="gcard row" style="cursor:pointer"><input type="checkbox" ${_agmSelected.has(u.id)?'checked':''} onchange="if(this.checked){const uu=(window._agmLastResults||[]).find(x=>x.id===${u.id});if(uu)_agmSelected.set(${u.id},uu);}else{_agmSelected.delete(${u.id});}_renderAgmSelected()"/> ${renderAvatarHtml(u,32,false,false)} <span>${esc(u.fullName)} (@${esc(u.login)})</span></label>`).join('') : `<div class="muted" style="text-align:center;padding:14px">Подходящих пользователей не найдено</div>`;
+      if (box) box.innerHTML = candidates.length ? candidates.map(u=>`<label class="gcard between" style="cursor:pointer"><div class="row">${renderAvatarHtml(u,32,false,false)} <span>${esc(u.fullName)} (@${esc(u.login)})</span></div>${renderToggleHtml(`onchange="if(this.checked){const uu=(window._agmLastResults||[]).find(x=>x.id===${u.id});if(uu)_agmSelected.set(${u.id},uu);}else{_agmSelected.delete(${u.id});}_renderAgmSelected()"`, _agmSelected.has(u.id))}</label>`).join('') : `<div class="muted" style="text-align:center;padding:14px">Подходящих пользователей не найдено</div>`;
     }catch(e){ toast(e.message,'err'); }
   }, 240);
 }
@@ -12870,8 +13347,10 @@ function toggleSettingsEditDropdown(ev){
   const rect = btn.getBoundingClientRect();
   const pop = document.createElement('div');
   pop.id = 'editDropMenu';
-  pop.className = 'menu-pop';
+  pop.className = 'menu-pop compact';
   pop.style.position = 'fixed';
+  pop.style.right = 'auto';
+  pop.style.bottom = 'auto';
   pop.style.zIndex = '220';
   pop.innerHTML = `
     <button class="menu-item" onclick="closeEditDropMenu();openEditNameModal()">✏️ Имя, фамилия и цвет ника</button>
@@ -13001,9 +13480,10 @@ function renderSettingsScreen(container){
             <button class="seg-btn ${S.localTheme==='light'?'active':''}" onclick="S.localTheme='light';localStorage.setItem('gdz_local_theme','light');render()">☀️ Светлая</button>
           </div>
         </div>
-        <label class="gcard between"><div class="col" style="gap:2px"><b>🧠 Расширенное ИИ</b><div class="muted">Python-чертежи, Geo-Атлас и морфемный/синтаксический разбор</div></div><input type="checkbox" ${S.localEnhancedAi?'checked':''} onchange="S.localEnhancedAi=this.checked;localStorage.setItem('gdz_enhanced_ai',this.checked?'1':'0')"/></label>
-        <label class="gcard between"><div class="col" style="gap:2px"><b>🧊 Жидкое стекло</b><div class="muted">${st.forceDisableGlassMiniApp?'Принудительно отключено админом для Mini App':'Полупрозрачное размытие панелей'}</div></div><input type="checkbox" ${S.localGlassOn&&!st.forceDisableGlassMiniApp?'checked':''} ${st.forceDisableGlassMiniApp?'disabled':''} onchange="S.localGlassOn=this.checked;localStorage.setItem('gdz_local_glass',this.checked?'1':'0');applyThemeAndGlass()"/></label>
-        ${seasons.length?`<div class="muted">Сезонные эффекты:</div>` + seasons.map(([k,lbl])=>`<label class="gcard between"><b>${lbl}</b><input type="checkbox" ${S.localSeasons[k]!==false?'checked':''} onchange="S.localSeasons['${k}']=this.checked;localStorage.setItem('gdz_local_seasons',JSON.stringify(S.localSeasons));startSeasonalRenderer()"/></label>`).join(''):''}
+        <label class="gcard between" style="cursor:pointer"><div class="col" style="gap:2px;flex:1"><b>🧠 Расширенное ИИ</b><div class="muted">Python-чертежи, Geo-Атлас и морфемный/синтаксический разбор</div></div>${renderToggleHtml(`onchange="S.localEnhancedAi=this.checked;localStorage.setItem('gdz_enhanced_ai',this.checked?'1':'0')"`, S.localEnhancedAi)}</label>
+        <label class="gcard between" style="cursor:pointer"><div class="col" style="gap:2px;flex:1"><b>🧊 Жидкое стекло</b><div class="muted">${st.forceDisableGlassMiniApp?'Принудительно отключено админом для Mini App':'Полупрозрачное размытие панелей'}</div></div>${renderToggleHtml(`onchange="S.localGlassOn=this.checked;localStorage.setItem('gdz_local_glass',this.checked?'1':'0');applyThemeAndGlass()"`, S.localGlassOn&&!st.forceDisableGlassMiniApp, st.forceDisableGlassMiniApp)}</label>
+        <label class="gcard between" style="cursor:pointer;border-color:${S.localFloatingControls&&!st.forceDisableFloatingMiniApp?'rgba(34,211,238,.55)':'var(--border)'}"><div class="col" style="gap:2px;flex:1"><b>🌀 Плавающие тумблеры и слайдеры</b><div class="muted" style="color:${st.forceDisableFloatingMiniApp?'#FCA5A5':'#FBBF24'}">${st.forceDisableFloatingMiniApp?'⛔ Принудительно отключено админом для Mini App':'⚠️ Может больше нагружать бот — интерфейс может начать тормозить (можно двигать и крутить)'}</div></div>${renderToggleHtml(`onchange="S.localFloatingControls=this.checked;localStorage.setItem('gdz_local_floating',this.checked?'1':'0');applyThemeAndGlass();render()"`, S.localFloatingControls&&!st.forceDisableFloatingMiniApp, st.forceDisableFloatingMiniApp)}</label>
+        ${seasons.length?`<div class="muted">Сезонные эффекты:</div>` + seasons.map(([k,lbl])=>`<label class="gcard between" style="cursor:pointer"><b>${lbl}</b>${renderToggleHtml(`onchange="S.localSeasons['${k}']=this.checked;localStorage.setItem('gdz_local_seasons',JSON.stringify(S.localSeasons));startSeasonalRenderer()"`, S.localSeasons[k]!==false)}</label>`).join(''):''}
       </div>
     ` : `
       <div class="col" style="gap:12px">
@@ -13012,56 +13492,37 @@ function renderSettingsScreen(container){
           <button class="btn btn-gold btn-sm" id="dailyClaimBtn" onclick="claimDailyCoins(this)">+3 🪙</button>
         </div>`:''}
 
-        ${!st.payStarsDisabledTg ? `<div class="gcard col" style="border-color:rgba(34,211,238,.45)">
-          <div class="between"><div class="h2">⭐ Telegram Stars — Моментальная оплата</div>${disc>0?`<span class="badge b-gold">-${disc}%</span>`:''}</div>
-          <div class="muted">Оплата прямо в приложении через Telegram Stars (без переходов) или через бота</div>
-          <div class="row">
-            <button class="btn btn-gold" style="flex:1" onclick="buyViaStars('PREMIUM_10')">Premium 10д • ${s10} ⭐</button>
-            <button class="btn btn-gold" style="flex:1" onclick="buyViaStars('PREMIUM_30')">Premium 30д • ${s30} ⭐</button>
+        <div class="gcard pressable between" style="cursor:pointer;border-color:rgba(255,193,7,.5)" onclick="openShopPremiumWindow()">
+          <div class="row" style="gap:10px;flex:1;min-width:0">
+            <div style="width:42px;height:42px;border-radius:14px;background:rgba(255,193,7,.18);display:flex;align-items:center;justify-content:center;font-size:20px;flex-shrink:0">⭐</div>
+            <div style="min-width:0">
+              <div class="row" style="gap:6px"><b>GDZgo Premium</b>${disc>0?`<span class="badge b-gold">-${disc}%</span>`:''}<button type="button" class="icon-circle" style="width:24px;height:24px;font-size:12px;font-weight:900;background:rgba(148,163,184,.24);border-color:rgba(148,163,184,.45);color:#E2E8F0;flex-shrink:0" title="Что даёт Premium" onclick="event.stopPropagation();openPremiumHelpModal()">?</button></div>
+              <div class="muted">${u.isPremium?'Подписка активна • продлить':'Открывает все материалы и бонус +3 🪙'}</div>
+            </div>
           </div>
-          <div class="row">
-            <input id="starsCoinsAmt" type="number" class="inp" value="100" min="10"/>
-            <button class="btn btn-cyan" onclick="buyViaStars('COINS',Number(document.getElementById('starsCoinsAmt').value))">Купить монеты ⭐</button>
-          </div>
-        </div>` : ''}
+          <span style="color:var(--gold);font-weight:800">→</span>
+        </div>
 
-        ${!st.payGramDisabledTg ? `<div class="gcard col" style="border-color:rgba(56,189,248,.45)">
-          <div class="between"><div class="h2">💎 Оплата через GRAM (TON)</div>${disc>0?`<span class="badge b-gold">-${disc}%</span>`:''}</div>
-          <div class="muted">Прямой перевод TON/GRAM в блокчейне ${st.paymentSandbox?'(активна Песочница Sandbox)':''}</div>
-          <div class="row">
-            <button class="btn btn-cyan" style="flex:1" onclick="openGramPaymentModal('PREMIUM',10,0,0,0)">10д • ${fmtGramNum(g10)} GRAM</button>
-            <button class="btn btn-cyan" style="flex:1" onclick="openGramPaymentModal('PREMIUM',30,0,0,0)">30д • ${fmtGramNum(g30)} GRAM</button>
+        <div class="gcard pressable between" style="cursor:pointer;border-color:rgba(34,211,238,.45)" onclick="openShopCoinsWindow()">
+          <div class="row" style="gap:10px;flex:1;min-width:0">
+            <div style="width:42px;height:42px;border-radius:14px;background:rgba(34,211,238,.16);display:flex;align-items:center;justify-content:center;font-size:20px;flex-shrink:0">🪙</div>
+            <div style="min-width:0">
+              <b>Пополнение монет</b>
+              <div class="muted">Баланс: ${u.coins} 🪙 • Telegram Stars и GRAM</div>
+            </div>
           </div>
-          <div class="row">
-            <input id="gramCoinsAmt" type="number" class="inp" value="100" min="10"/>
-            <button class="btn btn-ghost btn-sm" onclick="openGramPaymentModal('COINS',0,Number(document.getElementById('gramCoinsAmt')?.value||document.getElementById('starsCoinsAmt')?.value||100),0,0)">💎 Купить монеты за GRAM</button>
+          <span style="color:var(--cyan);font-weight:800">→</span>
+        </div>
+
+        <div class="gcard pressable between" style="cursor:pointer;border-color:rgba(167,139,250,.45)" onclick="openShopBackgroundsWindow()">
+          <div class="row" style="gap:10px;flex:1;min-width:0">
+            <div style="width:42px;height:42px;border-radius:14px;background:rgba(167,139,250,.18);display:flex;align-items:center;justify-content:center;font-size:20px;flex-shrink:0">🎨</div>
+            <div style="min-width:0">
+              <b>Магазин фонов</b>
+              <div class="muted">Всего: ${storeBgs.length} • Куплено: ${ownedBgs.length}</div>
+            </div>
           </div>
-        </div>` : ''}
-
-        ${!st.payCoinsDisabledTg ? `<div class="gcard col">
-          <div class="h2">🪙 Продлить Premium за монеты</div>
-          <div class="row">
-            <button class="btn btn-ghost" style="flex:1" onclick="buyPremCoins(10)">10 дней • 100 🪙</button>
-            <button class="btn btn-ghost" style="flex:1" onclick="buyPremCoins(30)">30 дней • 190 🪙</button>
-          </div>
-        </div>` : ''}
-
-        ${(st.payStarsDisabledTg && st.payGramDisabledTg && st.payCoinsDisabledTg) ? `<div class="gcard muted" style="text-align:center">⛔ Оплата в Telegram временно отключена администратором.</div>` : ''}
-
-        <div class="h2">🎨 Витрина фонов</div>
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
-          ${storeBgs.map(b=>{
-            const bgGram = b.priceRub>0 ? Math.max(0.0001, (b.priceRub*(100-Math.min(99,Math.max(0,b.discountPct||0)))/100)/rateGram) : 0;
-            return `<div class="gcard col" style="padding:8px;gap:6px">
-              <img src="${blobUrl(b.url)}" style="width:100%;height:88px;object-fit:cover;border-radius:11px;cursor:pointer" onclick="openBgLightbox(${b.id})"/>
-              <b style="font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(b.title)}</b>
-              ${b.isOwned?`<button class="btn btn-emerald btn-sm" onclick="equipBg(${b.id})">${u.activeBgId===b.id?'Активен':'Надеть'}</button>`:`
-                ${b.priceCoins>0 && !st.payCoinsDisabledTg ? `<button class="btn btn-cyan btn-sm" onclick="buyBgCoins(${b.id})">🪙 ${b.priceCoins}</button>`:''}
-                ${b.priceStars>0 && !st.payStarsDisabledTg ? `<button class="btn btn-gold btn-sm" onclick="buyViaStars('BACKGROUND',0,${b.id})">⭐ ${b.priceStars} Stars</button>`:''}
-                ${b.priceRub>0 && !st.payGramDisabledTg ? `<button class="btn btn-ghost btn-sm" onclick="openGramPaymentModal('BACKGROUND',0,0,${b.id},0)">💎 ${fmtGramNum(bgGram)} GRAM</button>`:''}
-              `}
-            </div>`;
-          }).join('')}
+          <span style="color:var(--violet);font-weight:800">→</span>
         </div>
 
         ${S.referrals?`<div class="gcard col" style="gap:10px;border-color:rgba(34,211,238,.35)">
@@ -13104,6 +13565,30 @@ function openReferralHelpModal(){
       <div class="gcard col" style="gap:5px">
         <b>4. Кешбэк 20% с пополнений</b>
         <div class="muted">Вы получаете <b>20% монетами</b> от всех покупок и пополнений баланса приглашённых друзей.</div>
+      </div>
+    </div>
+  </div>`, false);
+}
+
+function openPremiumHelpModal(){
+  openModal(`<div class="modal-dialog">
+    <div class="modal-hdr"><b>👑 Что даёт GDZgo Premium</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+    <div class="modal-body col" style="gap:10px;line-height:1.45">
+      <div class="gcard col" style="gap:5px;border-color:rgba(255,193,7,.4)">
+        <b style="color:var(--gold)">1. Доступ к ответам с пометкой Premium</b>
+        <div class="muted">Все закрытые материалы, решения и ответы с пометкой ⭐ Premium открываются сразу без траты монет.</div>
+      </div>
+      <div class="gcard col" style="gap:5px;border-color:rgba(255,193,7,.4)">
+        <b style="color:var(--gold)">2. Возможность делать цветной ник</b>
+        <div class="muted">Настраивайте красивый градиент из 2 цветов для вашего ника — его видно в профиле, рейтингах и чатах.</div>
+      </div>
+      <div class="gcard col" style="gap:5px;border-color:rgba(255,193,7,.4)">
+        <b style="color:var(--gold)">3. +3 монеты каждый день (3+ мин. в приложении)</b>
+        <div class="muted">Заходите и проводите в приложении от 3 минут в сутки, чтобы забирать ежедневный бонус <b>+3 монеты</b>.</div>
+      </div>
+      <div class="gcard col" style="gap:5px;border-color:rgba(239,68,68,.45)">
+        <b style="color:var(--gold)">4. Приоритетный ответ в жалобах</b>
+        <div class="muted">Ваши обращения и жалобы всегда поднимаются на самый верх списка поддержки с красной меткой <b>!</b>.</div>
       </div>
     </div>
   </div>`, false);
@@ -13325,9 +13810,10 @@ function openAppearanceModal(){
         <button class="seg-btn ${S.localTheme==='dark'?'active':''}" onclick="S.localTheme='dark';localStorage.setItem('gdz_local_theme','dark');applyThemeAndGlass();openAppearanceModal()">🌙 Тёмная</button>
         <button class="seg-btn ${S.localTheme==='light'?'active':''}" onclick="S.localTheme='light';localStorage.setItem('gdz_local_theme','light');applyThemeAndGlass();openAppearanceModal()">☀️ Светлая</button>
       </div>
-      <label class="gcard between"><div class="col" style="gap:2px"><b>🧠 Расширенное ИИ</b><div class="muted">Python-чертежи, Geo-Атлас и морфемный/синтаксический разбор</div></div><input type="checkbox" ${S.localEnhancedAi?'checked':''} onchange="S.localEnhancedAi=this.checked;localStorage.setItem('gdz_enhanced_ai',this.checked?'1':'0')"/></label>
-      <label class="gcard between"><div class="col" style="gap:2px"><b>🧊 Жидкое стекло</b><div class="muted">${st.forceDisableGlassMiniApp?'Принудительно отключено админом для Mini App':'Полупрозрачное размытие панелей'}</div></div><input type="checkbox" ${S.localGlassOn&&!st.forceDisableGlassMiniApp?'checked':''} ${st.forceDisableGlassMiniApp?'disabled':''} onchange="S.localGlassOn=this.checked;localStorage.setItem('gdz_local_glass',this.checked?'1':'0');applyThemeAndGlass()"/></label>
-      ${seasons.length?`<div class="muted">Сезонные эффекты:</div>` + seasons.map(([k,lbl])=>`<label class="gcard between"><b>${lbl}</b><input type="checkbox" ${S.localSeasons[k]!==false?'checked':''} onchange="S.localSeasons['${k}']=this.checked;localStorage.setItem('gdz_local_seasons',JSON.stringify(S.localSeasons));startSeasonalRenderer()"/></label>`).join(''):''}
+      <label class="gcard between" style="cursor:pointer"><div class="col" style="gap:2px;flex:1"><b>🧠 Расширенное ИИ</b><div class="muted">Python-чертежи, Geo-Атлас и морфемный/синтаксический разбор</div></div>${renderToggleHtml(`onchange="S.localEnhancedAi=this.checked;localStorage.setItem('gdz_enhanced_ai',this.checked?'1':'0')"`, S.localEnhancedAi)}</label>
+      <label class="gcard between" style="cursor:pointer"><div class="col" style="gap:2px;flex:1"><b>🧊 Жидкое стекло</b><div class="muted">${st.forceDisableGlassMiniApp?'Принудительно отключено админом для Mini App':'Полупрозрачное размытие панелей'}</div></div>${renderToggleHtml(`onchange="S.localGlassOn=this.checked;localStorage.setItem('gdz_local_glass',this.checked?'1':'0');applyThemeAndGlass()"`, S.localGlassOn&&!st.forceDisableGlassMiniApp, st.forceDisableGlassMiniApp)}</label>
+      <label class="gcard between" style="cursor:pointer;border-color:${S.localFloatingControls&&!st.forceDisableFloatingMiniApp?'rgba(34,211,238,.55)':'var(--border)'}"><div class="col" style="gap:2px;flex:1"><b>🌀 Плавающие тумблеры и слайдеры</b><div class="muted" style="color:${st.forceDisableFloatingMiniApp?'#FCA5A5':'#FBBF24'}">${st.forceDisableFloatingMiniApp?'⛔ Принудительно отключено админом для Mini App':'⚠️ Может больше нагружать бот — интерфейс может начать тормозить (можно двигать и крутить)'}</div></div>${renderToggleHtml(`onchange="S.localFloatingControls=this.checked;localStorage.setItem('gdz_local_floating',this.checked?'1':'0');applyThemeAndGlass();openAppearanceModal()"`, S.localFloatingControls&&!st.forceDisableFloatingMiniApp, st.forceDisableFloatingMiniApp)}</label>
+      ${seasons.length?`<div class="muted">Сезонные эффекты:</div>` + seasons.map(([k,lbl])=>`<label class="gcard between" style="cursor:pointer"><b>${lbl}</b>${renderToggleHtml(`onchange="S.localSeasons['${k}']=this.checked;localStorage.setItem('gdz_local_seasons',JSON.stringify(S.localSeasons));startSeasonalRenderer()"`, S.localSeasons[k]!==false)}</label>`).join(''):''}
     </div>
   </div>`);
 }
@@ -13405,14 +13891,48 @@ function openAccountModal(){
   renderModal();
 }
 
+async function toggleChatNotifPref(){
+  const nextVal = !(S.user?.notifyChatsTg !== false);
+  try{
+    const r = await api('/api/profile', { method:'POST', body:JSON.stringify({ notifyChatsTg: nextVal }) });
+    S.user = r.user;
+    toast(nextVal ? 'Уведомления чатов в боте включены 🔔' : 'Уведомления чатов в боте отключены 🔕');
+    render();
+  }catch(e){ toast(e.message,'err'); }
+}
+
 async function openPrivacyModal(){
   const u = S.user;
+  const p = u.permissions || {};
+  const canSupport = Boolean(u.isAdmin || p.answerSupportTickets || p.viewTechSupport);
   let blocked = [];
   try{ blocked = (await api('/api/chats/blocked')).users || []; }catch(_){}
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
     <div class="modal-hdr"><b>🔒 Конфиденциальность и пароль</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
     <div class="modal-body col" style="gap:10px">
+      <div class="gcard col" style="gap:8px;border-color:rgba(167,139,250,.4)">
+        <b>🔔 Уведомления</b>
+        <label class="between" style="cursor:pointer">
+          <div class="col" style="gap:2px;flex:1"><span>Сообщения в чатах (Telegram-бот)</span><div class="muted" style="font-size:11px">Только название чата, без текста</div></div>
+          ${renderToggleHtml(`onchange="api('/api/profile',{method:'POST',body:JSON.stringify({notifyChatsTg:this.checked})}).then(r=>{S.user=r.user;toast(this.checked?'Уведомления чатов включены':'Уведомления чатов отключены')})"`, u.notifyChatsTg!==false)}
+        </label>
+        <label class="between" style="cursor:pointer">
+          <span>Сообщения в чатах (APK-приложение)</span>
+          ${renderToggleHtml(`onchange="api('/api/profile',{method:'POST',body:JSON.stringify({notifyChatsApp:this.checked})}).then(r=>{S.user=r.user;toast('Сохранено')})"`, u.notifyChatsApp!==false)}
+        </label>
+        ${canSupport?`
+          <label class="between" style="cursor:pointer">
+            <span>Новые жалобы (Telegram-бот)</span>
+            ${renderToggleHtml(`onchange="api('/api/profile',{method:'POST',body:JSON.stringify({notifySupportTg:this.checked})}).then(r=>{S.user=r.user;toast(this.checked?'Уведомления о жалобах включены':'Уведомления о жалобах отключены')})"`, u.notifySupportTg!==false)}
+          </label>
+          <label class="between" style="cursor:pointer">
+            <span>Новые жалобы (APK-приложение)</span>
+            ${renderToggleHtml(`onchange="api('/api/profile',{method:'POST',body:JSON.stringify({notifySupportApp:this.checked})}).then(r=>{S.user=r.user;toast('Сохранено')})"`, u.notifySupportApp!==false)}
+          </label>
+        `:''}
+      </div>
+
       <div class="gcard col" style="gap:7px">
         <div class="muted">Кто может писать вам в ЛС:</div>
         <select id="prMsgSel" class="sel">
@@ -13485,13 +14005,15 @@ async function openSupportModal(preselectWarnId=null, presetCategory='', presetM
         <span id="supFileLbl" class="muted" style="max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Не выбран</span>
       </div>
       <button class="btn btn-cyan" id="supSendBtn">Отправить обращение</button>
-      <div class="muted" style="margin-top:4px">Мои обращения (${S.supportTickets.length}):</div>
-      ${S.supportTickets.length ? S.supportTickets.map(t=>`<div class="gcard col" style="gap:5px">
-        <div class="between"><b>${esc(t.category)}</b><span class="badge">${esc(formatTicketStatusRu(t.status))}</span></div>
-        <div>${esc(t.message)}</div>
-        ${t.hasMedia?`<img src="${esc(blobUrl('/api/support/tickets/'+t.id+'/media'))}" style="max-height:140px;max-width:100%;object-fit:contain;border-radius:10px;cursor:pointer" onclick="openLightbox('${esc(blobUrl('/api/support/tickets/'+t.id+'/media'))}','Вложение',false)"/>`:''}
-        ${t.adminReply?`<div style="color:var(--emerald)">Ответ (${esc(t.reviewerName||'Админ')}): ${esc(t.adminReply)}</div>`:''}
-      </div>`).join('') : '<div class="muted">Обращений пока нет</div>'}
+      <div class="muted" style="margin-top:4px">Мои обращения (${S.supportTickets.length}) — нажмите на жалобу, чтобы открыть полностью:</div>
+      ${S.supportTickets.length ? S.supportTickets.map(t=>{
+        const sm = ticketStatusMeta(t.status);
+        return `<div class="gcard pressable col" style="gap:5px;cursor:pointer;border-color:${sm.border}" onclick="openSupportTicketFullscreen(${t.id},false)">
+          <div class="between"><b>${esc(t.category)}</b><span class="badge" style="background:${sm.badge}30;color:#F8FAFC;border:1px solid ${sm.border}">${esc(sm.label)}</span></div>
+          <div class="muted" style="display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden">${esc(t.message)}</div>
+          <div class="between"><span class="muted">${esc(t.createdAt)}</span><span style="color:var(--cyan);font-size:11.5px;font-weight:700">Открыть на весь экран →</span></div>
+        </div>`;
+      }).join('') : '<div class="muted">Обращений пока нет</div>'}
     </div>
   </div>`);
   document.getElementById('supFileInp').onchange = async e=>{
@@ -13879,6 +14401,7 @@ function openCustomPermsModal(uid){
       ['toggleAiDetailedMode','Выкл. Развёрнутый ИИ'],['toggleAiBriefMode','Выкл. Краткий ИИ'],
       ['toggleSnowMode','Снег'],['toggleHalloweenMode','Хеллоуин'],
       ['toggleSummerMode','Лето'],['toggleSpringMode','Весна'],['toggleAutumnMode','Осень'],
+      ['toggleFloatingMiniApp','Откл. плавающие тумблеры (ТГ)'],
     ],
   };
 
@@ -13912,7 +14435,7 @@ function openCustomPermsModal(uid){
           <div class="wrap">${[0,1,6,12,24,48].map(h=>`<button class="chip ${cd===h?'active':''}" onclick="window._cpCd(${h})">${h===0?'Без КД':h+' ч'}</button>`).join('')}</div>
         </div>
 
-        <div class="col">${list.map(([k,lbl])=>`<label class="gcard between"><span>${lbl}</span><input type="checkbox" ${perms[k]?'checked':''} onchange="window._cpSet('${k}',this.checked)"/></label>`).join('')}</div>
+        <div class="col">${list.map(([k,lbl])=>`<label class="gcard between" style="cursor:pointer"><span>${lbl}</span>${renderToggleHtml(`onchange="window._cpSet('${k}',this.checked)"`, perms[k])}</label>`).join('')}</div>
 
         <button class="btn btn-cyan" id="cpSave">Сохранить все права</button>
       </div>
@@ -14053,7 +14576,12 @@ function grantBgToLoginModal(bgId){
 
 function renderAdminSupportSection(container){
   const isTech = S.adminSupportTab === 'tech';
-  const filtered = (S.supportTickets||[]).filter(t=> isTech ? t.status==='TECH_SECTION' : t.status!=='TECH_SECTION');
+  const u = S.user || {};
+  const rankSt = st => (st==='PENDING'?0:(st==='IN_REVIEW'?1:2));
+  const filtered = (S.supportTickets||[])
+    .filter(t=> isTech ? t.status==='TECH_SECTION' : t.status!=='TECH_SECTION')
+    .slice()
+    .sort((a,b)=>(Number(!!b.authorIsPremium)-Number(!!a.authorIsPremium)) || (rankSt(a.status)-rankSt(b.status)) || (Number(b.id)-Number(a.id)));
   container.innerHTML = `<div class="admin-subscreen">
     ${adminSubHdr('🛟 Техподдержка')}
     <div class="screen-scroll col" style="gap:10px;padding-top:12px;padding-bottom:28px">
@@ -14062,43 +14590,106 @@ function renderAdminSupportSection(container){
         <button class="seg-btn ${!isTech?'active':''}" onclick="S.adminSupportTab='appeals';render()">Жалобы (${(S.supportTickets||[]).filter(x=>x.status!=='TECH_SECTION').length})</button>
         <button class="seg-btn ${isTech?'active':''}" onclick="S.adminSupportTab='tech';render()">Тех. раздел (${(S.supportTickets||[]).filter(x=>x.status==='TECH_SECTION').length})</button>
       </div>
-      ${filtered.length ? filtered.map(t=>`<div class="gcard col" style="gap:6px">
-        <div class="between"><b>${esc(t.authorName)} (@${esc(t.authorLogin)})</b><span class="badge">${esc(formatTicketStatusRu(t.status))}</span></div>
-        <div class="muted">${esc(t.category)} • ${esc(t.createdAt)}</div>
-        <div>${esc(t.message)}</div>
-        ${t.hasMedia?`<img src="${esc(blobUrl('/api/support/tickets/'+t.id+'/media'))}" style="max-height:140px;max-width:100%;object-fit:contain;border-radius:10px;cursor:pointer" onclick="openLightbox('${esc(blobUrl('/api/support/tickets/'+t.id+'/media'))}','Вложение',false)"/>`:''}
-        ${t.adminReply?`<div style="color:var(--emerald)">Ответ (${esc(t.reviewerName)}): ${esc(t.adminReply)}</div>`:''}
-        <button class="btn btn-cyan btn-sm" onclick="openAdminTicketReplyModal(${t.id})">Ответить / статус</button>
-      </div>`).join('') : '<div class="gcard" style="text-align:center;padding:24px"><div class="muted">Тикетов в этом разделе нет</div></div>'}
+      <div class="gcard col" style="gap:8px;padding:10px 12px">
+        <label class="between" style="cursor:pointer">
+          <div class="col" style="gap:1px;flex:1"><b>🔔 Уведомления о жалобах (Telegram)</b><div class="muted" style="font-size:11px">Формат: «новая жалоба | количество»</div></div>
+          ${renderToggleHtml(`onchange="api('/api/profile',{method:'POST',body:JSON.stringify({notifySupportTg:this.checked})}).then(r=>{S.user=r.user;toast(this.checked?'Уведомления о жалобах включены 🔔':'Уведомления о жалобах отключены 🔕')})"`, u.notifySupportTg!==false)}
+        </label>
+        <label class="between" style="cursor:pointer">
+          <span class="muted" style="font-size:12px">📱 Уведомления о жалобах в APK</span>
+          ${renderToggleHtml(`onchange="api('/api/profile',{method:'POST',body:JSON.stringify({notifySupportApp:this.checked})}).then(r=>{S.user=r.user;toast('Сохранено')})"`, u.notifySupportApp!==false)}
+        </label>
+      </div>
+      ${filtered.length ? filtered.map(t=>{
+        const sm = ticketStatusMeta(t.status);
+        const isPrem = !!t.authorIsPremium;
+        const isUrgentPrem = isPrem && (t.status==='PENDING' || t.status==='IN_REVIEW');
+        const urgentBadge = isUrgentPrem ? `<span title="Приоритет Premium — ожидает ответа" style="display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;border-radius:50%;background:#EF4444;color:#fff;font-weight:900;font-size:13px;flex-shrink:0;box-shadow:0 0 10px rgba(239,68,68,.55)">!</span>` : '';
+        return `<div class="gcard pressable col" style="gap:6px;cursor:pointer;border-color:${isUrgentPrem?'rgba(239,68,68,.78)':(isPrem?'rgba(255,193,7,.65)':sm.border)}" onclick="openSupportTicketFullscreen(${t.id},true)">
+          <div class="between" style="gap:6px"><div class="row" style="gap:6px;min-width:0;flex:1">${urgentBadge}<b style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(t.authorName)} (@${esc(t.authorLogin)})</b></div><div class="row" style="gap:5px;flex-shrink:0">${isPrem?'<span class="badge b-prem">⭐ PREMIUM</span>':''}<span class="badge" style="background:${sm.badge}30;color:#F8FAFC;border:1px solid ${sm.border}">${esc(sm.label)}</span></div></div>
+          <div class="muted">${esc(t.category)} • ${esc(t.createdAt)}</div>
+          <div style="display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden">${esc(t.message)}</div>
+          ${t.adminReply?`<div style="color:var(--emerald);font-size:12.5px">Ответ (${esc(t.reviewerName||'Поддержка GDZgo')}): ${esc(t.adminReply)}</div>`:''}
+          <div class="between"><span class="muted">#${t.id}</span><span style="color:var(--cyan);font-size:12px;font-weight:700">Открыть жалобу →</span></div>
+        </div>`;
+      }).join('') : '<div class="gcard" style="text-align:center;padding:24px"><div class="muted">Тикетов в этом разделе нет</div></div>'}
     </div>
   </div>`;
 }
-function openAdminTicketReplyModal(tid){
+function openSupportTicketFullscreen(tid, isAdminMode=false){
   const t = (S.supportTickets||[]).find(x=>x.id===tid);
-  openModal(`<div class="modal-dialog">
-    <div class="modal-hdr"><b>🛟 Тикет #${tid}</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
-    <div class="modal-body col" style="gap:10px">
-      ${t?`<div class="muted">${esc(t.category)}: ${esc(t.message)}</div>`:''}
-      <textarea id="atrText" class="txtarea" rows="3" placeholder="Текст ответа пользователю...">${esc(t?.adminReply||'')}</textarea>
-      <div class="wrap">
-        <button class="btn btn-ghost btn-sm" style="flex:1" onclick="sendAdminTicketReply(${tid},'IN_REVIEW')">На рассмотрении</button>
-        <button class="btn btn-emerald btn-sm" style="flex:1" onclick="sendAdminTicketReply(${tid},'APPROVED')">Одобрить</button>
+  if (!t) return;
+  if (isAdminMode && String(t.status||'PENDING').toUpperCase()==='PENDING' && !t._claiming){
+    t._claiming = true;
+    api(`/api/support/tickets/${tid}/claim`, { method:'POST' }).then(r=>{
+      if (r && r.claimed){
+        t.status = r.status || 'IN_REVIEW';
+        t.reviewerName = r.reviewerName || t.reviewerName;
+        if (document.getElementById('supportFsOverlay')) openSupportTicketFullscreen(tid, true);
+        if (S.tab==='admin' && S.adminSection==='support') render();
+      }
+    }).catch(()=>{});
+  }
+  const sm = ticketStatusMeta(t.status);
+  const u = S.user || {}, p = u.permissions || {};
+  const canReply = isAdminMode && (u.isAdmin || p.answerSupportTickets);
+  const isPremUrgent = !!t.authorIsPremium && (t.status==='PENDING' || t.status==='IN_REVIEW');
+  const ov = document.getElementById('overlayRoot');
+  ov.innerHTML = `<div class="support-fs" id="supportFsOverlay" style="background:${sm.bg}">
+    <div class="between" style="padding:12px 14px;border-bottom:1px solid rgba(255,255,255,.16);background:rgba(7,10,17,.36);flex-shrink:0">
+      <div class="row" style="flex:1;min-width:0">
+        <button class="btn btn-ghost btn-sm" style="min-width:38px;border-color:rgba(255,255,255,.28);color:#fff" onclick="closeSupportFullscreen()">←</button>
+        ${isPremUrgent?'<span style="display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:50%;background:#EF4444;color:#fff;font-weight:900;font-size:13.5px;flex-shrink:0">!</span>':''}
+        <div style="min-width:0">
+          <div style="font-weight:800;font-size:15.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Тикет #${t.id} • ${esc(t.category)}</div>
+          <div class="muted" style="font-size:11.5px">${esc(t.createdAt)}</div>
+        </div>
       </div>
-      <div class="wrap">
-        <button class="btn btn-danger btn-sm" style="flex:1" onclick="sendAdminTicketReply(${tid},'REJECTED')">Отказать</button>
-        <button class="btn btn-cyan btn-sm" style="flex:1" onclick="sendAdminTicketReply(${tid},'TECH_SECTION')">В тех. раздел</button>
-      </div>
+      <div class="row" style="gap:5px;flex-shrink:0">${t.authorIsPremium?'<span class="badge b-prem">⭐ PREMIUM</span>':''}<span class="badge" style="background:${sm.badge};color:#fff;border:1px solid rgba(255,255,255,.45);flex-shrink:0">${esc(sm.label)}</span></div>
     </div>
-  </div>`, false);
+    <div style="flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:14px;display:flex;flex-direction:column;gap:12px">
+      ${t.authorName ? `<div class="gcard between" style="${isAdminMode && t.authorId?'cursor:pointer':''}" ${isAdminMode && t.authorId?`onclick="closeSupportFullscreen();openUserAuditModal(${t.authorId})"`:''}>
+        <div><b>${esc(t.authorName)}</b> ${t.authorLogin?`<span class="muted">@${esc(t.authorLogin)}</span>`:''}</div>
+        ${isAdminMode && t.authorId?'<span style="color:var(--cyan);font-size:12px;font-weight:700">Профиль →</span>':''}
+      </div>`:''}
+      <div class="gcard col" style="gap:8px">
+        <b style="font-size:12.5px;color:#BAE6FD">📝 Сообщение обращения</b>
+        <div style="white-space:pre-wrap;line-height:1.5;font-size:14.5px">${esc(t.message)}</div>
+        ${t.hasMedia?`<img src="${esc(blobUrl('/api/support/tickets/'+t.id+'/media'))}" style="max-height:240px;max-width:100%;object-fit:contain;border-radius:12px;cursor:pointer;margin-top:4px" onclick="openLightbox('${esc(blobUrl('/api/support/tickets/'+t.id+'/media'))}','Вложение тикета #${t.id}',false)"/>`:''}
+      </div>
+      ${t.adminReply ? `<div class="gcard col" style="gap:6px;border-color:rgba(16,185,129,.55)">
+        <div class="between"><b style="color:#6EE7B7">💬 Ответ поддержки</b><span class="muted">${esc(t.reviewerName||'Поддержка GDZgo')}</span></div>
+        <div style="white-space:pre-wrap;line-height:1.48">${esc(t.adminReply)}</div>
+      </div>` : (t.reviewerName && String(t.status).toUpperCase()==='IN_REVIEW' ? `<div class="gcard muted">👀 Рассматривает: <b>${esc(t.reviewerName)}</b></div>` : '')}
+      ${canReply ? `<div class="gcard col" style="gap:10px">
+        <b>🛠️ Ответ и смена статуса</b>
+        <textarea id="fsSupReplyTxt" class="txtarea" rows="4" placeholder="Введите ответ пользователю...">${esc(t.adminReply||'')}</textarea>
+        <label class="between" style="cursor:pointer">
+          <div class="col" style="gap:2px;flex:1"><b>🕶️ Скрыть свой ник при ответе</b><div class="muted" style="font-size:11.5px">Пользователь увидит «Поддержка GDZgo» вместо вашего ника</div></div>
+          ${renderToggleHtml(`onchange="S._hideSupportNick=this.checked"`, S._hideSupportNick)}
+        </label>
+        <div class="row">
+          <button class="btn btn-sm" style="flex:1;background:#3B82F6;color:#fff" onclick="submitSupportFsReply(${t.id},'IN_REVIEW')">🔵 На рассмотрении</button>
+          <button class="btn btn-sm" style="flex:1;background:#10B981;color:#03150B" onclick="submitSupportFsReply(${t.id},'APPROVED')">🟢 Одобрить</button>
+        </div>
+        <div class="row">
+          <button class="btn btn-sm" style="flex:1;background:#EF4444;color:#fff" onclick="submitSupportFsReply(${t.id},'REJECTED')">🔴 Отказать</button>
+          <button class="btn btn-sm" style="flex:1;background:#8B5CF6;color:#fff" onclick="submitSupportFsReply(${t.id},'TECH_SECTION')">🟣 В тех. раздел</button>
+        </div>
+      </div>` : ''}
+    </div>
+  </div>`;
+  syncTgBackButton();
+  setTimeout(bindFloatingInteractiveControls, 20);
 }
-async function sendAdminTicketReply(tid, status){
-  const reply = document.getElementById('atrText').value.trim();
+async function submitSupportFsReply(tid, status){
+  const reply = document.getElementById('fsSupReplyTxt')?.value?.trim() || '';
   try{
-    await api(`/api/support/tickets/${tid}/reply`, { method:'POST', body:JSON.stringify({ reply, status }) });
-    closeModal();
+    await api(`/api/support/tickets/${tid}/reply`, { method:'POST', body:JSON.stringify({ reply, status, hideNickname: !!S._hideSupportNick }) });
     S.supportTickets = (await api('/api/support/tickets?all=1')).tickets || [];
     toast('Статус обновлён: ' + formatTicketStatusRu(status));
-    render();
+    openSupportTicketFullscreen(tid, true);
+    if (S.tab==='admin' && S.adminSection==='support') render();
   }catch(e){ toast(e.message,'err'); }
 }
 
@@ -14106,7 +14697,8 @@ async function renderAdminSpecialSection(container){
   const u = S.user, st = S.settings || {}, p = u.permissions || {};
   let superUser = '';
   if (u.isAdmin){ try{ superUser = (await api('/api/mini-admin/superadmin-info')).username || ''; }catch(_){} }
-  const sw = (k, lbl, sub, allowed) => allowed ? `<label class="gcard between"><div><b>${lbl}</b><div class="muted">${sub}</div></div><input type="checkbox" ${st[k]?'checked':''} onchange="updSys({${k}:this.checked})"/></label>` : '';
+  const sw = (k, lbl, sub, allowed) => allowed ? `<label class="gcard between" style="cursor:pointer"><div style="flex:1"><b>${lbl}</b><div class="muted">${sub}</div></div>${renderToggleHtml(`onchange="updSys({${k}:this.checked})"`, st[k])}</label>` : '';
+  const canFloatKill = u.isAdmin || p.toggleMaintenance || p.toggleFloatingMiniApp;
   container.innerHTML = `<div class="admin-subscreen">
     ${adminSubHdr('⚡ Спец.действия')}
     <div class="screen-scroll col" style="gap:10px;padding-top:12px;padding-bottom:28px">
@@ -14121,38 +14713,41 @@ async function renderAdminSpecialSection(container){
       ${sw('summerEnabled','🌊 Режим лета','', u.isAdmin||p.toggleSummerMode)}
       ${sw('springEnabled','🌱 Режим весны','', u.isAdmin||p.toggleSpringMode)}
       ${sw('autumnEnabled','🍂 Режим осени','', u.isAdmin||p.toggleAutumnMode)}
-      ${u.isAdmin?`
-        <div class="gcard col" style="border-color:rgba(34,211,238,.5)">
-          <b>🧊 Управление Жидким стеклом (Kill Switch)</b>
-          <label class="between"><span>Принудительно отключить в Mini App (Telegram)</span><input type="checkbox" ${st.forceDisableGlassMiniApp?'checked':''} onchange="updSys({forceDisableGlassMiniApp:this.checked})"/></label>
-          <label class="between"><span>Принудительно отключить в Android-приложении</span><input type="checkbox" ${st.forceDisableGlassApp?'checked':''} onchange="updSys({forceDisableGlassApp:this.checked})"/></label>
+      ${canFloatKill ? `
+        <div class="gcard col" style="border-color:rgba(34,211,238,.5);gap:8px">
+          <b>🧊 Жидкое стекло и плавающие тумблеры (Kill Switch)</b>
+          ${u.isAdmin ? `<label class="between" style="cursor:pointer"><span>Отключить Жидкое стекло в Mini App (ТГ)</span>${renderToggleHtml(`onchange="updSys({forceDisableGlassMiniApp:this.checked})"`, st.forceDisableGlassMiniApp)}</label>` : ''}
+          ${u.isAdmin ? `<label class="between" style="cursor:pointer"><span>Отключить Жидкое стекло в APK</span>${renderToggleHtml(`onchange="updSys({forceDisableGlassApp:this.checked})"`, st.forceDisableGlassApp)}</label>` : ''}
+          <label class="between" style="cursor:pointer"><div class="col" style="gap:2px;flex:1"><span>🌀 Откл. плавающие тумблеры и слайдеры (ТГ)</span><div class="muted" style="font-size:11px">Принудительно отключает эффект для всех пользователей Mini App</div></div>${renderToggleHtml(`onchange="updSys({forceDisableFloatingMiniApp:this.checked})"`, st.forceDisableFloatingMiniApp)}</label>
         </div>
+      ` : ''}
+      ${u.isAdmin?`
         <div class="gcard col" style="border-color:rgba(255,107,107,.5);gap:8px">
           <b>📱 Вход и регистрация через Telegram</b>
           <div class="muted" style="font-size:11.5px">Закрепление аккаунта в Настройках для уведомлений остаётся доступным</div>
-          <label class="between"><span>Отключить везде (APK + Telegram)</span><input type="checkbox" ${(st.tgAuthDisabledApk&&st.tgAuthDisabledMiniApp)?'checked':''} onchange="updSys({tgAuthDisabledApk:this.checked,tgAuthDisabledMiniApp:this.checked},true)"/></label>
-          <label class="between"><span>Отключить для APK</span><input type="checkbox" ${st.tgAuthDisabledApk?'checked':''} onchange="updSys({tgAuthDisabledApk:this.checked},true)"/></label>
-          <label class="between"><span>Отключить для Telegram (Mini App / Web)</span><input type="checkbox" ${st.tgAuthDisabledMiniApp?'checked':''} onchange="updSys({tgAuthDisabledMiniApp:this.checked},true)"/></label>
+          <label class="between" style="cursor:pointer"><span>Отключить везде (APK + Telegram)</span>${renderToggleHtml(`onchange="updSys({tgAuthDisabledApk:this.checked,tgAuthDisabledMiniApp:this.checked},true)"`, st.tgAuthDisabledApk&&st.tgAuthDisabledMiniApp)}</label>
+          <label class="between" style="cursor:pointer"><span>Отключить для APK</span>${renderToggleHtml(`onchange="updSys({tgAuthDisabledApk:this.checked},true)"`, st.tgAuthDisabledApk)}</label>
+          <label class="between" style="cursor:pointer"><span>Отключить для Telegram (Mini App / Web)</span>${renderToggleHtml(`onchange="updSys({tgAuthDisabledMiniApp:this.checked},true)"`, st.tgAuthDisabledMiniApp)}</label>
         </div>
         <div class="gcard col" style="border-color:rgba(255,193,7,.5);gap:8px">
           <b>💳 Отключение способов оплаты (APK / Telegram)</b>
           <div style="border-top:1px solid rgba(255,255,255,.08);padding-top:6px" class="col">
             <b>🪙 Монеты</b>
-            <label class="between"><span>Отключить везде</span><input type="checkbox" ${(st.payCoinsDisabledApk&&st.payCoinsDisabledTg)?'checked':''} onchange="updSys({payCoinsDisabledApk:this.checked,payCoinsDisabledTg:this.checked},true)"/></label>
-            <label class="between"><span>Отключить в APK</span><input type="checkbox" ${st.payCoinsDisabledApk?'checked':''} onchange="updSys({payCoinsDisabledApk:this.checked},true)"/></label>
-            <label class="between"><span>Отключить в Telegram</span><input type="checkbox" ${st.payCoinsDisabledTg?'checked':''} onchange="updSys({payCoinsDisabledTg:this.checked},true)"/></label>
+            <label class="between" style="cursor:pointer"><span>Отключить везде</span>${renderToggleHtml(`onchange="updSys({payCoinsDisabledApk:this.checked,payCoinsDisabledTg:this.checked},true)"`, st.payCoinsDisabledApk&&st.payCoinsDisabledTg)}</label>
+            <label class="between" style="cursor:pointer"><span>Отключить в APK</span>${renderToggleHtml(`onchange="updSys({payCoinsDisabledApk:this.checked},true)"`, st.payCoinsDisabledApk)}</label>
+            <label class="between" style="cursor:pointer"><span>Отключить в Telegram</span>${renderToggleHtml(`onchange="updSys({payCoinsDisabledTg:this.checked},true)"`, st.payCoinsDisabledTg)}</label>
           </div>
           <div style="border-top:1px solid rgba(255,255,255,.08);padding-top:6px" class="col">
             <b>💎 GRAM (TON / Gram Wallet / @wallet)</b>
-            <label class="between"><span>Отключить везде</span><input type="checkbox" ${(st.payGramDisabledApk&&st.payGramDisabledTg)?'checked':''} onchange="updSys({payGramDisabledApk:this.checked,payGramDisabledTg:this.checked},true)"/></label>
-            <label class="between"><span>Отключить в APK</span><input type="checkbox" ${st.payGramDisabledApk?'checked':''} onchange="updSys({payGramDisabledApk:this.checked},true)"/></label>
-            <label class="between"><span>Отключить в Telegram</span><input type="checkbox" ${st.payGramDisabledTg?'checked':''} onchange="updSys({payGramDisabledTg:this.checked},true)"/></label>
+            <label class="between" style="cursor:pointer"><span>Отключить везде</span>${renderToggleHtml(`onchange="updSys({payGramDisabledApk:this.checked,payGramDisabledTg:this.checked},true)"`, st.payGramDisabledApk&&st.payGramDisabledTg)}</label>
+            <label class="between" style="cursor:pointer"><span>Отключить в APK</span>${renderToggleHtml(`onchange="updSys({payGramDisabledApk:this.checked},true)"`, st.payGramDisabledApk)}</label>
+            <label class="between" style="cursor:pointer"><span>Отключить в Telegram</span>${renderToggleHtml(`onchange="updSys({payGramDisabledTg:this.checked},true)"`, st.payGramDisabledTg)}</label>
           </div>
           <div style="border-top:1px solid rgba(255,255,255,.08);padding-top:6px" class="col">
             <b>⭐ Telegram Stars</b>
-            <label class="between"><span>Отключить везде</span><input type="checkbox" ${(st.payStarsDisabledApk&&st.payStarsDisabledTg)?'checked':''} onchange="updSys({payStarsDisabledApk:this.checked,payStarsDisabledTg:this.checked},true)"/></label>
-            <label class="between"><span>Отключить в APK</span><input type="checkbox" ${st.payStarsDisabledApk?'checked':''} onchange="updSys({payStarsDisabledApk:this.checked},true)"/></label>
-            <label class="between"><span>Отключить в Telegram</span><input type="checkbox" ${st.payStarsDisabledTg?'checked':''} onchange="updSys({payStarsDisabledTg:this.checked},true)"/></label>
+            <label class="between" style="cursor:pointer"><span>Отключить везде</span>${renderToggleHtml(`onchange="updSys({payStarsDisabledApk:this.checked,payStarsDisabledTg:this.checked},true)"`, st.payStarsDisabledApk&&st.payStarsDisabledTg)}</label>
+            <label class="between" style="cursor:pointer"><span>Отключить в APK</span>${renderToggleHtml(`onchange="updSys({payStarsDisabledApk:this.checked},true)"`, st.payStarsDisabledApk)}</label>
+            <label class="between" style="cursor:pointer"><span>Отключить в Telegram</span>${renderToggleHtml(`onchange="updSys({payStarsDisabledTg:this.checked},true)"`, st.payStarsDisabledTg)}</label>
           </div>
         </div>
         <div class="gcard col">
@@ -14160,7 +14755,7 @@ async function renderAdminSpecialSection(container){
           <input id="spBot" class="inp" placeholder="Username бота (без @)" value="${esc(st.starsBotUsername||'')}"/>
           <div class="row"><input id="sp10" type="number" class="inp" title="10д Stars" value="${st.stars10dPrice||50}"/><input id="sp30" type="number" class="inp" title="30д Stars" value="${st.stars30dPrice||100}"/><input id="spCps" type="number" step="0.5" class="inp" title="Монет за 1 Star" value="${st.coinsPerStar||5}"/></div>
           <div class="row"><input id="spGram" type="number" step="0.1" class="inp" title="Курс Gram ₽" value="${st.gramRubRate||350}"/><input id="spTon" class="inp" placeholder="TON кошелёк" value="${esc(st.tonWalletAddress||'')}"/></div>
-          <label class="between"><span>🧪 Тестовый режим оплат (Sandbox)</span><input type="checkbox" id="spSbx" ${st.paymentSandbox?'checked':''}/></label>
+          <label class="between" style="cursor:pointer"><span>🧪 Тестовый режим оплат (Sandbox)</span>${renderToggleHtml('id="spSbx"', st.paymentSandbox)}</label>
           <button class="btn btn-cyan btn-sm" onclick="updSys({starsBotUsername:document.getElementById('spBot').value,stars10dPrice:Number(document.getElementById('sp10').value),stars30dPrice:Number(document.getElementById('sp30').value),coinsPerStar:Number(document.getElementById('spCps').value),gramRubRate:Number(document.getElementById('spGram').value),tonWalletAddress:document.getElementById('spTon').value,paymentSandbox:document.getElementById('spSbx').checked})">Сохранить тарифы и кошелёк</button>
         </div>
         <div class="gcard col" style="border-color:rgba(255,193,7,.45)">
@@ -14179,10 +14774,10 @@ async function updSys(patch, refreshAdmin=false){
 }
 
 // ============================================================================
-// NAVIGATION BAR & MAIN RENDER LOOP + HEARTBEAT
+// NAVIGATION BAR, FLOATING INTERACTIVE CONTROLS & MAIN RENDER LOOP
 // ============================================================================
-function renderBottomBar(){
-  if (!S.user || S.activeRoom || (S.tab==='admin' && S.adminSection!=='menu')) return '';
+function _getNavTabs(){
+  if (!S.user || S.activeRoom || (S.tab==='admin' && S.adminSection!=='menu')) return [];
   const tabs = [
     { id:'catalog', lbl:'Каталог', svg:'<svg viewBox="0 0 24 24" fill="currentColor"><path d="M4 6h16v2H4zm0 5h16v2H4zm0 5h16v2H4z"/></svg>' },
     { id:'chats', lbl:'Чаты', svg:'<svg viewBox="0 0 24 24" fill="currentColor"><path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2z"/></svg>', badge: S.rooms.reduce((a,r)=>a+(r.unreadCount||0),0) },
@@ -14190,27 +14785,72 @@ function renderBottomBar(){
   ];
   if (S.user.hasAnyAdminHub) tabs.push({ id:'admin', lbl:'Админка', svg:'<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4z"/></svg>' });
   tabs.push({ id:'settings', lbl:'Настройки', svg:'<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z"/></svg>' });
-
+  return tabs;
+}
+function syncBottomBar(){
+  const host = document.getElementById('bottomBarHost');
+  if (!host) return;
+  const tabs = _getNavTabs();
+  if (!tabs.length){ host.innerHTML = ''; return; }
+  const key = tabs.map(t=>t.id).join(',');
   const idx = Math.max(0, tabs.findIndex(t=>t.id===S.tab));
   const pctW = 100 / tabs.length;
-  return `<div class="bottom-bar-wrap"><div class="bottom-bar">
-    <div class="nav-pill" style="width:calc(${pctW}% - 3px);transform:translateX(${idx*100}%)"></div>
-    ${tabs.map(t=>`<button class="nav-item ${S.tab===t.id?'active':''}" onclick="switchTab('${t.id}')">
-      ${t.svg}<span>${t.lbl}</span>
-      ${t.badge>0?`<span class="nav-badge">${t.badge>99?'99+':t.badge}</span>`:''}
-    </button>`).join('')}
-  </div></div>`;
+  const existing = host.querySelector('.bottom-bar');
+  if (!existing || existing.getAttribute('data-keys') !== key){
+    host.innerHTML = `<div class="bottom-bar-wrap"><div class="bottom-bar" data-keys="${key}">
+      <div class="nav-pill" style="width:calc(${pctW}% - 3px);transform:translateX(${idx*100}%)"></div>
+      ${tabs.map(t=>`<button class="nav-item ${S.tab===t.id?'active':''}" data-tab="${t.id}" onclick="switchTab('${t.id}')">
+        ${t.svg}<span>${t.lbl}</span>
+        ${t.badge>0?`<span class="nav-badge">${t.badge>99?'99+':t.badge}</span>`:''}
+      </button>`).join('')}
+    </div></div>`;
+  } else {
+    const pill = existing.querySelector('.nav-pill');
+    if (pill) pill.style.transform = `translateX(${idx*100}%)`;
+    tabs.forEach(t=>{
+      const btn = existing.querySelector(`.nav-item[data-tab="${t.id}"]`);
+      if (!btn) return;
+      btn.classList.toggle('active', S.tab === t.id);
+      let bdg = btn.querySelector('.nav-badge');
+      if (t.badge > 0){
+        if (!bdg){ bdg = document.createElement('span'); bdg.className = 'nav-badge'; btn.appendChild(bdg); }
+        bdg.textContent = t.badge > 99 ? '99+' : String(t.badge);
+      } else if (bdg) {
+        bdg.remove();
+      }
+    });
+  }
+}
+
+function _tabDataSig(tabId){
+  if (tabId === 'catalog') return (S.materials||[]).map(m=>`${m.id}:${m.locked?1:0}:${m.title}:${m.isPremium?1:0}:${m.hasAnswerBlob?1:0}`).join('|');
+  if (tabId === 'chats') return (S.rooms||[]).map(r=>`${r.id}:${r.unreadCount}:${r.lastMessageAt}:${r.lastMessage}`).join('|');
+  if (tabId === 'ai') return (S.aiChats||[]).map(c=>`${c.id}:${c.updatedAt}:${c.messagesCount}`).join('|');
+  if (tabId === 'settings') return `${S.user?.coins}:${S.user?.isPremium}:${S.user?.activeBgId}:${(S.shopBgs||[]).length}:${S.referrals?.totalAllTimeEarned||0}:${S.unseenNoticeCount}`;
+  return '';
 }
 
 async function switchTab(tabId){
+  const changed = S.tab !== tabId;
   S.tab = tabId;
   if (tabId === 'admin') S.adminSection = 'menu';
+  const navSeq = ++S._navSeq;
+  S._animateTab = changed;
   render();
+  S._animateTab = false;
   const safeRefresh = (fn, targetTab)=>{
+    const prevSig = _tabDataSig(targetTab);
     fn().then(()=>{
+      if (navSeq !== S._navSeq || S.tab !== targetTab) return;
+      const newSig = _tabDataSig(targetTab);
+      if (newSig === prevSig) return;
       const tag = document.activeElement && document.activeElement.tagName;
-      if (S.tab === targetTab && tag !== 'INPUT' && tag !== 'TEXTAREA' && !(targetTab === 'ai' && S.aiCurrent.streaming) && !(targetTab === 'chats' && S.activeRoom)){
+      if (tag !== 'INPUT' && tag !== 'TEXTAREA' && !(targetTab === 'ai' && S.aiCurrent.streaming) && !(targetTab === 'chats' && S.activeRoom)){
+        const sc = document.querySelector('#tabStage .screen-scroll');
+        const prevTop = sc ? sc.scrollTop : 0;
         render();
+        const sc2 = document.querySelector('#tabStage .screen-scroll');
+        if (sc2 && prevTop > 0) sc2.scrollTop = prevTop;
       }
     }).catch(()=>{});
   };
@@ -14233,13 +14873,172 @@ function render(){
   const privBypass = S.user.isAdmin || (S.user.isModerator && st.maintenanceAllowModerators) || (st.maintenanceAllowFastConnect && S.user.permissions?.fastConnect);
   if (st.maintenanceEnabled && !privBypass) return renderBlockedGate('maint');
 
-  root.innerHTML = `<div id="tabStage" style="flex:1;display:flex;flex-direction:column;overflow:hidden"></div>${renderBottomBar()}`;
+  if (!document.getElementById('tabStage') || !document.getElementById('bottomBarHost')){
+    root.innerHTML = `<div id="tabStage" style="flex:1;display:flex;flex-direction:column;overflow:hidden"></div><div id="bottomBarHost"></div>`;
+  }
   const stage = document.getElementById('tabStage');
+  stage.classList.toggle('tab-enter', !!S._animateTab);
   if (S.tab === 'catalog') renderCatalogScreen(stage);
   else if (S.tab === 'chats') renderChatsScreen(stage);
   else if (S.tab === 'ai') renderAiScreen(stage);
   else if (S.tab === 'settings') renderSettingsScreen(stage);
   else if (S.tab === 'admin') renderAdminHubScreen(stage);
+  syncBottomBar();
+  bindFloatingInteractiveControls();
+}
+
+function syncFloatingHud(){
+  const old = document.getElementById('floatingPillHud');
+  if (!isFloatingActive() || !S.user){ if (old) old.remove(); return; }
+  if (old) return;
+  const hud = document.createElement('div');
+  hud.id = 'floatingPillHud';
+  if (S.floatingHud.x != null && S.floatingHud.y != null){
+    hud.style.left = S.floatingHud.x + 'px';
+    hud.style.top = S.floatingHud.y + 'px';
+    hud.style.bottom = 'auto';
+  }
+  hud.style.transform = `rotate(${S.floatingHud.angle || 0}deg)`;
+  hud.innerHTML = `
+    <span class="hud-btn" id="fhDrag" title="Перетаскивать">⠿</span>
+    <button class="hud-btn" onclick="switchTab('catalog')">📚</button>
+    <button class="hud-btn" onclick="switchTab('chats')">💬</button>
+    <button class="hud-btn" onclick="switchTab('ai')">🤖</button>
+    <button class="hud-btn" onclick="switchTab('settings')">⚙️</button>
+    <button class="hud-btn" id="fhRot" title="Крутить">↻</button>
+  `;
+  document.body.appendChild(hud);
+  let dragging = false, sx=0, sy=0, bx=0, by=0;
+  hud.addEventListener('pointerdown', e=>{
+    if (e.target.id === 'fhRot' || e.target.closest('button')) return;
+    dragging = true;
+    const rc = hud.getBoundingClientRect();
+    sx = e.clientX; sy = e.clientY; bx = rc.left; by = rc.top;
+    hud.setPointerCapture?.(e.pointerId);
+  });
+  hud.addEventListener('pointermove', e=>{
+    if (!dragging) return;
+    const nx = Math.max(6, Math.min(window.innerWidth - hud.offsetWidth - 6, bx + (e.clientX - sx)));
+    const ny = Math.max(8, Math.min(window.innerHeight - hud.offsetHeight - 8, by + (e.clientY - sy)));
+    hud.style.left = nx + 'px'; hud.style.top = ny + 'px'; hud.style.bottom = 'auto';
+    S.floatingHud.x = nx; S.floatingHud.y = ny;
+  });
+  hud.addEventListener('pointerup', ()=>{ dragging = false; });
+  document.getElementById('fhRot').onclick = ()=>{
+    S.floatingHud.angle = ((S.floatingHud.angle || 0) + 45) % 360;
+    hud.style.transition = 'transform .26s cubic-bezier(.34,1.5,.64,1)';
+    hud.style.transform = `rotate(${S.floatingHud.angle}deg)`;
+  };
+}
+function applyFloatingMode(){
+  const on = isFloatingActive();
+  document.body.classList.toggle('floating-on', on);
+  syncFloatingHud();
+}
+function bindFloatingInteractiveControls(){
+  if (!isFloatingActive()) return;
+  syncFloatingHud();
+  document.querySelectorAll('.tg-sw:not([data-fb])').forEach(sw=>{
+    sw.setAttribute('data-fb','1');
+    const inp = sw.querySelector('input');
+    const knob = sw.querySelector('.tg-sw-knob');
+    if (!inp || !knob || inp.disabled) return;
+    let sx=0, dragging=false, baseTx=0;
+    sw.addEventListener('pointerdown', e=>{
+      if (inp.disabled) return;
+      sx = e.clientX; dragging = false;
+      baseTx = inp.checked ? 22 : 0;
+    });
+    sw.addEventListener('pointermove', e=>{
+      const dx = e.clientX - sx;
+      if (Math.abs(dx) > 5) dragging = true;
+      if (!dragging) return;
+      const tx = Math.max(0, Math.min(22, baseTx + dx));
+      knob.style.transition = 'none';
+      knob.style.transform = `translateX(${tx}px)`;
+    });
+    sw.addEventListener('pointerup', e=>{
+      knob.style.transition = '';
+      knob.style.transform = '';
+      if (!dragging) return;
+      const dx = e.clientX - sx;
+      const want = (baseTx + dx) > 11;
+      if (want !== inp.checked){
+        inp.checked = want;
+        inp.dispatchEvent(new Event('change', { bubbles:true }));
+      }
+      e.preventDefault();
+    });
+  });
+  document.querySelectorAll('.seg-box:not([data-fb])').forEach(box=>{
+    box.setAttribute('data-fb','1');
+    const thumb = box.querySelector('.seg-thumb');
+    const btns = Array.from(box.querySelectorAll('.seg-btn'));
+    if (!thumb || btns.length < 2) return;
+    let sx=0, moved=false, activeIdx=Math.max(0, btns.findIndex(b=>b.classList.contains('active')));
+    box.addEventListener('pointerdown', e=>{ sx=e.clientX; moved=false; activeIdx=Math.max(0, btns.findIndex(b=>b.classList.contains('active'))); });
+    box.addEventListener('pointermove', e=>{
+      const dx = e.clientX - sx;
+      if (Math.abs(dx) > 6) moved = true;
+      if (!moved) return;
+      const bw = box.clientWidth / btns.length;
+      const px = Math.max(0, Math.min(box.clientWidth - bw, activeIdx * bw + dx));
+      thumb.style.transition = 'none';
+      thumb.style.transform = `translateX(${px}px)`;
+    });
+    box.addEventListener('pointerup', e=>{
+      thumb.style.transition = '';
+      thumb.style.transform = `translateX(${activeIdx * 100}%)`;
+      if (!moved) return;
+      const rc = box.getBoundingClientRect();
+      const idx = Math.max(0, Math.min(btns.length - 1, Math.floor(((e.clientX - rc.left) / Math.max(1, rc.width)) * btns.length)));
+      if (idx !== activeIdx && btns[idx] && !btns[idx].disabled) btns[idx].click();
+    });
+  });
+  const bb = document.querySelector('.bottom-bar:not([data-fb])');
+  if (bb){
+    bb.setAttribute('data-fb','1');
+    const pill = bb.querySelector('.nav-pill');
+    const items = Array.from(bb.querySelectorAll('.nav-item'));
+    if (pill && items.length >= 2){
+      let sx=0, moved=false, curIdx=0;
+      bb.addEventListener('pointerdown', e=>{ sx=e.clientX; moved=false; curIdx=Math.max(0, items.findIndex(x=>x.classList.contains('active'))); });
+      bb.addEventListener('pointermove', e=>{
+        const dx = e.clientX - sx;
+        if (Math.abs(dx) > 8) moved = true;
+        if (!moved) return;
+        const iw = bb.clientWidth / items.length;
+        const px = Math.max(0, Math.min(bb.clientWidth - iw, curIdx * iw + dx));
+        pill.style.transition = 'none';
+        pill.style.transform = `translateX(${px}px) rotate(${Math.max(-6,Math.min(6,dx*0.04))}deg)`;
+      });
+      bb.addEventListener('pointerup', e=>{
+        pill.style.transition = '';
+        pill.style.transform = `translateX(${curIdx * 100}%)`;
+        if (!moved) return;
+        const rc = bb.getBoundingClientRect();
+        const idx = Math.max(0, Math.min(items.length - 1, Math.floor(((e.clientX - rc.left) / Math.max(1, rc.width)) * items.length)));
+        const tid = items[idx]?.getAttribute('data-tab');
+        if (tid && tid !== S.tab) switchTab(tid);
+      });
+    }
+  }
+  document.querySelectorAll('.btn:not(.is-unavail):not([data-fb]), .chip:not([data-fb])').forEach(el=>{
+    el.setAttribute('data-fb','1');
+    let sx=0, sy=0, moved=false;
+    el.addEventListener('pointerdown', e=>{ sx=e.clientX; sy=e.clientY; moved=false; });
+    el.addEventListener('pointermove', e=>{
+      const dx=e.clientX-sx, dy=e.clientY-sy;
+      if (Math.hypot(dx,dy)>5) moved=true;
+      if (!moved) return;
+      const cx=Math.max(-14,Math.min(14,dx*0.35)), cy=Math.max(-10,Math.min(10,dy*0.35));
+      el.style.transition='none';
+      el.style.transform=`translate(${cx}px,${cy}px) rotate(${cx*0.45}deg) scale(1.04)`;
+    });
+    const resetEl = ()=>{ el.style.transition='transform .28s cubic-bezier(.34,1.5,.64,1)'; el.style.transform=''; };
+    el.addEventListener('pointerup', resetEl);
+    el.addEventListener('pointercancel', resetEl);
+  });
 }
 
 async function onUserReady(){
@@ -14250,7 +15049,11 @@ async function onUserReady(){
   Promise.all([loadMaterials(), loadRooms(), loadAiChats(), loadSettingsData()]).then(()=>{
     const tag = document.activeElement && document.activeElement.tagName;
     if (!S.aiCurrent.streaming && !S.activeRoom && tag !== 'INPUT' && tag !== 'TEXTAREA'){
+      const sc = document.querySelector('#tabStage .screen-scroll');
+      const prevTop = sc ? sc.scrollTop : 0;
       render();
+      const sc2 = document.querySelector('#tabStage .screen-scroll');
+      if (sc2 && prevTop > 0) sc2.scrollTop = prevTop;
     }
   }).catch(()=>{ if (!hadCache) render(); });
   if (S.activePollTimer) clearInterval(S.activePollTimer);
@@ -14705,6 +15508,7 @@ def create_app() -> web.Application:
     app.router.add_get("/api/support/tickets", api_support_list)
     app.router.add_post("/api/support/tickets", api_support_create)
     app.router.add_get("/api/support/tickets/{ticket_id}/media", api_support_media_blob)
+    app.router.add_post("/api/support/tickets/{ticket_id}/claim", api_support_claim)
     app.router.add_post("/api/support/tickets/{ticket_id}/reply", api_support_reply)
 
     # Mini App In-App Admin Hub
