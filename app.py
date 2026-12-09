@@ -113,6 +113,7 @@ DB_POOL: Optional[ConnectionPool] = None
 HTTP_SESSION: Optional[aiohttp.ClientSession] = None
 BOT_POLL_TASK: Optional[asyncio.Task] = None
 LOGIN_ALERTS_TASK: Optional[asyncio.Task] = None
+REALTIME_NOTIFY_TASK: Optional[asyncio.Task] = None
 BOT_ME_USERNAME: str = BOT_USERNAME
 
 # Embedded zlib+base64 compressed geo/world_vector.json (populated for 100% single-file portability)
@@ -835,6 +836,13 @@ def init_bot_tables() -> None:
                     sent_stamp TIMESTAMP NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_banka_tg_login_alerts_pending ON banka_tg_login_alerts (status_tag, alert_uid ASC);
+
+                CREATE TABLE IF NOT EXISTS banka_bot_notify_state (
+                    state_key VARCHAR(64) PRIMARY KEY,
+                    last_id BIGINT NOT NULL DEFAULT 0,
+                    payload_json TEXT DEFAULT ''
+                );
+                ALTER TABLE banka_bot_notify_state ADD COLUMN IF NOT EXISTS payload_json TEXT DEFAULT '';
 
                 CREATE INDEX IF NOT EXISTS idx_study_archive_desc ON banka_study_archive (arc_uid DESC);
                 CREATE INDEX IF NOT EXISTS idx_chat_messages_room_msg ON banka_chat_messages (room_uid, msg_uid DESC);
@@ -3005,6 +3013,7 @@ def _miniapp_keyboard() -> dict[str, Any]:
     if PUBLIC_URL:
         rows.append([{"text": "🚀 Открыть GDZgo", "web_app": {"url": PUBLIC_URL}}])
     rows.append([{"text": "💎 Магазин (GRAM / @wallet / Stars)", "callback_data": "bot_shop:menu"}])
+    rows.append([{"text": "🔔 Уведомления", "callback_data": "notif:menu"}])
     return {"inline_keyboard": rows}
 
 
@@ -3023,9 +3032,9 @@ def _bot2_get_linked_gdz_user(conn: psycopg.Connection, tg_uid: int) -> Optional
         row = cur.fetchone()
         if row:
             return row
-        cur.execute("SELECT gdz_user_id FROM banka_bot_users WHERE tg_user_id=%s", (tg_uid,))
+        cur.execute("SELECT COALESCE(NULLIF(linked_gdz_uid, 0), NULLIF(gdz_user_id, 0), 0) AS gid FROM banka_bot_users WHERE tg_user_id=%s", (tg_uid,))
         bu = cur.fetchone()
-        gid = int((bu or {}).get("gdz_user_id") or 0)
+        gid = int((bu or {}).get("gid") or 0)
         if gid > 0:
             cur.execute(f"SELECT {USER_SELECT_SQL} FROM banka_profiles_vault WHERE rec_uid=%s LIMIT 1", (gid,))
             return cur.fetchone()
@@ -3480,8 +3489,8 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
                             (cb_tg_uid, cb_tg_uname[:120], int(u_row["rec_uid"]), u_row["entry_tag"], tok),
                         )
                         cur.execute(
-                            "UPDATE banka_bot_users SET gdz_user_id=%s, gdz_login=%s, last_active_at=CURRENT_TIMESTAMP WHERE tg_user_id=%s",
-                            (u_row["rec_uid"], u_row["entry_tag"], cb_tg_uid),
+                            "UPDATE banka_bot_users SET gdz_user_id=%s, gdz_login=%s, linked_gdz_uid=%s, linked_gdz_login=%s, last_active_at=CURRENT_TIMESTAMP WHERE tg_user_id=%s",
+                            (u_row["rec_uid"], u_row["entry_tag"], u_row["rec_uid"], u_row["entry_tag"], cb_tg_uid),
                         )
                         return "ok_bind", req_row, u_row
                     if req_mode == "LOGIN_PINNED":
@@ -3503,8 +3512,8 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
                             (cb_tg_uid, cb_tg_uname[:120], int(u_row["rec_uid"]), u_row["entry_tag"], tok),
                         )
                         cur.execute(
-                            "UPDATE banka_bot_users SET gdz_user_id=%s, gdz_login=%s, last_active_at=CURRENT_TIMESTAMP WHERE tg_user_id=%s",
-                            (u_row["rec_uid"], u_row["entry_tag"], cb_tg_uid),
+                            "UPDATE banka_bot_users SET gdz_user_id=%s, gdz_login=%s, linked_gdz_uid=%s, linked_gdz_login=%s, last_active_at=CURRENT_TIMESTAMP WHERE tg_user_id=%s",
+                            (u_row["rec_uid"], u_row["entry_tag"], u_row["rec_uid"], u_row["entry_tag"], cb_tg_uid),
                         )
                         queue_login_alert(
                             conn,
@@ -3531,7 +3540,10 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
                         """,
                         (cb_tg_uid, cb_tg_uname[:120], int(u_row["rec_uid"]), u_row["entry_tag"], tok),
                     )
-                    cur.execute("UPDATE banka_bot_users SET gdz_user_id=%s, gdz_login=%s WHERE tg_user_id=%s", (u_row["rec_uid"], u_row["entry_tag"], cb_tg_uid))
+                    cur.execute(
+                        "UPDATE banka_bot_users SET gdz_user_id=%s, gdz_login=%s, linked_gdz_uid=%s, linked_gdz_login=%s WHERE tg_user_id=%s",
+                        (u_row["rec_uid"], u_row["entry_tag"], u_row["rec_uid"], u_row["entry_tag"], cb_tg_uid),
+                    )
                     ev_kind = "РЕГИСТРАЦИЯ" if is_new else "ВХОД"
                     queue_login_alert(
                         conn,
@@ -3835,6 +3847,97 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
             if cancelled and chat_id and msg_id:
                 await tg_api("deleteMessage", {"chat_id": chat_id, "message_id": msg_id})
                 await tg_send_text(int(chat_id), "❌ Заказ GRAM отменён.")
+        elif data in ("notif:menu", "notif:toggle_chats", "notif:toggle_support", "notif:mute_chats", "notif:mute_support"):
+            gdz_u = await run_db(lambda c: _bot2_get_linked_gdz_user(c, cb_tg_uid))
+            if not gdz_u:
+                await tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Сначала привяжите аккаунт GDZgo (/link или Mini App)", "show_alert": True})
+                return
+            uid_b = int(gdz_u["rec_uid"])
+
+            def _upd_notif(conn):
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT rec_uid, entry_tag, rank_badge, perms_json,
+                               COALESCE(notify_chats_tg, TRUE) AS notify_chats_tg,
+                               COALESCE(notify_support_tg, TRUE) AS notify_support_tg
+                        FROM banka_profiles_vault
+                        WHERE rec_uid=%s
+                        """,
+                        (uid_b,),
+                    )
+                    prof = cur.fetchone()
+                    if not prof:
+                        return None, False, False
+                    cc = bool(prof["notify_chats_tg"])
+                    cs = bool(prof["notify_support_tg"])
+                    if data == "notif:toggle_chats":
+                        cc = not cc
+                        cur.execute("UPDATE banka_profiles_vault SET notify_chats_tg=%s WHERE rec_uid=%s", (cc, uid_b))
+                    elif data == "notif:mute_chats":
+                        cc = False
+                        cur.execute("UPDATE banka_profiles_vault SET notify_chats_tg=FALSE WHERE rec_uid=%s", (uid_b,))
+                    elif data == "notif:toggle_support":
+                        cs = not cs
+                        cur.execute("UPDATE banka_profiles_vault SET notify_support_tg=%s WHERE rec_uid=%s", (cs, uid_b))
+                    elif data == "notif:mute_support":
+                        cs = False
+                        cur.execute("UPDATE banka_profiles_vault SET notify_support_tg=FALSE WHERE rec_uid=%s", (uid_b,))
+                    return prof, cc, cs
+
+            prof, cur_chats, cur_supp = await run_db(_upd_notif)
+            if not prof:
+                await tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Профиль не найден", "show_alert": True})
+                return
+            if data == "notif:toggle_chats":
+                await tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Уведомления чатов включены 🔔" if cur_chats else "Уведомления чатов отключены 🔕"})
+            elif data == "notif:mute_chats":
+                await tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "🔕 Уведомления о сообщениях в чатах отключены"})
+                if chat_id and msg_id:
+                    await tg_api("editMessageReplyMarkup", {"chat_id": chat_id, "message_id": msg_id, "reply_markup": {"inline_keyboard": []}})
+                return
+            elif data == "notif:toggle_support":
+                await tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Уведомления о жалобах включены 🔔" if cur_supp else "Уведомления о жалобах отключены 🔕"})
+            elif data == "notif:mute_support":
+                await tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "🔕 Уведомления о жалобах отключены"})
+                if chat_id and msg_id:
+                    await tg_api("editMessageReplyMarkup", {"chat_id": chat_id, "message_id": msg_id, "reply_markup": {"inline_keyboard": []}})
+                return
+            else:
+                await tg_api("answerCallbackQuery", {"callback_query_id": cb_id})
+
+            role_u = str(prof.get("rank_badge") or "STUDENT").upper()
+            try:
+                perms_u = json.loads(prof.get("perms_json") or "{}")
+                if not isinstance(perms_u, dict):
+                    perms_u = {}
+            except Exception:
+                perms_u = {}
+            is_staff_sup = role_u == "ADMIN" or (role_u == "MODERATOR" and (bool(perms_u.get("answerSupportTickets")) or bool(perms_u.get("viewTechSupport"))))
+            kb_n = {
+                "inline_keyboard": [
+                    [{"text": f"{'🔔' if cur_chats else '🔕'} Чаты и ЛС: {'Включены' if cur_chats else 'Отключены'}", "callback_data": "notif:toggle_chats"}],
+                    [{"text": f"{'🔔' if cur_supp else '🔕'} {'Жалобы и статусы' if is_staff_sup else 'Статус моих жалоб'}: {'Включены' if cur_supp else 'Отключены'}", "callback_data": "notif:toggle_support"}],
+                    [{"text": "⬅️ Магазин и меню", "callback_data": "bot_shop:menu"}],
+                ]
+            }
+            supp_line = (
+                f"• Новые жалобы и статусы: <b>{'Включены' if cur_supp else 'Отключены'}</b>\n"
+                if is_staff_sup
+                else f"• Статус ваших жалоб: <b>{'Включены' if cur_supp else 'Отключены'}</b>\n"
+            )
+            msg_n = (
+                f"🔔 <b>Настройки уведомлений в Telegram</b>\n"
+                f"Аккаунт: <code>@{html_lib.escape(str(prof['entry_tag']))}</code>\n\n"
+                f"• Чаты и ЛС: <b>{'Включены' if cur_chats else 'Отключены'}</b>\n"
+                f"{supp_line}"
+            )
+            cid_num = int(chat_id or cb_tg_uid)
+            if msg_id and data.startswith("notif:toggle_"):
+                res_ed = await tg_api("editMessageText", {"chat_id": cid_num, "message_id": msg_id, "text": msg_n, "parse_mode": "HTML", "reply_markup": kb_n})
+                if res_ed.get("ok"):
+                    return
+            await tg_send_text(cid_num, msg_n, reply_markup=kb_n)
         else:
             await tg_api("answerCallbackQuery", {"callback_query_id": cb_id})
         return
@@ -3943,11 +4046,42 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
             "Команды:\n"
             "<code>/shop</code> — магазин (Stars, GRAM Wallet, @wallet)\n"
             "<code>/gram</code> — оплата в GRAM (Gram Wallet и @wallet)\n"
+            "<code>/notify</code> — настройки уведомлений о ЛС, чатах и жалобах\n"
             "<code>/link логин пароль</code> — закрепить аккаунт за Telegram для входа без пароля\n"
             "<code>/unlink</code> — открепить аккаунт от Telegram\n"
             "<code>/pay КОД</code> — оплатить заказ Telegram Stars"
         )
         await tg_send_text(chat_id, welcome, reply_markup=_miniapp_keyboard())
+        return
+
+    if text.startswith("/notify") or text.startswith("/notifications"):
+        gdz_u = await run_db(lambda c: _bot2_get_linked_gdz_user(c, tg_uid))
+        if not gdz_u:
+            await _bot2_send_need_link(chat_id)
+            return
+        cur_chats = True if gdz_u.get("notify_chats_tg") is None else bool(gdz_u.get("notify_chats_tg"))
+        cur_supp = True if gdz_u.get("notify_support_tg") is None else bool(gdz_u.get("notify_support_tg"))
+        role_u = str(gdz_u.get("rank_badge") or "STUDENT").upper()
+        try:
+            perms_u = json.loads(gdz_u.get("perms_json") or "{}")
+            if not isinstance(perms_u, dict):
+                perms_u = {}
+        except Exception:
+            perms_u = {}
+        is_staff_sup = role_u == "ADMIN" or (role_u == "MODERATOR" and (bool(perms_u.get("answerSupportTickets")) or bool(perms_u.get("viewTechSupport"))))
+        kb_n = {
+            "inline_keyboard": [
+                [{"text": f"{'🔔' if cur_chats else '🔕'} Чаты и ЛС: {'Включены' if cur_chats else 'Отключены'}", "callback_data": "notif:toggle_chats"}],
+                [{"text": f"{'🔔' if cur_supp else '🔕'} {'Жалобы и статусы' if is_staff_sup else 'Статус моих жалоб'}: {'Включены' if cur_supp else 'Отключены'}", "callback_data": "notif:toggle_support"}],
+            ]
+        }
+        await tg_send_text(
+            chat_id,
+            f"🔔 <b>Настройки уведомлений в Telegram</b>\nАккаунт: <code>@{html_lib.escape(str(gdz_u['entry_tag']))}</code>\n\n"
+            f"• Чаты и ЛС: <b>{'Включены' if cur_chats else 'Отключены'}</b>\n"
+            f"• {'Новые жалобы и статусы' if is_staff_sup else 'Статус ваших жалоб'}: <b>{'Включены' if cur_supp else 'Отключены'}</b>",
+            reply_markup=kb_n,
+        )
         return
 
     if text.startswith("/shop") or text.startswith("/gram"):
@@ -3976,7 +4110,10 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
                     return None
                 cur.execute("UPDATE banka_profiles_vault SET tg_user_id=NULL WHERE tg_user_id=%s AND rec_uid<>%s", (tg_uid, u["rec_uid"]))
                 cur.execute("UPDATE banka_profiles_vault SET tg_user_id=%s WHERE rec_uid=%s", (tg_uid, u["rec_uid"]))
-                cur.execute("UPDATE banka_bot_users SET gdz_user_id=%s, gdz_login=%s WHERE tg_user_id=%s", (u["rec_uid"], u["entry_tag"], tg_uid))
+                cur.execute(
+                    "UPDATE banka_bot_users SET gdz_user_id=%s, gdz_login=%s, linked_gdz_uid=%s, linked_gdz_login=%s WHERE tg_user_id=%s",
+                    (u["rec_uid"], u["entry_tag"], u["rec_uid"], u["entry_tag"], tg_uid),
+                )
                 return u
 
         linked = await run_db(_link)
@@ -3990,7 +4127,7 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
         def _unlink(conn):
             with conn.cursor() as cur:
                 cur.execute("UPDATE banka_profiles_vault SET tg_user_id=NULL WHERE tg_user_id=%s", (tg_uid,))
-                cur.execute("UPDATE banka_bot_users SET gdz_user_id=0, gdz_login='' WHERE tg_user_id=%s", (tg_uid,))
+                cur.execute("UPDATE banka_bot_users SET gdz_user_id=0, gdz_login='', linked_gdz_uid=0, linked_gdz_login='' WHERE tg_user_id=%s", (tg_uid,))
         await run_db(_unlink)
         await tg_send_text(chat_id, "🔓 Закрепление аккаунта GDZgo за вашим Telegram снято.", reply_markup=_miniapp_keyboard())
         return
@@ -4540,6 +4677,232 @@ async def login_alerts_worker() -> None:
         except Exception as e:
             log.warning("login_alerts_worker error: %s", e)
         await asyncio.sleep(3)
+
+
+def _bot2_staff_can_receive_support_alerts(row: dict[str, Any]) -> bool:
+    role = str(row.get("rank_badge") or "STUDENT").upper()
+    if role == "ADMIN":
+        return True
+    if role != "MODERATOR":
+        return False
+    raw = str(row.get("perms_json") or "").strip()
+    if not raw:
+        return False
+    try:
+        perms = json.loads(raw)
+        return isinstance(perms, dict) and (bool(perms.get("answerSupportTickets")) or bool(perms.get("viewTechSupport")))
+    except Exception:
+        return False
+
+
+async def bot2_realtime_notifications_worker() -> None:
+    if not BOT_TOKEN:
+        return
+    while True:
+        try:
+            def _poll(conn):
+                support_deliveries: list[tuple[int, int]] = []
+                author_status_deliveries: list[tuple[int, int, str]] = []
+                chat_deliveries: list[tuple[int, str, str]] = []
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT state_key, last_id, COALESCE(payload_json, '') AS payload_json
+                        FROM banka_bot_notify_state
+                        WHERE state_key IN ('bot2_support_last_id', 'bot2_chat_last_id', 'bot2_author_ticket_statuses')
+                        FOR UPDATE
+                        """
+                    )
+                    state_rows = {str(r["state_key"]): r for r in cur.fetchall()}
+
+                    if "bot2_support_last_id" not in state_rows:
+                        cur.execute("SELECT COALESCE(MAX(ticket_uid), 0) AS mx FROM banka_support_tickets")
+                        last_sup = int((cur.fetchone() or {}).get("mx") or 0)
+                        cur.execute(
+                            "INSERT INTO banka_bot_notify_state (state_key, last_id, payload_json) VALUES ('bot2_support_last_id', %s, '') ON CONFLICT (state_key) DO NOTHING",
+                            (last_sup,),
+                        )
+                    else:
+                        last_sup = int(state_rows["bot2_support_last_id"]["last_id"] or 0)
+
+                    if "bot2_chat_last_id" not in state_rows:
+                        cur.execute("SELECT COALESCE(MAX(msg_uid), 0) AS mx FROM banka_chat_messages")
+                        last_chat = int((cur.fetchone() or {}).get("mx") or 0)
+                        cur.execute(
+                            "INSERT INTO banka_bot_notify_state (state_key, last_id, payload_json) VALUES ('bot2_chat_last_id', %s, '') ON CONFLICT (state_key) DO NOTHING",
+                            (last_chat,),
+                        )
+                    else:
+                        last_chat = int(state_rows["bot2_chat_last_id"]["last_id"] or 0)
+
+                    cur.execute(
+                        """
+                        SELECT t.ticket_uid, t.author_uid, UPPER(COALESCE(t.status_tag, 'PENDING')) AS status_tag,
+                               COALESCE(
+                                   NULLIF(u.tg_user_id, 0),
+                                   (SELECT bu.tg_user_id FROM banka_bot_users bu WHERE COALESCE(bu.is_blocked, FALSE) = FALSE AND COALESCE(NULLIF(bu.linked_gdz_uid, 0), NULLIF(bu.gdz_user_id, 0), 0) = u.rec_uid ORDER BY bu.last_active_at DESC LIMIT 1),
+                                   0
+                               ) AS tg_user_id,
+                               COALESCE(u.notify_support_tg, TRUE) AS notify_support_tg,
+                               COALESCE(u.ban_flag, FALSE) AS ban_flag
+                        FROM banka_support_tickets t
+                        LEFT JOIN banka_profiles_vault u ON u.rec_uid = t.author_uid
+                        ORDER BY t.ticket_uid DESC
+                        LIMIT 300
+                        """
+                    )
+                    all_recent_tickets = cur.fetchall()
+                    cur_status_map = {str(int(r["ticket_uid"])): str(r["status_tag"]) for r in all_recent_tickets}
+                    if "bot2_author_ticket_statuses" not in state_rows:
+                        cur.execute(
+                            "INSERT INTO banka_bot_notify_state (state_key, last_id, payload_json) VALUES ('bot2_author_ticket_statuses', 0, %s) ON CONFLICT (state_key) DO NOTHING",
+                            (json.dumps(cur_status_map),),
+                        )
+                    else:
+                        try:
+                            prev_map = json.loads(str(state_rows["bot2_author_ticket_statuses"].get("payload_json") or "{}"))
+                            if not isinstance(prev_map, dict):
+                                prev_map = {}
+                        except Exception:
+                            prev_map = {}
+                        for tr in all_recent_tickets:
+                            tid_s = str(int(tr["ticket_uid"]))
+                            st_now = str(tr["status_tag"])
+                            st_prev = str(prev_map.get(tid_s) or "")
+                            if st_now in ("IN_REVIEW", "APPROVED", "REJECTED", "TECH_SECTION") and st_prev != st_now:
+                                tg_author = int(tr.get("tg_user_id") or 0)
+                                if tg_author > 0 and not bool(tr.get("ban_flag")) and bool(tr.get("notify_support_tg")):
+                                    author_status_deliveries.append((tg_author, int(tr["ticket_uid"]), st_now))
+                        if cur_status_map != prev_map:
+                            cur.execute(
+                                "UPDATE banka_bot_notify_state SET payload_json=%s WHERE state_key='bot2_author_ticket_statuses'",
+                                (json.dumps(cur_status_map),),
+                            )
+
+                    cur.execute("SELECT ticket_uid, author_uid FROM banka_support_tickets WHERE ticket_uid > %s ORDER BY ticket_uid ASC LIMIT 25", (last_sup,))
+                    new_tickets = cur.fetchall()
+                    if new_tickets:
+                        max_sup = max(int(t["ticket_uid"]) for t in new_tickets)
+                        cur.execute("SELECT COUNT(*) AS unrev FROM banka_support_tickets WHERE status_tag IN ('PENDING', 'IN_REVIEW')")
+                        unrev_cnt = int((cur.fetchone() or {}).get("unrev") or 0)
+                        cur.execute(
+                            """
+                            SELECT rec_uid, rank_badge, perms_json,
+                                   COALESCE(
+                                       NULLIF(tg_user_id, 0),
+                                       (SELECT bu.tg_user_id FROM banka_bot_users bu WHERE COALESCE(bu.is_blocked, FALSE) = FALSE AND COALESCE(NULLIF(bu.linked_gdz_uid, 0), NULLIF(bu.gdz_user_id, 0), 0) = rec_uid ORDER BY bu.last_active_at DESC LIMIT 1),
+                                       0
+                                   ) AS resolved_tg_id
+                            FROM banka_profiles_vault
+                            WHERE COALESCE(ban_flag, FALSE) = FALSE
+                              AND COALESCE(notify_support_tg, TRUE) = TRUE
+                              AND rank_badge IN ('ADMIN', 'MODERATOR')
+                            """
+                        )
+                        for st in cur.fetchall():
+                            if not _bot2_staff_can_receive_support_alerts(st):
+                                continue
+                            st_uid = int(st["rec_uid"])
+                            st_tg = int(st.get("resolved_tg_id") or 0)
+                            st_role = str(st.get("rank_badge") or "").upper()
+                            has_visible = any(st_role == "ADMIN" or int(t.get("author_uid") or 0) != st_uid for t in new_tickets)
+                            if has_visible and st_tg > 0:
+                                support_deliveries.append((st_tg, max(1, unrev_cnt)))
+                        cur.execute("UPDATE banka_bot_notify_state SET last_id=%s WHERE state_key='bot2_support_last_id'", (max_sup,))
+
+                    cur.execute(
+                        """
+                        SELECT
+                            rec_tg.tg_user_id AS tg_user_id,
+                            m.room_uid,
+                            UPPER(COALESCE(r.kind_tag, 'DIRECT')) AS room_kind,
+                            MAX(m.msg_uid) AS max_msg_uid,
+                            MAX(
+                                CASE
+                                    WHEN UPPER(COALESCE(r.kind_tag, 'DIRECT')) IN ('DIRECT', 'DM')
+                                        THEN COALESCE(NULLIF(TRIM(COALESCE(su.title_first, '') || ' ' || COALESCE(su.title_last, '')), ''), NULLIF(su.entry_tag, ''), 'Личный чат')
+                                    ELSE COALESCE(NULLIF(r.title_txt, ''), 'Групповой чат')
+                                END
+                            ) AS chat_title
+                        FROM banka_chat_messages m
+                        INNER JOIN banka_chat_rooms r ON r.room_uid = m.room_uid
+                        INNER JOIN banka_chat_members cm
+                            ON cm.room_uid = m.room_uid
+                           AND cm.member_uid <> m.sender_uid
+                           AND COALESCE(cm.is_ghost_member, FALSE) = FALSE
+                           AND COALESCE(cm.is_banned_in_group, FALSE) = FALSE
+                        INNER JOIN banka_profiles_vault u
+                            ON u.rec_uid = cm.member_uid
+                           AND COALESCE(u.ban_flag, FALSE) = FALSE
+                           AND COALESCE(u.notify_chats_tg, TRUE) = TRUE
+                        CROSS JOIN LATERAL (
+                            SELECT COALESCE(
+                                NULLIF(u.tg_user_id, 0),
+                                (SELECT bu.tg_user_id FROM banka_bot_users bu WHERE COALESCE(bu.is_blocked, FALSE) = FALSE AND COALESCE(NULLIF(bu.linked_gdz_uid, 0), NULLIF(bu.gdz_user_id, 0), 0) = u.rec_uid ORDER BY bu.last_active_at DESC LIMIT 1),
+                                0
+                            ) AS tg_user_id
+                        ) rec_tg
+                        LEFT JOIN banka_profiles_vault su ON su.rec_uid = m.sender_uid
+                        WHERE m.msg_uid > %s
+                          AND COALESCE(m.is_deleted, FALSE) = FALSE
+                          AND rec_tg.tg_user_id > 0
+                          AND NOT EXISTS (
+                              SELECT 1 FROM banka_user_blocks b
+                              WHERE b.blocker_uid = u.rec_uid AND b.blocked_uid = m.sender_uid
+                          )
+                        GROUP BY rec_tg.tg_user_id, m.room_uid, UPPER(COALESCE(r.kind_tag, 'DIRECT'))
+                        ORDER BY MAX(m.msg_uid) ASC
+                        LIMIT 60
+                        """,
+                        (last_chat,),
+                    )
+                    new_chat_rows = cur.fetchall()
+                    cur.execute("SELECT COALESCE(MAX(msg_uid), %s) AS mx FROM banka_chat_messages WHERE msg_uid > %s", (last_chat, last_chat))
+                    max_chat = int((cur.fetchone() or {}).get("mx") or last_chat)
+                    if max_chat > last_chat:
+                        cur.execute("UPDATE banka_bot_notify_state SET last_id=%s WHERE state_key='bot2_chat_last_id'", (max_chat,))
+                    for cr in new_chat_rows:
+                        tg_rec = int(cr.get("tg_user_id") or 0)
+                        title = str(cr.get("chat_title") or "Чат").strip() or "Чат"
+                        rkind = str(cr.get("room_kind") or "DIRECT").upper()
+                        if tg_rec > 0:
+                            chat_deliveries.append((tg_rec, title, rkind))
+                return support_deliveries, author_status_deliveries, chat_deliveries
+
+            support_deliveries, author_status_deliveries, chat_deliveries = await run_db(_poll)
+            for tg_rec, unrev_cnt in support_deliveries:
+                try:
+                    kb_s = {"inline_keyboard": [[{"text": "🔕 Откл. уведомления жалоб", "callback_data": "notif:mute_support"}]]}
+                    await tg_send_text(tg_rec, f"📩 <b>Новая жалоба</b> | Всего активных: <b>{unrev_cnt}</b>", reply_markup=kb_s)
+                except Exception:
+                    pass
+            verdict_labels = {"APPROVED": "Одобрено", "REJECTED": "Отказано", "TECH_SECTION": "Передано в тех. раздел"}
+            for tg_author, tid_val, st_now in author_status_deliveries:
+                try:
+                    kb_a = {"inline_keyboard": [[{"text": "🔕 Откл. уведомления жалоб", "callback_data": "notif:mute_support"}]]}
+                    msg_a = (
+                        f"🔵 Вашу жалобу <b>#{tid_val}</b> взяли на рассмотрение"
+                        if st_now == "IN_REVIEW"
+                        else f"⚖️ По вашей жалобе <b>#{tid_val}</b> вынесен вердикт: <b>{html_lib.escape(verdict_labels.get(st_now, st_now))}</b>"
+                    )
+                    await tg_send_text(tg_author, msg_a, reply_markup=kb_a)
+                except Exception:
+                    pass
+            for tg_rec, chat_title, rkind in chat_deliveries:
+                try:
+                    kb_c = {"inline_keyboard": [[{"text": "🔕 Откл. уведомления чатов", "callback_data": "notif:mute_chats"}]]}
+                    if rkind in ("DIRECT", "DM"):
+                        txt_c = f"💬 Новое сообщение в ЛС от <b>{html_lib.escape(chat_title)}</b>"
+                    else:
+                        txt_c = f"💬 Новое сообщение в чате: <b>{html_lib.escape(chat_title)}</b>"
+                    await tg_send_text(tg_rec, txt_c, reply_markup=kb_c)
+                except Exception:
+                    pass
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning("bot2_realtime_notifications_worker error: %s", e)
+        await asyncio.sleep(2.5)
 
 
 # ---------- AiPromptRouter Python Port (Exact 4-Domain + Blind Photo Routing) ----------
@@ -6676,6 +7039,21 @@ async def api_room_send_message(request: web.Request) -> web.Response:
                 ),
             )
             mid = int(cur.fetchone()["msg_uid"])
+            cur.execute("SELECT kind_tag, COALESCE(direct_key, '') AS direct_key FROM banka_chat_rooms WHERE room_uid=%s", (rid,))
+            r_meta = cur.fetchone() or {}
+            if str(r_meta.get("kind_tag") or "").upper() == "DIRECT":
+                dk = str(r_meta.get("direct_key") or "").strip()
+                parts_dk = [int(p) for p in re.findall(r"\d+", dk)]
+                for pid in parts_dk:
+                    if pid > 0:
+                        cur.execute(
+                            """
+                            INSERT INTO banka_chat_members (room_uid, member_uid, is_ghost_member)
+                            VALUES (%s,%s,FALSE)
+                            ON CONFLICT (room_uid, member_uid) DO UPDATE SET is_ghost_member=FALSE
+                            """,
+                            (rid, pid),
+                        )
             cur.execute("UPDATE banka_chat_rooms SET updated_stamp=CURRENT_TIMESTAMP WHERE room_uid=%s", (rid,))
             cur.execute("UPDATE banka_chat_members SET last_read_msg_uid=GREATEST(COALESCE(last_read_msg_uid,0), %s), last_read_stamp=CURRENT_TIMESTAMP WHERE room_uid=%s AND member_uid=%s", (mid, rid, uid))
             return mid, None
@@ -10210,6 +10588,10 @@ body.floating-on .tg-sw,body.floating-on .seg-box,body.floating-on .bottom-bar{t
 /* Security Watermark Overlay */
 .wm-layer{position:absolute;inset:0;pointer-events:none;overflow:hidden;z-index:12;background-repeat:repeat;background-position:0 0;opacity:.30}
 .viewer-stage{position:relative;overflow:hidden;touch-action:none;user-select:none;-webkit-user-select:none}
+.ios-file-btn{position:relative;overflow:hidden;display:inline-flex;align-items:center;justify-content:center;cursor:pointer}
+.ios-file-inp{position:absolute;inset:0;width:100%;height:100%;opacity:0.001;font-size:16px;margin:0;padding:0;cursor:pointer;z-index:2;appearance:none;-webkit-appearance:none}
+.ic-svg{display:inline-flex;align-items:center;justify-content:center;vertical-align:middle;flex-shrink:0;line-height:0}
+.ic-svg svg{display:block;width:100%;height:100%}
 
 /* Messenger & AI Chat Bubbles (Zero horizontal overflow!) */
 .chat-hdr{padding:10px 12px;border-bottom:1px solid var(--border);background:var(--obsidian);display:flex;align-items:center;gap:10px;position:relative;overflow:hidden;flex-shrink:0}
@@ -10290,7 +10672,7 @@ body.light-theme .ai-card-code{background:#F1F5F9;border-color:#CBD5E1;color:#0F
 #toastBox{position:fixed;top:calc(14px + var(--safe-t));left:50%;transform:translateX(-50%);z-index:250;
   display:flex;flex-direction:column;gap:6px;pointer-events:none;width:calc(100% - 32px);max-width:420px}
 .toast{padding:11px 14px;border-radius:15px;background:#0F172A;border:1px solid var(--cyan);color:#F8FAFC;
-  font-size:13px;font-weight:600;box-shadow:0 10px 26px rgba(0,0,0,.5);text-align:center;animation:popIn .2s ease}
+  font-size:13px;font-weight:600;box-shadow:0 10px 26px rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center;gap:8px;text-align:center;animation:popIn .2s ease}
 .toast.err{border-color:var(--red);color:#FCA5A5}
 .toast.gold{border-color:var(--gold);color:#FFD54F}
 
@@ -10366,6 +10748,8 @@ const S = {
   noticesShown: false,
   noticesCache: [],
   _activeDragCount: 0,
+  _pickingFileUntil: 0,
+  _aiDraftText: '',
   _hideSupportNick: false,
   _animateTab: false,
   _navSeq: 0,
@@ -10475,12 +10859,162 @@ document.addEventListener('click', e=>{
   if (!e.target.closest('#roomAttachPop') && !e.target.closest('#roomAttachBtn')) closeRoomAttachPop();
 });
 
+function ic(name, size=18, col=''){
+  const s = Number(size) || 18;
+  const P = {
+    bell: '<path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9" fill="currentColor" fill-opacity=".14"/><path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>',
+    bellOff: '<path d="M13.73 21a2 2 0 0 1-3.46 0"/><path d="M18.63 13A17.89 17.89 0 0 1 18 8a6 6 0 0 0-9.33-5"/><path d="M6.26 6.26A5.86 5.86 0 0 0 6 8c0 7-3 9-3 9h14"/><path d="M2 2l20 20"/>',
+    headphones: '<path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z" fill="currentColor" fill-opacity=".16"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/>',
+    chat: '<path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z" fill="currentColor" fill-opacity=".14"/><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/>',
+    users: '<path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4" fill="currentColor" fill-opacity=".16"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
+    user: '<path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4" fill="currentColor" fill-opacity=".16"/><circle cx="12" cy="7" r="4"/>',
+    sparkles: '<path d="M12 3l1.9 4.7L18.6 9.6l-4.7 1.9L12 16.2l-1.9-4.7L5.4 9.6l4.7-1.9L12 3z" fill="currentColor" fill-opacity=".18"/><path d="M12 3l1.9 4.7L18.6 9.6l-4.7 1.9L12 16.2l-1.9-4.7L5.4 9.6l4.7-1.9L12 3z"/><path d="M5 17l.8 2L8 19.8l-2.2.8L5 22.6l-.8-2L2 19.8l2.2-.8L5 17z"/>',
+    star: '<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" fill="currentColor" fill-opacity=".22"/><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>',
+    crown: '<path d="M2 7l4.5 5L12 5l5.5 7L22 7l-2 11H4L2 7z" fill="currentColor" fill-opacity=".2"/><path d="M2 7l4.5 5L12 5l5.5 7L22 7l-2 11H4L2 7z"/>',
+    coin: '<circle cx="12" cy="12" r="9" fill="currentColor" fill-opacity=".2"/><circle cx="12" cy="12" r="9"/><path d="M12 7v10M9.5 10.5c0-1.1 1.1-2 2.5-2s2.5.9 2.5 2-1.1 2-2.5 2-2.5.9-2.5 2 1.1 2 2.5 2"/>',
+    gem: '<polygon points="6 3 18 3 22 9 12 21 2 9 6 3" fill="currentColor" fill-opacity=".18"/><polygon points="6 3 18 3 22 9 12 21 2 9 6 3"/><path d="M2 9h20M12 21L8 9l4-6 4 6-4 12"/>',
+    palette: '<circle cx="13.5" cy="6.5" r="1" fill="currentColor"/><circle cx="17.5" cy="10.5" r="1" fill="currentColor"/><circle cx="8.5" cy="7.5" r="1" fill="currentColor"/><circle cx="6.5" cy="12.5" r="1" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.9 0 1.6-.7 1.6-1.6 0-.4-.2-.8-.4-1.1-.3-.3-.4-.7-.4-1.1 0-.9.7-1.6 1.6-1.6H16c3.3 0 6-2.7 6-6 0-4.9-4.5-8.6-10-8.6z" fill="currentColor" fill-opacity=".14"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.9 0 1.6-.7 1.6-1.6 0-.4-.2-.8-.4-1.1-.3-.3-.4-.7-.4-1.1 0-.9.7-1.6 1.6-1.6H16c3.3 0 6-2.7 6-6 0-4.9-4.5-8.6-10-8.6z"/>',
+    image: '<rect x="3" y="4" width="18" height="16" rx="3" fill="currentColor" fill-opacity=".12"/><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M21 15l-5-5L5 20"/>',
+    lock: '<rect x="4" y="11" width="16" height="10" rx="3" fill="currentColor" fill-opacity=".16"/><rect x="4" y="11" width="16" height="10" rx="3"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
+    unlock: '<rect x="4" y="11" width="16" height="10" rx="3" fill="currentColor" fill-opacity=".16"/><rect x="4" y="11" width="16" height="10" rx="3"/><path d="M8 11V7a4 4 0 0 1 7.6-1.7"/>',
+    shield: '<path d="M12 2l8 4v6c0 5.3-3.4 9.7-8 11-4.6-1.3-8-5.7-8-11V6l8-4z" fill="currentColor" fill-opacity=".16"/><path d="M12 2l8 4v6c0 5.3-3.4 9.7-8 11-4.6-1.3-8-5.7-8-11V6l8-4z"/>',
+    key: '<circle cx="7.5" cy="15.5" r="4.5" fill="currentColor" fill-opacity=".15"/><circle cx="7.5" cy="15.5" r="4.5"/><path d="M10.8 12.2L20 3M17 6l3 3M14 9l2.5 2.5"/>',
+    search: '<circle cx="11" cy="11" r="7" fill="currentColor" fill-opacity=".1"/><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/>',
+    camera: '<path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" fill="currentColor" fill-opacity=".14"/><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/>',
+    paperclip: '<path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/>',
+    mic: '<rect x="9" y="2" width="6" height="11" rx="3" fill="currentColor" fill-opacity=".18"/><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v3M8 22h8"/>',
+    stop: '<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/>',
+    send: '<path d="M22 2L11 13" /><polygon points="22 2 15 22 11 13 2 9 22 2" fill="currentColor" fill-opacity=".22"/><polygon points="22 2 15 22 11 13 2 9 22 2"/>',
+    trash: '<polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>',
+    edit: '<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" fill="currentColor" fill-opacity=".16"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/>',
+    copy: '<rect x="9" y="9" width="13" height="13" rx="2" fill="currentColor" fill-opacity=".15"/><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+    refresh: '<polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>',
+    pin: '<path d="M12 17v5"/><path d="M9 3h6l-1 6 3 3v2H7v-2l3-3-1-6z" fill="currentColor" fill-opacity=".16"/><path d="M9 3h6l-1 6 3 3v2H7v-2l3-3-1-6z"/>',
+    reply: '<polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/>',
+    forward: '<polyline points="15 14 20 9 15 4"/><path d="M4 20v-7a4 4 0 0 1 4-4h12"/>',
+    bolt: '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" fill="currentColor" fill-opacity=".24"/><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>',
+    alert: '<path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" fill="currentColor" fill-opacity=".16"/><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>',
+    ban: '<circle cx="12" cy="12" r="9" fill="currentColor" fill-opacity=".14"/><circle cx="12" cy="12" r="9"/><line x1="5.6" y1="5.6" x2="18.4" y2="18.4"/>',
+    wrench: '<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" fill="currentColor" fill-opacity=".14"/><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>',
+    check: '<circle cx="12" cy="12" r="9" fill="currentColor" fill-opacity=".18"/><circle cx="12" cy="12" r="9"/><polyline points="8.5 12.5 11 15 15.5 9.5"/>',
+    book: '<path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" fill="currentColor" fill-opacity=".14"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>',
+    file: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" fill="currentColor" fill-opacity=".14"/><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/>',
+    robot: '<rect x="3" y="8" width="18" height="12" rx="4" fill="currentColor" fill-opacity=".15"/><rect x="3" y="8" width="18" height="12" rx="4"/><path d="M12 3v5"/><circle cx="12" cy="3" r="1.2" fill="currentColor"/><circle cx="8.5" cy="13.5" r="1.3" fill="currentColor"/><circle cx="15.5" cy="13.5" r="1.3" fill="currentColor"/><path d="M9 17h6"/>',
+    brain: '<path d="M9.5 4.5a3 3 0 0 0-5.4 1.8A3.2 3.2 0 0 0 3 9a3.2 3.2 0 0 0 1.2 2.5A3.2 3.2 0 0 0 4 14.5a3 3 0 0 0 5 2.2V20h6v-3.3a3 3 0 0 0 5-2.2 3.2 3.2 0 0 0-.2-3A3.2 3.2 0 0 0 21 9a3.2 3.2 0 0 0-1.1-2.7 3 3 0 0 0-5.4-1.8" fill="currentColor" fill-opacity=".14"/><path d="M9.5 4.5a3 3 0 0 0-5.4 1.8A3.2 3.2 0 0 0 3 9a3.2 3.2 0 0 0 1.2 2.5A3.2 3.2 0 0 0 4 14.5a3 3 0 0 0 5 2.2V20h6v-3.3a3 3 0 0 0 5-2.2 3.2 3.2 0 0 0-.2-3A3.2 3.2 0 0 0 21 9a3.2 3.2 0 0 0-1.1-2.7 3 3 0 0 0-5.4-1.8M12 4v16"/>',
+    ice: '<polygon points="12 2 20 7 20 17 12 22 4 17 4 7 12 2" fill="currentColor" fill-opacity=".16"/><polygon points="12 2 20 7 20 17 12 22 4 17 4 7 12 2"/><path d="M12 2v20M20 7l-8 5-8-5"/>',
+    sun: '<circle cx="12" cy="12" r="4" fill="currentColor" fill-opacity=".22"/><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>',
+    moon: '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" fill="currentColor" fill-opacity=".18"/><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>',
+    leaf: '<path d="M17 8C8 10 5.9 16.17 3.82 21.34l1.89.66l.95-2.3c.48.17.98.3 1.34.3C19 20 22 3 22 3c-1 2-8 2.25-13 3.25S2 11.5 2 13.5s1.75 3.75 1.75 3.75" fill="currentColor" fill-opacity=".16"/><path d="M17 8C8 10 5.9 16.17 3.82 21.34l1.89.66l.95-2.3c.48.17.98.3 1.34.3C19 20 22 3 22 3c-1 2-8 2.25-13 3.25S2 11.5 2 13.5s1.75 3.75 1.75 3.75"/>',
+    flower: '<circle cx="12" cy="12" r="3" fill="currentColor" fill-opacity=".26"/><circle cx="12" cy="12" r="3"/><circle cx="12" cy="6" r="2.5"/><circle cx="17" cy="9.5" r="2.5"/><circle cx="15.5" cy="15.5" r="2.5"/><circle cx="8.5" cy="15.5" r="2.5"/><circle cx="7" cy="9.5" r="2.5"/>',
+    wave: '<path d="M2 10c2-2 4-2 6 0s4 2 6 0 4-2 6 0M2 16c2-2 4-2 6 0s4 2 6 0 4-2 6 0"/>',
+    snow: '<path d="M12 2v20M2 12h20M4.93 4.93l14.14 14.14M19.07 4.93L4.93 19.07"/>',
+    pumpkin: '<path d="M12 5c-4.5 0-8 3-8 7.5S7.5 20 12 20s8-3 8-7.5S16.5 5 12 5z" fill="currentColor" fill-opacity=".18"/><path d="M12 5c-4.5 0-8 3-8 7.5S7.5 20 12 20s8-3 8-7.5S16.5 5 12 5z"/><path d="M12 5V2.5M9.5 11l1.5 1.5-1.5 1M14.5 11l-1.5 1.5 1.5 1M9 15.5c1 .9 2 1.2 3 1.2s2-.3 3-1.2"/>',
+    sliders: '<line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><circle cx="4" cy="12" r="2"/><circle cx="12" cy="10" r="2"/><circle cx="20" cy="14" r="2"/>',
+    code: '<polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/><line x1="14" y1="4" x2="10" y2="20"/>',
+    map: '<polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21 3 6" fill="currentColor" fill-opacity=".14"/><polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21 3 6"/><line x1="9" y1="3" x2="9" y2="18"/><line x1="15" y1="6" x2="15" y2="21"/>',
+    gift: '<rect x="3" y="8" width="18" height="4" rx="1" fill="currentColor" fill-opacity=".18"/><rect x="3" y="8" width="18" height="4" rx="1"/><path d="M5 12v8a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-8M12 8v13"/><path d="M12 8H7.5a2.5 2.5 0 0 1 0-5C11 3 12 8 12 8zM12 8h4.5a2.5 2.5 0 0 0 0-5C13 3 12 8 12 8z"/>',
+    history: '<circle cx="12" cy="12" r="9" fill="currentColor" fill-opacity=".12"/><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/>',
+    eye: '<path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z" fill="currentColor" fill-opacity=".12"/><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/>',
+    ghost: '<path d="M12 2a7 7 0 0 0-7 7v12l2.3-1.8L9.6 21l2.4-1.8L14.4 21l2.3-1.8L19 21V9a7 7 0 0 0-7-7z" fill="currentColor" fill-opacity=".16"/><path d="M12 2a7 7 0 0 0-7 7v12l2.3-1.8L9.6 21l2.4-1.8L14.4 21l2.3-1.8L19 21V9a7 7 0 0 0-7-7z"/><circle cx="9.5" cy="10" r="1" fill="currentColor"/><circle cx="14.5" cy="10" r="1" fill="currentColor"/>',
+    crop: '<path d="M6 2v14a2 2 0 0 0 2 2h14"/><path d="M18 22V8a2 2 0 0 0-2-2H2"/>',
+    telegram: '<path d="M21.5 3.5L2.5 11l6.5 2.5L18 7l-6.8 8.2L17 20l4.5-16.5z" fill="currentColor" fill-opacity=".18"/><path d="M21.5 3.5L2.5 11l6.5 2.5L18 7l-6.8 8.2L17 20l4.5-16.5z"/>',
+    wifi: '<path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1" fill="currentColor"/>',
+    wallet: '<rect x="2" y="5" width="20" height="14" rx="3" fill="currentColor" fill-opacity=".14"/><rect x="2" y="5" width="20" height="14" rx="3"/><path d="M16 12h4"/>',
+    mail: '<rect x="2" y="4" width="20" height="16" rx="3" fill="currentColor" fill-opacity=".14"/><rect x="2" y="4" width="20" height="16" rx="3"/><polyline points="22 6 12 13 2 6"/>',
+    plus: '<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>',
+    close: '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>',
+    arrowR: '<line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/>',
+    arrowL: '<line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/>',
+    chevD: '<polyline points="6 9 12 15 18 9"/>',
+    chevU: '<polyline points="18 15 12 9 6 15"/>',
+    expand: '<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>',
+    orbBlue: '<circle cx="12" cy="12" r="7" fill="#3B82F6"/>',
+    orbGreen: '<circle cx="12" cy="12" r="7" fill="#10B981"/>',
+    orbRed: '<circle cx="12" cy="12" r="7" fill="#EF4444"/>',
+    orbPurple: '<circle cx="12" cy="12" r="7" fill="#8B5CF6"/>',
+    orbGray: '<circle cx="12" cy="12" r="7" fill="#64748B"/>',
+    link: '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>',
+    scale: '<line x1="12" y1="3" x2="12" y2="21"/><path d="M5 7h14M3 14h4l-2-5-2 5zm14 0h4l-2-5-2 5z"/>',
+  };
+  const body = P[name] || P.sparkles;
+  return `<span class="ic-svg" style="width:${s}px;height:${s}px${col?`;color:${col}`:''}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">${body}</svg></span>`;
+}
+function heroArt(name){
+  const H = {
+    logo: `<svg width="48" height="48" viewBox="0 0 48 48" fill="none"><defs><linearGradient id="hgLogo" x1="0" y1="0" x2="48" y2="48"><stop stop-color="#22D3EE"/><stop offset="1" stop-color="#6366F1"/></linearGradient></defs><rect width="48" height="48" rx="16" fill="url(#hgLogo)"/><rect x="1.5" y="1.5" width="45" height="45" rx="14.5" stroke="#fff" stroke-opacity=".28"/><path d="M26 10L15 26h9l-2 12 11-16h-9l2-12z" fill="#04101B" stroke="#04101B" stroke-width="1.5" stroke-linejoin="round"/></svg>`,
+    ai: `<svg width="64" height="64" viewBox="0 0 64 64" fill="none"><defs><radialGradient id="hgAi" cx="50%" cy="50%" r="50%"><stop stop-color="#22D3EE" stop-opacity=".34"/><stop offset="1" stop-color="#818CF8" stop-opacity=".06"/></radialGradient></defs><circle cx="32" cy="32" r="28" fill="url(#hgAi)" stroke="#22D3EE" stroke-opacity=".45" stroke-width="1.5"/><circle cx="32" cy="32" r="21" stroke="#818CF8" stroke-opacity=".4" stroke-dasharray="4 4"/><path d="M32 16l3.2 8.8L44 28l-8.8 3.2L32 40l-3.2-8.8L20 28l8.8-3.2L32 16z" fill="#22D3EE" fill-opacity=".28" stroke="#22D3EE" stroke-width="2" stroke-linejoin="round"/><circle cx="44" cy="19" r="2.5" fill="#FACC15"/><circle cx="19" cy="43" r="2" fill="#00E676"/></svg>`,
+    lock: `<svg width="58" height="58" viewBox="0 0 58 58" fill="none"><circle cx="29" cy="29" r="26" fill="#FFC107" fill-opacity=".14" stroke="#FFC107" stroke-opacity=".45" stroke-width="1.5"/><rect x="17" y="26" width="24" height="17" rx="5" fill="#FFC107" fill-opacity=".22" stroke="#FFD54F" stroke-width="2"/><path d="M22 26v-5a7 7 0 0 1 14 0v5" stroke="#FFD54F" stroke-width="2.2" stroke-linecap="round"/><circle cx="29" cy="34.5" r="2.4" fill="#FFD54F"/></svg>`,
+    streak: `<svg width="68" height="68" viewBox="0 0 68 68" fill="none"><circle cx="34" cy="34" r="30" fill="#FACC15" fill-opacity=".16" stroke="#FACC15" stroke-opacity=".55" stroke-width="1.8"/><path d="M37 14L22 36h12l-3 18 15-22H34l3-18z" fill="#FACC15" fill-opacity=".35" stroke="#FACC15" stroke-width="2.4" stroke-linejoin="round"/></svg>`,
+    streak67: `<svg width="74" height="74" viewBox="0 0 74 74" fill="none"><circle cx="37" cy="37" r="33" fill="#A78BFA" fill-opacity=".2" stroke="#A78BFA" stroke-width="2"/><circle cx="37" cy="37" r="25" stroke="#22D3EE" stroke-opacity=".55" stroke-dasharray="5 4"/><path d="M40 16L24 39h13l-3 19 16-23H37l3-19z" fill="#22D3EE" fill-opacity=".32" stroke="#FACC15" stroke-width="2.4" stroke-linejoin="round"/></svg>`,
+    ban: `<svg width="58" height="58" viewBox="0 0 58 58" fill="none"><circle cx="29" cy="29" r="26" fill="#EF4444" fill-opacity=".15" stroke="#EF4444" stroke-opacity=".55" stroke-width="1.8"/><circle cx="29" cy="29" r="14" stroke="#FCA5A5" stroke-width="2.4"/><line x1="19" y1="19" x2="39" y2="39" stroke="#FCA5A5" stroke-width="2.4" stroke-linecap="round"/></svg>`,
+    wrench: `<svg width="58" height="58" viewBox="0 0 58 58" fill="none"><circle cx="29" cy="29" r="26" fill="#38BDF8" fill-opacity=".14" stroke="#38BDF8" stroke-opacity=".48" stroke-width="1.8"/><path d="M34.5 18.5a6.5 6.5 0 0 0-8.6 8.6l-8.4 8.4a2.4 2.4 0 0 0 3.4 3.4l8.4-8.4a6.5 6.5 0 0 0 8.6-8.6l-3.8 3.8-3.4-3.4 3.8-3.8z" fill="#22D3EE" fill-opacity=".22" stroke="#22D3EE" stroke-width="2" stroke-linejoin="round"/></svg>`,
+    premium: `<svg width="42" height="42" viewBox="0 0 42 42" fill="none"><rect width="42" height="42" rx="14" fill="#FFC107" fill-opacity=".18"/><rect x=".75" y=".75" width="40.5" height="40.5" rx="13.25" stroke="#FFC107" stroke-opacity=".42" stroke-width="1.5"/><path d="M12 16l4.5 4.5L21 13l4.5 7.5L30 16l-2 11H14l-2-11z" fill="#FFD54F" fill-opacity=".35" stroke="#FFD54F" stroke-width="1.8" stroke-linejoin="round"/></svg>`,
+    coins: `<svg width="42" height="42" viewBox="0 0 42 42" fill="none"><rect width="42" height="42" rx="14" fill="#22D3EE" fill-opacity=".16"/><rect x=".75" y=".75" width="40.5" height="40.5" rx="13.25" stroke="#22D3EE" stroke-opacity=".42" stroke-width="1.5"/><circle cx="21" cy="21" r="9.5" fill="#22D3EE" fill-opacity=".25" stroke="#22D3EE" stroke-width="1.8"/><path d="M21 16v10M18.5 19c0-1 1.1-1.8 2.5-1.8s2.5.8 2.5 1.8-1.1 1.8-2.5 1.8-2.5.8-2.5 1.8 1.1 1.8 2.5 1.8" stroke="#F8FAFC" stroke-width="1.6" stroke-linecap="round"/></svg>`,
+    themes: `<svg width="42" height="42" viewBox="0 0 42 42" fill="none"><rect width="42" height="42" rx="14" fill="#A78BFA" fill-opacity=".18"/><rect x=".75" y=".75" width="40.5" height="40.5" rx="13.25" stroke="#A78BFA" stroke-opacity=".42" stroke-width="1.5"/><rect x="12" y="13" width="18" height="16" rx="4" fill="#A78BFA" fill-opacity=".22" stroke="#C4B5FD" stroke-width="1.8"/><circle cx="17" cy="18.5" r="1.5" fill="#22D3EE"/><path d="M13 26l5-5 4 4 3-3 5 4" stroke="#22D3EE" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+    paid: `<svg width="94" height="94" viewBox="0 0 94 94" fill="none"><defs><linearGradient id="hgPaid" x1="0" y1="0" x2="94" y2="94"><stop stop-color="#00E676"/><stop offset="1" stop-color="#10B981"/></linearGradient></defs><circle cx="47" cy="47" r="45" fill="url(#hgPaid)"/><circle cx="47" cy="47" r="43" stroke="#fff" stroke-opacity=".35" stroke-width="2"/><polyline points="29 48 42 61 66 34" stroke="#03150B" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  };
+  return H[name] || H.ai;
+}
+function bindIosFileInput(id, onFiles){
+  const attach = (inp)=>{
+    if (!inp || inp.getAttribute('data-ios-bound') === '1') return;
+    inp.setAttribute('data-ios-bound', '1');
+    const markPicking = ()=>{
+      S._pickingFileUntil = Date.now() + 90000;
+      const onReturn = ()=>{
+        setTimeout(()=>{
+          if (Date.now() < (S._pickingFileUntil || 0)){
+            S._pickingFileUntil = 0;
+            if (inp.isConnected){
+              const fresh = inp.cloneNode(true);
+              fresh.removeAttribute('data-ios-bound');
+              fresh.value = '';
+              inp.replaceWith(fresh);
+              attach(fresh);
+            }
+          }
+        }, 650);
+      };
+      window.addEventListener('focus', onReturn, { once: true });
+      const onVis = ()=>{
+        if (document.visibilityState === 'visible'){
+          document.removeEventListener('visibilitychange', onVis);
+          onReturn();
+        }
+      };
+      document.addEventListener('visibilitychange', onVis);
+    };
+    inp.addEventListener('pointerdown', markPicking, { passive: true });
+    inp.addEventListener('touchstart', markPicking, { passive: true });
+    inp.addEventListener('click', markPicking, { passive: true });
+    inp.addEventListener('change', async ()=>{
+      const files = Array.from(inp.files || []);
+      S._pickingFileUntil = 0;
+      if (inp.isConnected){
+        const fresh = inp.cloneNode(true);
+        fresh.removeAttribute('data-ios-bound');
+        fresh.value = '';
+        inp.replaceWith(fresh);
+        attach(fresh);
+      }
+      if (files.length){
+        try{ await onFiles(files); }catch(err){ toast((err && err.message) || 'Ошибка обработки фото', 'err'); }
+      }
+    });
+  };
+  attach(document.getElementById(id));
+}
+
 function esc(s){ return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
 function toast(msg, kind=''){
   const box = document.getElementById('toastBox');
   const el = document.createElement('div');
   el.className = 'toast ' + kind;
-  el.textContent = msg;
+  const iconHtml = kind === 'err' ? ic('alert', 16, '#FCA5A5') : (kind === 'gold' ? ic('star', 16, '#FFD54F') : ic('check', 16, '#22D3EE'));
+  const sp = document.createElement('span');
+  sp.textContent = String(msg || '').replace(/[\u2705\u274c\u26a0\ufe0f]/g, '').trim();
+  el.innerHTML = iconHtml;
+  el.appendChild(sp);
   box.appendChild(el);
   setTimeout(()=>{ el.style.opacity='0'; el.style.transition='opacity .25s'; setTimeout(()=>el.remove(),260); }, 2800);
 }
@@ -10538,7 +11072,7 @@ async function apiStream(path, body, onDelta, onDone, onErr){
 
 function fileToBase64(file){
   return new Promise((resolve,reject)=>{
-    const isImg = String(file && file.type || '').startsWith('image/');
+    const isImg = String(file && file.type || '').startsWith('image/') || /\.(png|jpe?g|webp|gif|heic|heif|bmp)$/i.test(String(file && file.name || ''));
     const r = new FileReader();
     r.onload = ()=>{
       const rawUrl = String(r.result || '');
@@ -10665,7 +11199,7 @@ function renderAvatarHtml(u, size=42, showOnline=false, showStreak=true){
     ${ring ? `<div class="av-ring ${ring}"></div>` : ''}
     ${url ? `<img class="av-circle" src="${url}" style="width:${size}px;height:${size}px" alt="avatar" onerror="this.style.display='none';this.nextElementSibling.style.display='flex'"/>` : ''}
     <div class="av-circle" style="width:${size}px;height:${size}px;background:linear-gradient(135deg,${grad});font-size:${Math.round(size*.36)}px;${url?'display:none':''}">${init}</div>
-    ${showStreak && sd>=3 ? `<div class="av-streak-badge">⚡${sd}</div>` : (showOnline && u.online ? `<div class="online-dot"></div>` : '')}
+    ${showStreak && sd>=3 ? `<div class="av-streak-badge" style="display:inline-flex;align-items:center;gap:2px">${ic('bolt',9,'#FACC15')}${sd}</div>` : (showOnline && u.online ? `<div class="online-dot"></div>` : '')}
   </div>`;
 }
 function renderWatermarkHtml(){
@@ -10765,7 +11299,20 @@ function startSeasonalRenderer(){
       if (p.y > canvas.height + 20){ p.y = -15; p.x = Math.random()*canvas.width; }
       ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(p.rot); ctx.globalAlpha = 0.42;
       if (p.kind === 'snow'){ ctx.fillStyle='#E0F2FE'; ctx.beginPath(); ctx.arc(0,0,p.r*0.35,0,Math.PI*2); ctx.fill(); }
-      else if (p.kind === 'hall'){ ctx.font = (p.r+6)+'px sans-serif'; ctx.fillText('🎃',-6,6); }
+      else if (p.kind === 'hall'){
+        const s = p.r * 0.72;
+        ctx.fillStyle = '#FB923C';
+        ctx.beginPath(); ctx.ellipse(-s*0.35, 0, s*0.55, s*0.65, 0, 0, Math.PI*2); ctx.fill();
+        ctx.beginPath(); ctx.ellipse(s*0.35, 0, s*0.55, s*0.65, 0, 0, Math.PI*2); ctx.fill();
+        ctx.fillStyle = '#F97316';
+        ctx.beginPath(); ctx.ellipse(0, 0, s*0.55, s*0.72, 0, 0, Math.PI*2); ctx.fill();
+        ctx.fillStyle = '#22C55E';
+        ctx.fillRect(-s*0.14, -s*0.92, s*0.28, s*0.3);
+        ctx.fillStyle = '#1E1008';
+        ctx.beginPath(); ctx.moveTo(-s*0.4,-s*0.12); ctx.lineTo(-s*0.18,-s*0.28); ctx.lineTo(-s*0.1,-s*0.08); ctx.closePath(); ctx.fill();
+        ctx.beginPath(); ctx.moveTo(s*0.4,-s*0.12); ctx.lineTo(s*0.18,-s*0.28); ctx.lineTo(s*0.1,-s*0.08); ctx.closePath(); ctx.fill();
+        ctx.beginPath(); ctx.moveTo(-s*0.42,s*0.22); ctx.quadraticCurveTo(0,s*0.5,s*0.42,s*0.22); ctx.quadraticCurveTo(0,s*0.34,-s*0.42,s*0.22); ctx.fill();
+      }
       else if (p.kind === 'spr'){ ctx.fillStyle='#4ADE80'; ctx.beginPath(); ctx.ellipse(0,0,p.r*0.55,p.r*0.26,0,0,Math.PI*2); ctx.fill(); }
       else { ctx.fillStyle=p.color; ctx.beginPath(); ctx.ellipse(0,0,p.r*0.65,p.r*0.32,0,0,Math.PI*2); ctx.fill(); }
       ctx.restore();
@@ -10799,7 +11346,7 @@ function showPaymentSuccessOverlay(order){
   root.innerHTML = `<div class="vortex-overlay" id="vortexOverlay">
     <canvas class="vortex-canvas" id="payVortexCvs"></canvas>
     <div class="vortex-inner">
-      <div style="width:94px;height:94px;border-radius:50%;background:linear-gradient(135deg,#00E676,#10B981);display:flex;align-items:center;justify-content:center;font-size:44px;color:#03150B;font-weight:900;box-shadow:0 0 38px rgba(0,230,118,.65)">✓</div>
+      <div style="box-shadow:0 0 38px rgba(0,230,118,.65);border-radius:50%">${heroArt('paid')}</div>
       <h2 style="margin:18px 0 6px;font-size:24px;font-weight:900;color:#00E676">Оплата успешна!</h2>
       <div style="font-size:17px;font-weight:800;margin-bottom:6px">${esc(title)}</div>
       <div class="muted" style="margin-bottom:6px">Код заказа: ${esc(order.payCode)} • ${order.starsAmount} Telegram Stars</div>
@@ -10850,11 +11397,11 @@ function showStreakMilestoneOverlay(day){
   root.innerHTML = `<div class="vortex-overlay" id="streakOv" style="background:radial-gradient(circle,rgba(250,204,21,.22),rgba(4,9,18,.97))">
     <canvas class="vortex-canvas" id="streakStormCvs"></canvas>
     <div class="vortex-inner">
-      <div id="streakHands" style="font-size:58px;margin-bottom:8px;transition:transform .4s">${special67 ? '🤲 ⚡ 🤲' : '🌩️ ⚡ 🔥'}</div>
+      <div id="streakHands" style="margin-bottom:10px;transition:transform .4s">${special67 ? heroArt('streak67') : heroArt('streak')}</div>
       <div style="font-size:48px;font-weight:900;color:${col};text-shadow:0 0 28px ${col}">${day} ДНЕЙ!</div>
       <div style="font-size:18px;font-weight:800;margin:8px 0">${special67 ? 'Легендарный порог 67!' : 'Новый рубеж серии активности!'}</div>
       <div class="muted" style="margin-bottom:22px">Молния вокруг вашего аватара получила новый уровень. Заходите в GDZgo каждый день!</div>
-      <button class="btn btn-gold" style="min-width:190px;border-radius:18px" id="streakCloseBtn">Забрать славу ⚡</button>
+      <button class="btn btn-gold" style="min-width:190px;border-radius:18px" id="streakCloseBtn">Забрать славу ${ic('bolt',16)}</button>
     </div>
   </div>`;
   const cvs = document.getElementById('streakStormCvs');
@@ -10896,9 +11443,9 @@ function showStreakMilestoneOverlay(day){
 }
 function noticeKindMeta(k){
   const up = String(k || 'NOTICE').toUpperCase();
-  if (up === 'WARNING') return { hdr:'⚠️ Предупреждение', tag:'Предупреждение', col:'#EF4444', border:'rgba(239,68,68,.55)' };
-  if (up === 'SUPPORT_REPLY') return { hdr:'🎧 Ответ техподдержки', tag:'Техподдержка', col:'#10B981', border:'rgba(16,185,129,.55)' };
-  return { hdr:'📩 Сообщение от администрации', tag:'Администрация', col:'#22D3EE', border:'rgba(34,211,238,.45)' };
+  if (up === 'WARNING') return { hdr:`<span class="row" style="gap:6px">${ic('alert',16,'#EF4444')}<span>Предупреждение</span></span>`, tag:'Предупреждение', col:'#EF4444', border:'rgba(239,68,68,.55)' };
+  if (up === 'SUPPORT_REPLY') return { hdr:`<span class="row" style="gap:6px">${ic('headphones',16,'#10B981')}<span>Ответ техподдержки</span></span>`, tag:'Техподдержка', col:'#10B981', border:'rgba(16,185,129,.55)' };
+  return { hdr:`<span class="row" style="gap:6px">${ic('mail',16,'#22D3EE')}<span>Сообщение от администрации</span></span>`, tag:'Администрация', col:'#22D3EE', border:'rgba(34,211,238,.45)' };
 }
 function showNoticesIfAny(notices){
   if (!notices || !notices.length || S.noticesShown) return;
@@ -10952,7 +11499,7 @@ async function openUserNotificationsModal(){
     api('/api/notices/ack', { method:'POST', body:JSON.stringify({ all:true }) }).catch(()=>{});
     openModal(`<div class="modal-sheet">
       <div class="sheet-handle"></div>
-      <div class="modal-hdr"><b>🔔 Уведомления</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+      <div class="modal-hdr"><b class="row" style="gap:7px">${ic('bell',18,'#22D3EE')}<span>Уведомления</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
       <div class="modal-body col" style="gap:8px">
         ${items.length ? items.map(n=>{
           const km = noticeKindMeta(n.kind);
@@ -10973,13 +11520,13 @@ async function openMyWarningsModal(){
     const list = r.warnings || [];
     openModal(`<div class="modal-sheet">
       <div class="sheet-handle"></div>
-      <div class="modal-hdr"><b>⚠️ Предупреждения (${list.length}/3)</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+      <div class="modal-hdr"><b class="row" style="gap:7px">${ic('alert',18,'#EF4444')}<span>Предупреждения (${list.length}/3)</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
       <div class="modal-body col">
         <div class="gcard" style="border-color:rgba(255,193,7,.4);font-size:12.5px">При накоплении 3 предупреждений администратор может ограничить доступ к функциям GDZgo. Вы можете обжаловать любое предупреждение в поддержке.</div>
         ${list.length ? list.map(w=>`<div class="gcard col" style="gap:6px;border-color:rgba(239,68,68,.45)">
-          <div class="between"><b>⚠️ ${esc(w.reason)}</b><span class="muted">${esc(w.createdAt)}</span></div>
+          <div class="between"><b class="row" style="gap:6px">${ic('alert',15,'#EF4444')}<span>${esc(w.reason)}</span></b><span class="muted">${esc(w.createdAt)}</span></div>
           <div class="between"><span class="muted">Выдал: ${esc(w.issuer)}</span><button class="btn btn-ghost btn-sm" onclick="openSupportModal(${w.id})">Обжаловать</button></div>
-        </div>`).join('') : '<div class="gcard" style="text-align:center;padding:24px"><div class="muted">У вас нет предупреждений ✨</div></div>'}
+        </div>`).join('') : `<div class="gcard" style="text-align:center;padding:24px"><div class="row" style="justify-content:center;gap:6px" class="muted">${ic('sparkles',16,'#22D3EE')}<span class="muted">У вас нет предупреждений</span></div></div>`}
       </div>
     </div>`);
   }catch(e){ toast(e.message,'err'); }
@@ -11292,11 +11839,11 @@ function renderRichAiHtml(raw){
     else if (kind === 'python'){
       const key = 'py_' + Math.abs(body.split('').reduce((a,c)=>((a<<5)-a)+c.charCodeAt(0)|0,0)) + '_' + body.length;
       _plotCache.set(key, body);
-      out += `<div class="gcard python-slot" data-pykey="${key}" style="margin:8px 0;padding:10px;background:#070A11"><div class="muted">⚙️ Компиляция чертежа Python...</div></div>`;
+      out += `<div class="gcard python-slot" data-pykey="${key}" style="margin:8px 0;padding:10px;background:#070A11"><div class="muted row" style="gap:6px">${ic('wrench',14,'#22D3EE')}<span>Компиляция чертежа Python...</span></div></div>`;
     } else if (kind === 'geo_map'){
       const key = 'geo_' + Math.abs(body.split('').reduce((a,c)=>((a<<5)-a)+c.charCodeAt(0)|0,0)) + '_' + body.length;
       _geoCache.set(key, body);
-      out += `<div class="gcard geo-slot" data-geokey="${key}" style="margin:8px 0;padding:10px;background:#040E1C"><div class="muted">🗺️ Рендеринг векторной карты GDZgo...</div></div>`;
+      out += `<div class="gcard geo-slot" data-geokey="${key}" style="margin:8px 0;padding:10px;background:#040E1C"><div class="muted row" style="gap:6px">${ic('map',14,'#22D3EE')}<span>Рендеринг векторной карты GDZgo...</span></div></div>`;
     }
     last = re.lastIndex;
   }
@@ -11317,15 +11864,15 @@ async function hydrateRichBlocks(root){
     const code = _plotCache.get(el.getAttribute('data-pykey')) || '';
     try{
       const r = await api('/api/python/render', { method:'POST', body:JSON.stringify({ code }) });
-      if (!r.ok) { el.innerHTML = `<div style="color:#FCA5A5;font-size:12px">⚠️ ${esc(r.error||'Ошибка')}</div>`; continue; }
+      if (!r.ok) { el.innerHTML = `<div class="row" style="color:#FCA5A5;font-size:12px;gap:6px">${ic('alert',14,'#FCA5A5')}<span>${esc(r.error||'Ошибка')}</span></div>`; continue; }
       const visual = r.dataUrl
         ? `<img class="py-plot-img" src="${r.dataUrl}" onclick="openLightbox('${r.dataUrl}','Чертёж GDZgo',false)" alt="plot"/>`
         : `<div class="geo-map-wrap">${r.svg || ''}</div>`;
       const canSeeCode = S.user && S.user.isAdmin;
-      el.innerHTML = `<div class="between" style="margin-bottom:6px"><b style="color:#22D3EE;font-size:11.5px">🐍 Встроенный график</b><div class="row">${r.dataUrl?`<span class="muted" style="font-size:10.5px">Нажмите для зума</span>`:''}${canSeeCode?`<button class="btn btn-ghost btn-sm" style="min-height:26px;font-size:11px" onclick="const pre=this.closest('.python-slot').querySelector('pre');if(pre)pre.style.display=pre.style.display==='none'?'block':'none'">Код</button>`:''}</div></div>
+      el.innerHTML = `<div class="between" style="margin-bottom:6px"><b class="row" style="color:#22D3EE;font-size:11.5px;gap:5px">${ic('code',14,'#22D3EE')}<span>Встроенный график</span></b><div class="row">${r.dataUrl?`<span class="muted" style="font-size:10.5px">Нажмите для зума</span>`:''}${canSeeCode?`<button class="btn btn-ghost btn-sm" style="min-height:26px;font-size:11px" onclick="const pre=this.closest('.python-slot').querySelector('pre');if(pre)pre.style.display=pre.style.display==='none'?'block':'none'">Код</button>`:''}</div></div>
         <div>${visual}</div>
         ${canSeeCode?`<pre style="display:none;margin:8px 0 0;padding:8px;border-radius:10px;background:#0D121F;overflow:auto;font-size:11px;color:#CBD5E1">${esc(code)}</pre>`:''}`;
-    }catch(e){ el.innerHTML = `<div style="color:#FCA5A5;font-size:12px">⚠️ ${esc(e.message)}</div>`; }
+    }catch(e){ el.innerHTML = `<div class="row" style="color:#FCA5A5;font-size:12px;gap:6px">${ic('alert',14,'#FCA5A5')}<span>${esc(e.message)}</span></div>`; }
   }
   const geoSlots = root.querySelectorAll('.geo-slot:not([data-loaded])');
   for (const el of geoSlots){
@@ -11334,12 +11881,12 @@ async function hydrateRichBlocks(root){
     try{
       const r = await api('/api/geo/render', { method:'POST', body:JSON.stringify({ raw }) });
       const legend = (r.parsed && r.parsed.markers || []).map(mk=>`<span class="chip" style="border-color:rgba(34,211,238,.4);padding:4px 9px"><b>${mk.number}</b> ${esc(mk.name)}</span>`).join('');
-      el.innerHTML = `<div class="between" style="margin-bottom:6px"><div><b style="color:#22D3EE;font-size:13px">🗺️ ${esc(r.parsed.title)}</b><div class="muted">${esc(r.parsed.subtitle)}</div></div><span class="muted" style="font-size:10.5px">Нажмите для зума</span></div>
+      el.innerHTML = `<div class="between" style="margin-bottom:6px"><div><b class="row" style="color:#22D3EE;font-size:13px;gap:6px">${ic('map',15,'#22D3EE')}<span>${esc(r.parsed.title)}</span></b><div class="muted">${esc(r.parsed.subtitle)}</div></div><span class="muted" style="font-size:10.5px">Нажмите для зума</span></div>
         <div class="geo-map-wrap">${r.svg}</div>
         ${legend?`<div class="wrap" style="margin-top:8px">${legend}</div>`:''}`;
       const wrap = el.querySelector('.geo-map-wrap');
       if (wrap) wrap.onclick = ()=> openSvgLightbox(r.svg, r.parsed.title || 'Гео-Атлас GDZgo');
-    }catch(e){ el.innerHTML = `<div style="color:#FCA5A5;font-size:12px">⚠️ ${esc(e.message)}</div>`; }
+    }catch(e){ el.innerHTML = `<div class="row" style="color:#FCA5A5;font-size:12px;gap:6px">${ic('alert',14,'#FCA5A5')}<span>${esc(e.message)}</span></div>`; }
   }
 }
 
@@ -11552,7 +12099,7 @@ async function mountBlobViewer(container, url, fileName, fileType){
     }
     return;
   }
-  container.innerHTML = `<div style="padding:14px;text-align:center" class="muted">📄 Загрузка PDF документа...</div>`;
+  container.innerHTML = `<div style="padding:14px;text-align:center" class="muted row"><span class="row" style="margin:0 auto;gap:6px">${ic('file',16,'#22D3EE')}<span>Загрузка PDF документа...</span></span></div>`;
 
   // 1) Native PyMuPDF server-side PNG page renderer (crisp & reliable in Telegram WebView)
   const matMatch = String(url).match(/\/api\/materials\/(\d+)\/blob\/(\w+)/);
@@ -11633,7 +12180,7 @@ async function mountBlobViewer(container, url, fileName, fileType){
     }
   }catch(e){}
   container.innerHTML = `<div class="col" style="padding:12px;background:#0D121F;border-radius:14px;border:1px solid var(--border)">
-    <div class="between"><span>📄 PDF-документ</span><a class="btn btn-cyan btn-sm" href="${esc(fullUrl)}" target="_blank">Открыть PDF</a></div>
+    <div class="between"><span class="row" style="gap:6px">${ic('file',16,'#22D3EE')}<span>PDF-документ</span></span><a class="btn btn-cyan btn-sm" href="${esc(fullUrl)}" target="_blank">Открыть PDF</a></div>
   </div>`;
 }
 
@@ -11673,7 +12220,7 @@ function renderAuthGate(){
             _stopTgAuthPoll(); tgSession = null;
             S.token = pr.token; localStorage.setItem('gdz_ma_token', S.token);
             S.user = pr.user; S.settings = pr.settings || S.settings;
-            toast('Вход через Telegram выполнен ✅','gold');
+            toast('Вход через Telegram выполнен','gold');
             onUserReady();
           } else if (pr.status === 'REJECTED' || pr.status === 'CANCELLED' || pr.status === 'EXPIRED'){
             _stopTgAuthPoll();
@@ -11692,20 +12239,20 @@ function renderAuthGate(){
     root.innerHTML = `<div class="screen-scroll screen-anim" style="display:flex;flex-direction:column;justify-content:center;max-width:440px;margin:0 auto">
       <div class="gcard col" style="padding:22px;gap:13px">
         <div class="row">
-          <div style="width:48px;height:48px;border-radius:16px;background:linear-gradient(135deg,#22D3EE,#38BDF8);display:flex;align-items:center;justify-content:center;font-size:26px;color:#04101B;box-shadow:0 6px 20px rgba(34,211,238,.3)">⚡</div>
+          <div style="flex-shrink:0;box-shadow:0 6px 20px rgba(34,211,238,.28);border-radius:16px">${heroArt('logo')}</div>
           <div><div class="h1">GDZgo</div><div class="muted">Учебный центр, ИИ-репетитор и мессенджер</div></div>
         </div>
         ${tgSession ? `
           <div class="gcard col" style="border-color:rgba(34,211,238,.55);gap:10px;text-align:center">
-            <div style="font-weight:800;font-size:15px">${tgSession.mode==='LOGIN_PINNED' && tgSession.gdzLogin ? '⚡ Вход без пароля в @'+esc(tgSession.gdzLogin) : '🔐 Подтверждение через Telegram'}</div>
+            <div class="row" style="justify-content:center;gap:7px;font-weight:800;font-size:15px">${tgSession.mode==='LOGIN_PINNED' && tgSession.gdzLogin ? `${ic('bolt',16,'#22D3EE')}<span>Вход без пароля в @${esc(tgSession.gdzLogin)}</span>` : `${ic('lock',16,'#22D3EE')}<span>Подтверждение через Telegram</span>`}</div>
             <div class="muted" style="line-height:1.4">Откройте бота и подтвердите вход (сверьте оба одинаковых кода на экране):</div>
             <div class="row" style="justify-content:center;gap:10px">
               <div class="gcard" style="flex:1;padding:10px;border-color:var(--cyan)"><div class="muted" style="font-size:10.5px">КОД 1</div><div style="font-size:22px;font-weight:900;letter-spacing:2px;color:var(--cyan)">${esc(tgSession.code1)}</div></div>
               <div class="gcard" style="flex:1;padding:10px;border-color:var(--cyan)"><div class="muted" style="font-size:10.5px">КОД 2</div><div style="font-size:22px;font-weight:900;letter-spacing:2px;color:var(--cyan)">${esc(tgSession.code2)}</div></div>
             </div>
-            ${tgSession.botLink ? `<button class="btn btn-cyan" onclick="tgApp&&tgApp.openTelegramLink?tgApp.openTelegramLink('${esc(tgSession.botLink)}'):window.open('${esc(tgSession.botLink)}','_blank')">✈️ Открыть Telegram бота</button>` : `<div class="muted">Откройте бота GDZgo в Telegram</div>`}
-            <div class="muted" id="tgAuthStatusTxt">⏳ Ожидаем подтверждения в боте...</div>
-            <button class="btn btn-ghost btn-sm" id="tgAuthCancelBtn">✕ Отменить</button>
+            ${tgSession.botLink ? `<button class="btn btn-cyan" onclick="tgApp&&tgApp.openTelegramLink?tgApp.openTelegramLink('${esc(tgSession.botLink)}'):window.open('${esc(tgSession.botLink)}','_blank')">${ic('telegram',17)} Открыть Telegram бота</button>` : `<div class="muted">Откройте бота GDZgo в Telegram</div>`}
+            <div class="muted row" style="justify-content:center;gap:6px" id="tgAuthStatusTxt">${ic('history',14,'#22D3EE')}<span>Ожидаем подтверждения в боте...</span></div>
+            <button class="btn btn-ghost btn-sm" id="tgAuthCancelBtn">${ic('close',14)} Отменить</button>
           </div>
         ` : `
           <div class="seg-box">
@@ -11725,17 +12272,17 @@ function renderAuthGate(){
           <button class="btn btn-cyan" id="aSubmitBtn">${isReg?'Создать аккаунт':'Войти в GDZgo'}</button>
           ${tgAuthOff ? `
             ${!isReg ? `
-              ${pinnedHint ? `<button class="btn is-unavail" disabled>⚡ Войти в @${esc(pinnedHint.login)} без пароля • ⛔ Временно недоступно</button>` : ''}
-              <button class="btn is-unavail" disabled>🔑 Войти без пароля через Telegram • ⛔ Временно недоступно</button>
+              ${pinnedHint ? `<button class="btn is-unavail" disabled>${ic('bolt',15)} Войти в @${esc(pinnedHint.login)} без пароля • Недоступно</button>` : ''}
+              <button class="btn is-unavail" disabled>${ic('key',15)} Войти без пароля через Telegram • Недоступно</button>
             ` : ''}
-            <button class="btn is-unavail" disabled>🔐 ${isReg?'Регистрация':'Вход / Регистрация'} через Telegram • ⛔ Временно недоступно</button>
-            <div class="muted" style="text-align:center;font-size:11.5px;color:#FCA5A5">⛔ Вход и регистрация через Telegram временно недоступны (отключено администратором)</div>
+            <button class="btn is-unavail" disabled>${ic('lock',15)} ${isReg?'Регистрация':'Вход / Регистрация'} через Telegram • Недоступно</button>
+            <div class="muted row" style="justify-content:center;gap:6px;font-size:11.5px;color:#FCA5A5">${ic('ban',14,'#FCA5A5')}<span>Вход и регистрация через Telegram временно недоступны (отключено администратором)</span></div>
           ` : (!isReg ? `
-            ${pinnedHint ? `<button class="btn btn-ghost" id="aTgPinnedHintBtn" style="border-color:rgba(34,211,238,.55);color:var(--cyan)">⚡ Войти в @${esc(pinnedHint.login)} без пароля</button>` : ''}
-            <button class="btn btn-ghost" id="aTgPinnedByLoginBtn">🔑 Войти без пароля через Telegram</button>
-            <button class="btn btn-ghost" id="aTgCodeBtn">🔐 Войти / Регистрация через Telegram (2 кода)</button>
+            ${pinnedHint ? `<button class="btn btn-ghost" id="aTgPinnedHintBtn" style="border-color:rgba(34,211,238,.55);color:var(--cyan)">${ic('bolt',16,'#22D3EE')} Войти в @${esc(pinnedHint.login)} без пароля</button>` : ''}
+            <button class="btn btn-ghost" id="aTgPinnedByLoginBtn">${ic('key',16,'#22D3EE')} Войти без пароля через Telegram</button>
+            <button class="btn btn-ghost" id="aTgCodeBtn">${ic('lock',16,'#818CF8')} Войти / Регистрация через Telegram (2 кода)</button>
           ` : `
-            <button class="btn btn-ghost" id="aTgCodeBtn">🔐 Зарегистрироваться через Telegram (2 кода)</button>
+            <button class="btn btn-ghost" id="aTgCodeBtn">${ic('lock',16,'#818CF8')} Зарегистрироваться через Telegram (2 кода)</button>
           `)}
         `}
       </div>
@@ -11790,8 +12337,8 @@ function renderAuthGate(){
 function renderBlockedGate(kind){
   const u = S.user;
   document.getElementById('appRoot').innerHTML = `<div class="screen-scroll screen-anim" style="display:flex;align-items:center;justify-content:center;max-width:440px;margin:0 auto">
-    <div class="gcard col" style="padding:26px;text-align:center;gap:12px">
-      <div style="font-size:48px">${kind==='ban'?'⛔':'🛠️'}</div>
+    <div class="gcard col" style="padding:26px;text-align:center;align-items:center;gap:12px">
+      <div>${kind==='ban'?heroArt('ban'):heroArt('wrench')}</div>
       <div class="h1">${kind==='ban'?'Аккаунт заблокирован':'Технические работы'}</div>
       <div class="muted" style="line-height:1.45">${kind==='ban' ? ('Причина: ' + esc(u.banReason || 'Нарушение правил')) : 'Приложение временно обновляется. Попробуйте зайти чуть позже.'}</div>
       <div class="wrap" style="justify-content:center;margin-top:6px">
@@ -11835,14 +12382,14 @@ function renderCatalogScreen(container){
   let rightActionHtml = '';
   if (u.isPremium){
     if (claimedToday){
-      rightActionHtml = `<span class="badge b-prem">⭐ PREMIUM</span>`;
+      rightActionHtml = `<span class="badge b-prem">${ic('star',12,'#FFD54F')}<span>PREMIUM</span></span>`;
     } else if (remSec === 0){
-      rightActionHtml = `<button class="daily-bubble-btn" onclick="claimDailyCoins(this)">🎁 +3 🪙</button>`;
+      rightActionHtml = `<button class="daily-bubble-btn" onclick="claimDailyCoins(this)">${ic('gift',13,'#110D00')}<span>+3</span>${ic('coin',13,'#110D00')}</button>`;
     } else {
-      rightActionHtml = `<button class="badge b-prem" style="cursor:pointer" onclick="claimDailyCoins(this)">⭐ +3 🪙 • ${remSec}с</button>`;
+      rightActionHtml = `<button class="badge b-prem" style="cursor:pointer" onclick="claimDailyCoins(this)">${ic('star',12,'#FFD54F')}<span>+3</span>${ic('coin',12,'#FFD54F')}<span>• ${remSec}с</span></button>`;
     }
   } else {
-    rightActionHtml = `<button class="btn btn-gold btn-sm" onclick="openPremiumStoreModal()">⭐ Premium</button>`;
+    rightActionHtml = `<button class="btn btn-gold btn-sm" onclick="openPremiumStoreModal()">${ic('star',13,'#110D00')}<span>Premium</span></button>`;
   }
 
   container.innerHTML = `<div class="screen-scroll screen-anim col" style="gap:11px">
@@ -11851,8 +12398,8 @@ function renderCatalogScreen(container){
       <div class="row" style="position:relative;z-index:1;flex:1;min-width:0">
         ${renderAvatarHtml(u,46,false,true)}
         <div style="min-width:0">
-          <div style="font-size:16.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Привет, ${renderNickHtml(u.firstName||u.login, u.nickColor1, u.nickColor2)} 👋</div>
-          <div class="muted">${esc(u.schoolClass)} • ⚡ Серия ${u.streakDays} дн. • 🪙 ${u.coins}</div>
+          <div style="font-size:16.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Привет, ${renderNickHtml(u.firstName||u.login, u.nickColor1, u.nickColor2)}</div>
+          <div class="muted row" style="gap:4px;flex-wrap:wrap"><span>${esc(u.schoolClass)} •</span>${ic('bolt',12,'#FACC15')}<span>Серия ${u.streakDays} дн. •</span>${ic('coin',12,'#FFD54F')}<span>${u.coins}</span></div>
         </div>
       </div>
       <div style="position:relative;z-index:1;flex-shrink:0" class="row">
@@ -11863,9 +12410,9 @@ function renderCatalogScreen(container){
     <div class="row" style="gap:8px">
       <input id="catSearch" class="inp" style="flex:1" placeholder="Поиск по теме, предмету, заданию..." value="${esc(S.matFilter.q)}"/>
       <button class="btn ${S.catFiltersOpen||activeFiltersCount?'btn-cyan':'btn-ghost'} btn-sm" style="white-space:nowrap;min-height:42px" onclick="S.catFiltersOpen=!S.catFiltersOpen;render()">
-        Фильтры${activeFiltersCount?` (${activeFiltersCount})`:''} ${S.catFiltersOpen?'▴':'▾'}
+        <span>Фильтры${activeFiltersCount?` (${activeFiltersCount})`:''}</span>${S.catFiltersOpen?ic('chevU',13):ic('chevD',13)}
       </button>
-      ${canPub?`<button class="btn btn-cyan btn-sm" style="min-height:42px;min-width:42px" onclick="openMaterialForm(null)">＋</button>`:''}
+      ${canPub?`<button class="btn btn-cyan btn-sm" style="min-height:42px;min-width:42px" title="Добавить материал" onclick="openMaterialForm(null)">${ic('plus',16)}</button>`:''}
     </div>
 
     <div class="collapse-wrap ${S.catFiltersOpen?'open':''}">
@@ -11886,8 +12433,8 @@ function renderCatalogScreen(container){
             <select class="sel" style="flex:1;min-width:140px;padding:8px 10px;font-size:12.5px" onchange="setCatFilter('workType',this.value)">
               ${WORK_TYPES.map(w=>`<option value="${w}" ${S.matFilter.workType===w?'selected':''}>${w==='Все'?'Тип: Все':w}</option>`).join('')}
             </select>
-            <button class="chip ${S.matFilter.premiumOnly?'prem-active':''}" onclick="setCatFilter('premiumOnly',!S.matFilter.premiumOnly)">⭐ Только Premium</button>
-            ${activeFiltersCount?`<button class="chip" onclick="S.matFilter={schoolClass:'Все',subject:'Все',workType:'Все',category:'Все',q:S.matFilter.q,premiumOnly:false};loadMaterials().then(render)">✕ Сбросить</button>`:''}
+            <button class="chip ${S.matFilter.premiumOnly?'prem-active':''}" onclick="setCatFilter('premiumOnly',!S.matFilter.premiumOnly)">${ic('star',12,'#FFD54F')}<span>Только Premium</span></button>
+            ${activeFiltersCount?`<button class="chip" onclick="S.matFilter={schoolClass:'Все',subject:'Все',workType:'Все',category:'Все',q:S.matFilter.q,premiumOnly:false};loadMaterials().then(render)">${ic('close',12)}<span>Сбросить</span></button>`:''}
           </div>
         </div>
       </div>
@@ -11900,14 +12447,14 @@ function renderCatalogScreen(container){
             <div class="wrap" style="flex:1">
               <span class="badge" style="background:${subjCol(m.subject)}22;color:${subjCol(m.subject)};border:1px solid ${subjCol(m.subject)}55">${esc(m.subject)}</span>
               <span class="badge" style="background:rgba(255,255,255,.08);color:var(--txt2)">${esc(m.schoolClass)}</span>
-              ${m.isPremium?`<span class="badge b-prem">${m.unlockedByCoin?'🔓 ОТКРЫТ':'⭐ PREMIUM'}</span>`:''}
+              ${m.isPremium?`<span class="badge b-prem">${m.unlockedByCoin?`${ic('unlock',11,'#6EE7B7')}<span>ОТКРЫТ</span>`:`${ic('star',11,'#FFD54F')}<span>PREMIUM</span>`}</span>`:''}
             </div>
             <span class="muted" style="flex-shrink:0">${esc(m.dateFor || m.createdAt)}</span>
           </div>
           <div style="font-size:15.5px;font-weight:800;line-height:1.3">${esc(m.title)}</div>
           <div class="between">
             <span class="muted">${esc(m.workType)} • ${esc(m.category)}</span>
-            <span style="color:${m.locked?'var(--gold)':'var(--cyan)'};font-size:12px;font-weight:700;flex-shrink:0">${m.locked?'🔒 Premium / 1 🪙':'Открыть →'}</span>
+            <span class="row" style="gap:4px;color:${m.locked?'var(--gold)':'var(--cyan)'};font-size:12px;font-weight:700;flex-shrink:0">${m.locked?`${ic('lock',12,'#FFD54F')}<span>Premium / 1</span>${ic('coin',12,'#FFD54F')}`:`<span>Открыть</span>${ic('arrowR',12,'#22D3EE')}`}</span>
           </div>
         </div>
       `).join('') : `<div class="gcard" style="text-align:center;padding:28px"><div class="muted">Материалы по выбранным фильтрам не найдены</div></div>`}
@@ -11938,31 +12485,31 @@ function openShopPremiumWindow(){
   const coinsOff = Boolean(st.payCoinsDisabledTg);
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
-    <div class="modal-hdr"><div class="row" style="gap:7px"><b>⭐ Подписка GDZgo Premium ${disc>0?`<span class="badge b-gold">-${disc}%</span>`:''}</b><button type="button" class="icon-circle" style="width:26px;height:26px;font-size:12.5px;font-weight:900;background:rgba(148,163,184,.24);border-color:rgba(148,163,184,.45);color:#E2E8F0;flex-shrink:0" title="Что даёт Premium" onclick="openPremiumHelpModal()">?</button></div><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+    <div class="modal-hdr"><div class="row" style="gap:7px"><b class="row" style="gap:6px">${ic('star',16,'#FFD54F')}<span>Подписка GDZgo Premium</span></b>${disc>0?`<span class="badge b-gold">-${disc}%</span>`:''}<button type="button" class="icon-circle" style="width:26px;height:26px;font-size:12.5px;font-weight:900;background:rgba(148,163,184,.24);border-color:rgba(148,163,184,.45);color:#E2E8F0;flex-shrink:0" title="Что даёт Premium" onclick="openPremiumHelpModal()">?</button></div><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col" style="gap:12px">
       <div class="gcard col" style="border-color:rgba(255,193,7,.45);gap:8px">
-        <div class="between"><b>Статус подписки</b><span class="badge ${u.isPremium?'b-prem':''}">${u.isPremium?'⭐ Активен':'Базовый'}</span></div>
-        <div class="muted">• Доступ ко всем закрытым материалам и ответам<br/>• Ежедневный бонус +3 монеты 🪙<br/>• Расширенные возможности в ИИ и чатах</div>
+        <div class="between"><b>Статус подписки</b><span class="badge ${u.isPremium?'b-prem':''}">${u.isPremium?`${ic('star',11,'#FFD54F')}<span>Активен</span>`:'Базовый'}</span></div>
+        <div class="muted">• Доступ ко всем закрытым материалам и ответам<br/>• Ежедневный бонус +3 монеты<br/>• Расширенные возможности в ИИ и чатах</div>
       </div>
       <div class="gcard col" style="gap:8px;border-color:${starsOff?'var(--border)':'rgba(34,211,238,.45)'}">
-        <div class="between"><b>⭐ Оплата Telegram Stars</b>${starsOff?'<span class="badge b-admin">⛔ Временно недоступно</span>':''}</div>
+        <div class="between"><b class="row" style="gap:6px">${ic('star',15,'#FFD54F')}<span>Оплата Telegram Stars</span></b>${starsOff?`<span class="badge b-admin">${ic('ban',11,'#FCA5A5')}<span>Временно недоступно</span></span>`:''}</div>
         <div class="row">
-          <button class="btn ${starsOff?'is-unavail':'btn-gold'}" style="flex:1" ${starsOff?'disabled':`onclick="closeModal(true);buyViaStars('PREMIUM_10')"`}>10 дней • ${s10} ⭐</button>
-          <button class="btn ${starsOff?'is-unavail':'btn-gold'}" style="flex:1" ${starsOff?'disabled':`onclick="closeModal(true);buyViaStars('PREMIUM_30')"`}>30 дней • ${s30} ⭐</button>
+          <button class="btn ${starsOff?'is-unavail':'btn-gold'}" style="flex:1" ${starsOff?'disabled':`onclick="closeModal(true);buyViaStars('PREMIUM_10')"`}><span>10 дней • ${s10}</span>${ic('star',14,starsOff?'#94A3B8':'#110D00')}</button>
+          <button class="btn ${starsOff?'is-unavail':'btn-gold'}" style="flex:1" ${starsOff?'disabled':`onclick="closeModal(true);buyViaStars('PREMIUM_30')"`}><span>30 дней • ${s30}</span>${ic('star',14,starsOff?'#94A3B8':'#110D00')}</button>
         </div>
       </div>
       <div class="gcard col" style="gap:8px;border-color:${gramOff?'var(--border)':'rgba(56,189,248,.45)'}">
-        <div class="between"><b>💎 Оплата через GRAM (TON)</b>${gramOff?'<span class="badge b-admin">⛔ Временно недоступно</span>':''}</div>
+        <div class="between"><b class="row" style="gap:6px">${ic('gem',15,'#38BDF8')}<span>Оплата через GRAM (TON)</span></b>${gramOff?`<span class="badge b-admin">${ic('ban',11,'#FCA5A5')}<span>Временно недоступно</span></span>`:''}</div>
         <div class="row">
           <button class="btn ${gramOff?'is-unavail':'btn-cyan'}" style="flex:1" ${gramOff?'disabled':`onclick="openGramPaymentModal('PREMIUM',10,0,0,0)"`}>10д • ${fmtGramNum(g10)} GRAM</button>
           <button class="btn ${gramOff?'is-unavail':'btn-cyan'}" style="flex:1" ${gramOff?'disabled':`onclick="openGramPaymentModal('PREMIUM',30,0,0,0)"`}>30д • ${fmtGramNum(g30)} GRAM</button>
         </div>
       </div>
       <div class="gcard col" style="gap:8px">
-        <div class="between"><b>🪙 Активация за монеты (${u.coins} 🪙)</b>${coinsOff?'<span class="badge b-admin">⛔ Временно недоступно</span>':''}</div>
+        <div class="between"><b class="row" style="gap:6px">${ic('coin',15,'#FFD54F')}<span>Активация за монеты (${u.coins})</span></b>${coinsOff?`<span class="badge b-admin">${ic('ban',11,'#FCA5A5')}<span>Временно недоступно</span></span>`:''}</div>
         <div class="row">
-          <button class="btn ${coinsOff?'is-unavail':'btn-ghost'}" style="flex:1" ${coinsOff?'disabled':`onclick="buyPremCoins(10)"`}>10 дней • 100 🪙</button>
-          <button class="btn ${coinsOff?'is-unavail':'btn-ghost'}" style="flex:1" ${coinsOff?'disabled':`onclick="buyPremCoins(30)"`}>30 дней • 190 🪙</button>
+          <button class="btn ${coinsOff?'is-unavail':'btn-ghost'}" style="flex:1" ${coinsOff?'disabled':`onclick="buyPremCoins(10)"`}><span>10 дней • 100</span>${ic('coin',14,'#FFD54F')}</button>
+          <button class="btn ${coinsOff?'is-unavail':'btn-ghost'}" style="flex:1" ${coinsOff?'disabled':`onclick="buyPremCoins(30)"`}><span>30 дней • 190</span>${ic('coin',14,'#FFD54F')}</button>
         </div>
       </div>
     </div>
@@ -11974,21 +12521,21 @@ function openShopCoinsWindow(){
   const gramOff = Boolean(st.payGramDisabledTg);
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
-    <div class="modal-hdr"><b>🪙 Пополнение монет</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+    <div class="modal-hdr"><b class="row" style="gap:6px">${ic('coin',16,'#FFD54F')}<span>Пополнение монет</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col" style="gap:12px">
-      <div class="gcard between"><b>Текущий баланс</b><span class="badge b-gold" style="font-size:13px">🪙 ${u.coins}</span></div>
+      <div class="gcard between"><b>Текущий баланс</b><span class="badge b-gold" style="font-size:13px">${ic('coin',13,'#FFD54F')}<span>${u.coins}</span></span></div>
       <div class="gcard col" style="gap:8px">
         <div class="muted">Быстрый выбор количества монет:</div>
-        <div class="wrap">${[50,100,250,500].map(v=>`<button class="chip" onclick="document.getElementById('shopCoinsQty').value='${v}'">${v} 🪙</button>`).join('')}</div>
+        <div class="wrap">${[50,100,250,500].map(v=>`<button class="chip" onclick="document.getElementById('shopCoinsQty').value='${v}'"><span>${v}</span>${ic('coin',12,'#FFD54F')}</button>`).join('')}</div>
         <input id="shopCoinsQty" type="number" min="10" class="inp" value="100" placeholder="Количество монет"/>
       </div>
       <div class="gcard col" style="gap:8px;border-color:${starsOff?'var(--border)':'rgba(255,193,7,.45)'}">
-        <div class="between"><b>⭐ Купить за Telegram Stars</b>${starsOff?'<span class="badge b-admin">⛔ Временно недоступно</span>':''}</div>
-        <button class="btn ${starsOff?'is-unavail':'btn-gold'}" ${starsOff?'disabled':`onclick="buyViaStars('COINS',Number(document.getElementById('shopCoinsQty').value||100))"`}>${starsOff?'⛔ Оплата Stars временно недоступна':'⭐ Оплатить через Telegram Stars'}</button>
+        <div class="between"><b class="row" style="gap:6px">${ic('star',15,'#FFD54F')}<span>Купить за Telegram Stars</span></b>${starsOff?`<span class="badge b-admin">${ic('ban',11,'#FCA5A5')}<span>Временно недоступно</span></span>`:''}</div>
+        <button class="btn ${starsOff?'is-unavail':'btn-gold'}" ${starsOff?'disabled':`onclick="buyViaStars('COINS',Number(document.getElementById('shopCoinsQty').value||100))"`}>${starsOff?`${ic('ban',14,'#94A3B8')}<span>Оплата Stars временно недоступна</span>`:`${ic('star',15,'#110D00')}<span>Оплатить через Telegram Stars</span>`}</button>
       </div>
       <div class="gcard col" style="gap:8px;border-color:${gramOff?'var(--border)':'rgba(34,211,238,.45)'}">
-        <div class="between"><b>💎 Купить за GRAM (TON)</b>${gramOff?'<span class="badge b-admin">⛔ Временно недоступно</span>':''}</div>
-        <button class="btn ${gramOff?'is-unavail':'btn-cyan'}" ${gramOff?'disabled':`onclick="openGramPaymentModal('COINS',0,Number(document.getElementById('shopCoinsQty').value||100),0,0)"`}>${gramOff?'⛔ Оплата GRAM временно недоступна':'💎 Оплатить через GRAM'}</button>
+        <div class="between"><b class="row" style="gap:6px">${ic('gem',15,'#38BDF8')}<span>Купить за GRAM (TON)</span></b>${gramOff?`<span class="badge b-admin">${ic('ban',11,'#FCA5A5')}<span>Временно недоступно</span></span>`:''}</div>
+        <button class="btn ${gramOff?'is-unavail':'btn-cyan'}" ${gramOff?'disabled':`onclick="openGramPaymentModal('COINS',0,Number(document.getElementById('shopCoinsQty').value||100),0,0)"`}>${gramOff?`${ic('ban',14,'#94A3B8')}<span>Оплата GRAM временно недоступна</span>`:`${ic('gem',15,'#04101B')}<span>Оплатить через GRAM</span>`}</button>
       </div>
     </div>
   </div>`);
@@ -11997,13 +12544,13 @@ function openShopBackgroundsWindow(){
   const u = S.user, storeBgs = S.shopBgs || [];
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
-    <div class="modal-hdr"><b>🎨 Магазин фонов (${storeBgs.length})</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+    <div class="modal-hdr"><b class="row" style="gap:6px">${ic('palette',16,'#A78BFA')}<span>Магазин фонов (${storeBgs.length})</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col" style="gap:10px">
       ${storeBgs.length ? `<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
         ${storeBgs.map(b=>`<div class="gcard pressable col" style="padding:8px;gap:6px;cursor:pointer;border-color:${u.activeBgId===b.id?'var(--cyan)':'var(--border)'}" onclick="openShopSingleBgWindow(${b.id})">
           <img src="${blobUrl(b.url)}" style="width:100%;height:92px;object-fit:cover;border-radius:11px"/>
           <b style="font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(b.title)}</b>
-          <div class="muted">${b.isOwned?(u.activeBgId===b.id?'✓ Активен':'✅ Куплен'):`от ${b.priceCoins>0?b.priceCoins+' 🪙':(b.priceStars+' ⭐')}`}</div>
+          <div class="muted row" style="gap:4px">${b.isOwned?(u.activeBgId===b.id?`${ic('check',12,'#22D3EE')}<span>Активен</span>`:`${ic('check',12,'#00E676')}<span>Куплен</span>`):(b.priceCoins>0?`<span>от ${b.priceCoins}</span>${ic('coin',12,'#FFD54F')}`:`<span>от ${b.priceStars}</span>${ic('star',12,'#FFD54F')}`)}</div>
         </div>`).join('')}
       </div>` : `<div class="gcard muted" style="text-align:center;padding:24px">Фонов в магазине пока нет</div>`}
     </div>
@@ -12019,17 +12566,17 @@ function openShopSingleBgWindow(bgId){
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
     <div class="modal-hdr">
-      <div class="row"><button class="btn btn-ghost btn-sm" onclick="openShopBackgroundsWindow()">←</button><b>🎨 ${esc(b.title)}</b></div>
-      <button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button>
+      <div class="row"><button class="btn btn-ghost btn-sm" onclick="openShopBackgroundsWindow()">${ic('arrowL',15)}</button><b class="row" style="gap:6px">${ic('palette',15,'#A78BFA')}<span>${esc(b.title)}</span></b></div>
+      <button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button>
     </div>
     <div class="modal-body col" style="gap:10px">
       <img src="${blobUrl(b.url)}" style="width:100%;max-height:220px;object-fit:cover;border-radius:16px;cursor:pointer" onclick="openBgLightbox(${b.id})"/>
       <div class="between"><b>${esc(b.title)}</b><span class="badge">${esc(b.kind||'STATIC')}</span></div>
-      ${b.isOwned ? `<button class="btn btn-emerald" onclick="equipBg(${b.id});closeModal()">${u.activeBgId===b.id?'✓ Уже активен':'Надеть этот фон'}</button>` : `
+      ${b.isOwned ? `<button class="btn btn-emerald" onclick="equipBg(${b.id});closeModal()">${u.activeBgId===b.id?`${ic('check',14,'#03150B')}<span>Уже активен</span>`:'Надеть этот фон'}</button>` : `
         <div class="col" style="gap:8px">
-          ${b.priceCoins>0 ? `<button class="btn ${coinsOff?'is-unavail':'btn-cyan'}" ${coinsOff?'disabled':`onclick="buyBgCoins(${b.id})"`}>🪙 ${b.priceCoins} монет ${coinsOff?'• ⛔ Временно недоступно':''}</button>`:''}
-          ${b.priceStars>0 ? `<button class="btn ${starsOff?'is-unavail':'btn-gold'}" ${starsOff?'disabled':`onclick="buyViaStars('BACKGROUND',0,${b.id})"`}>⭐ ${b.priceStars} Stars ${starsOff?'• ⛔ Временно недоступно':''}</button>`:''}
-          ${b.priceRub>0 ? `<button class="btn ${gramOff?'is-unavail':'btn-ghost'}" ${gramOff?'disabled':`onclick="openGramPaymentModal('BACKGROUND',0,0,${b.id},0)"`}>💎 ${fmtGramNum(bgGram)} GRAM ${gramOff?'• ⛔ Временно недоступно':''}</button>`:''}
+          ${b.priceCoins>0 ? `<button class="btn ${coinsOff?'is-unavail':'btn-cyan'}" ${coinsOff?'disabled':`onclick="buyBgCoins(${b.id})"`}>${ic('coin',14,coinsOff?'#94A3B8':'#04101B')}<span>${b.priceCoins} монет${coinsOff?' • Недоступно':''}</span></button>`:''}
+          ${b.priceStars>0 ? `<button class="btn ${starsOff?'is-unavail':'btn-gold'}" ${starsOff?'disabled':`onclick="buyViaStars('BACKGROUND',0,${b.id})"`}>${ic('star',14,starsOff?'#94A3B8':'#110D00')}<span>${b.priceStars} Stars${starsOff?' • Недоступно':''}</span></button>`:''}
+          ${b.priceRub>0 ? `<button class="btn ${gramOff?'is-unavail':'btn-ghost'}" ${gramOff?'disabled':`onclick="openGramPaymentModal('BACKGROUND',0,0,${b.id},0)"`}>${ic('gem',14,gramOff?'#94A3B8':'#38BDF8')}<span>${fmtGramNum(bgGram)} GRAM${gramOff?' • Недоступно':''}</span></button>`:''}
         </div>
       `}
     </div>
@@ -12111,7 +12658,7 @@ async function payWithTelegramWallet(o, paymentRequestId=0){
     const msg = (e && e.message) ? e.message : 'Не удалось открыть @wallet';
     if (!/cancel|reject/i.test(msg)) toast(msg, 'err');
   }finally{
-    if (btn){ btn.disabled = false; btn.textContent = '👛 @wallet (Telegram)'; }
+    if (btn){ btn.disabled = false; btn.innerHTML = `${ic('wallet',15,'#110D00')}<span>@wallet (Telegram)</span>`; }
   }
 }
 
@@ -12126,22 +12673,22 @@ async function openGramPaymentModal(orderKind='PREMIUM', planDays=30, coinsAmoun
     const drawOrder = o => {
       openModal(`<div class="modal-sheet">
         <div class="sheet-handle"></div>
-        <div class="modal-hdr"><b>💎 Оплата GRAM (TON) ${o.isSandbox?'<span class="badge b-gold">SANDBOX</span>':''}</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+        <div class="modal-hdr"><b class="row" style="gap:6px">${ic('gem',16,'#38BDF8')}<span>Оплата GRAM (TON)</span>${o.isSandbox?'<span class="badge b-gold">SANDBOX</span>':''}</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
         <div class="modal-body col" style="gap:10px">
           <div class="gcard col" style="gap:6px;border-color:rgba(34,211,238,.45)">
             <div class="between"><span class="muted">Точная сумма:</span><b style="color:var(--cyan);font-size:16px">${esc(o.exactAmountText)} GRAM (~${Number(o.expectedRub||0).toFixed(2)} ₽)</b></div>
-            <button class="btn btn-ghost btn-sm" onclick="navigator.clipboard?.writeText('${esc(o.exactAmountText)}');toast('Сумма скопирована ✅')">📋 Скопировать сумму</button>
+            <button class="btn btn-ghost btn-sm" onclick="navigator.clipboard?.writeText('${esc(o.exactAmountText)}');toast('Сумма скопирована')">${ic('copy',14)}<span>Скопировать сумму</span></button>
             <div class="muted" style="margin-top:4px">Кошелёк получателя:</div>
             <div style="font-family:monospace;font-size:11.5px;word-break:break-all;background:rgba(0,0,0,.28);padding:7px;border-radius:9px">${esc(o.walletAddress)}</div>
-            <button class="btn btn-ghost btn-sm" onclick="navigator.clipboard?.writeText('${esc(o.walletAddress)}');toast('Адрес скопирован ✅')">📋 Скопировать адрес</button>
+            <button class="btn btn-ghost btn-sm" onclick="navigator.clipboard?.writeText('${esc(o.walletAddress)}');toast('Адрес скопирован')">${ic('copy',14)}<span>Скопировать адрес</span></button>
             <div class="muted" style="margin-top:4px">Комментарий (Memo): <b style="color:var(--gold)">${esc(o.memoTag)}</b></div>
-            <button class="btn btn-ghost btn-sm" onclick="navigator.clipboard?.writeText('${esc(o.memoTag)}');toast('Memo скопирован ✅')">📋 Скопировать Memo</button>
+            <button class="btn btn-ghost btn-sm" onclick="navigator.clipboard?.writeText('${esc(o.memoTag)}');toast('Memo скопирован')">${ic('copy',14)}<span>Скопировать Memo</span></button>
           </div>
           <div class="col" style="gap:8px">
-            <button class="btn btn-cyan" id="gramWalletBtn">📲 Оплатить в Gram Wallet</button>
-            ${isInsideTelegram ? `<button class="btn btn-gold" id="gramTgWalletBtn">👛 @wallet (Telegram)</button>` : ''}
+            <button class="btn btn-cyan" id="gramWalletBtn">${ic('wallet',15,'#04101B')}<span>Оплатить в Gram Wallet</span></button>
+            ${isInsideTelegram ? `<button class="btn btn-gold" id="gramTgWalletBtn">${ic('wallet',15,'#110D00')}<span>@wallet (Telegram)</span></button>` : ''}
             <div class="row">
-              <button class="btn btn-ghost" style="flex:1" onclick="window.open('${esc(o.tonkeeperDeepLink)}','_blank')">💎 Tonkeeper</button>
+              <button class="btn btn-ghost" style="flex:1" onclick="window.open('${esc(o.tonkeeperDeepLink)}','_blank')">${ic('gem',15,'#38BDF8')}<span>Tonkeeper</span></button>
             </div>
           </div>
           <div class="gcard col" style="gap:6px">
@@ -12149,8 +12696,8 @@ async function openGramPaymentModal(orderKind='PREMIUM', planDays=30, coinsAmoun
             <input id="gramSenderInp" class="inp" placeholder="Адрес отправителя (опционально)" value="${esc(o.expectedSenderAddress||'')}"/>
             <input id="gramHashInp" class="inp" placeholder="Хэш транзакции (опционально)" value="${esc(o.userTxHash||'')}"/>
           </div>
-          <button class="btn btn-emerald" id="gramCheckBtn">🔍 Проверить оплату</button>
-          ${o.isSandbox ? `<button class="btn btn-gold" id="gramSbxPayBtn">🧪 Оплатить мгновенно (Sandbox)</button>` : ''}
+          <button class="btn btn-emerald" id="gramCheckBtn">${ic('search',15,'#03150B')}<span>Проверить оплату</span></button>
+          ${o.isSandbox ? `<button class="btn btn-gold" id="gramSbxPayBtn">${ic('bolt',15,'#110D00')}<span>Оплатить мгновенно (Sandbox)</span></button>` : ''}
         </div>
       </div>`);
       const gwBtn = document.getElementById('gramWalletBtn');
@@ -12171,16 +12718,16 @@ async function openGramPaymentModal(orderKind='PREMIUM', planDays=30, coinsAmoun
           if (cr.paid){
             if (cr.user) S.user = cr.user;
             closeModal(true);
-            toast('Оплата GRAM подтверждена! ✅','gold');
+            toast('Оплата GRAM подтверждена!','gold');
             await loadSettingsData();
             if (paymentRequestId > 0 && S.activeRoom) await openChatRoom(S.activeRoom.id);
             else render();
           } else {
-            chkBtn.disabled = false; chkBtn.textContent = '🔍 Проверить оплату';
+            chkBtn.disabled = false; chkBtn.innerHTML = `${ic('search',15,'#03150B')}<span>Проверить оплату</span>`;
             toast(cr.message || 'Платёж пока не найден', '');
           }
         }catch(ex){
-          chkBtn.disabled = false; chkBtn.textContent = '🔍 Проверить оплату';
+          chkBtn.disabled = false; chkBtn.innerHTML = `${ic('search',15,'#03150B')}<span>Проверить оплату</span>`;
           toast(ex.message,'err');
         }
       };
@@ -12191,7 +12738,7 @@ async function openGramPaymentModal(orderKind='PREMIUM', planDays=30, coinsAmoun
           const sr = await api('/api/crypto/sandbox/pay', { method:'POST', body:JSON.stringify({ orderId: o.id }) });
           if (sr.user) S.user = sr.user;
           closeModal(true);
-          toast('Тестовая оплата GRAM выполнена! ✅','gold');
+          toast('Тестовая оплата GRAM выполнена!','gold');
           await loadSettingsData();
           if (paymentRequestId > 0 && S.activeRoom) await openChatRoom(S.activeRoom.id);
           else render();
@@ -12210,7 +12757,7 @@ async function unlockMaterialByCoin(matId){
     await api(`/api/materials/${matId}/unlock-coin`, { method:'POST' });
     if (S.user) S.user.coins = Math.max(0, (S.user.coins||0) - 1);
     await loadMaterials();
-    toast('Материал разблокирован навсегда за 1 🪙 ✅','gold');
+    toast('Материал разблокирован навсегда за 1 монету','gold');
     openMaterialDetail(matId);
     render();
   }catch(e){ toast(e.message,'err'); }
@@ -12222,14 +12769,14 @@ async function openMaterialDetail(matId){
   if (m.locked){
     const coinsOff = Boolean(S.settings?.payCoinsDisabledTg);
     openModal(`<div class="modal-dialog">
-      <div class="modal-hdr"><b>🔒 Закрытый материал</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
-      <div class="modal-body col" style="gap:12px;text-align:center">
-        <div style="font-size:40px">⭐🔒</div>
+      <div class="modal-hdr"><b class="row" style="gap:6px">${ic('lock',15,'#FFD54F')}<span>Закрытый материал</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
+      <div class="modal-body col" style="gap:12px;text-align:center;align-items:center">
+        <div>${heroArt('lock')}</div>
         <div class="h2">${esc(m.title)}</div>
         <div class="muted">${esc(m.subject)} • ${esc(m.workType)}</div>
-        <div class="gcard" style="font-size:13px">Этот материал относится к GDZgo Premium. Вы можете открыть его навсегда за <b>1 монету 🪙</b> (у вас: ${S.user.coins} 🪙) или оформить подписку Premium.</div>
-        <button class="btn ${coinsOff?'is-unavail':'btn-gold'}" ${coinsOff?'disabled':`onclick="unlockMaterialByCoin(${m.id})"`}>🪙 Открыть за 1 монету ${coinsOff?'• ⛔ Временно недоступно':''}</button>
-        <button class="btn btn-cyan" onclick="closeModal(true);openPremiumStoreModal()">⭐ Оформить GDZgo Premium</button>
+        <div class="gcard" style="font-size:13px">Этот материал относится к GDZgo Premium. Вы можете открыть его навсегда за <b>1 монету</b> (у вас: ${S.user.coins}) или оформить подписку Premium.</div>
+        <button class="btn ${coinsOff?'is-unavail':'btn-gold'}" style="width:100%" ${coinsOff?'disabled':`onclick="unlockMaterialByCoin(${m.id})"`}>${ic('coin',15,coinsOff?'#94A3B8':'#110D00')}<span>Открыть за 1 монету${coinsOff?' • Недоступно':''}</span></button>
+        <button class="btn btn-cyan" style="width:100%" onclick="closeModal(true);openPremiumStoreModal()">${ic('star',15,'#04101B')}<span>Оформить GDZgo Premium</span></button>
       </div>
     </div>`, false);
     return;
@@ -12245,20 +12792,20 @@ async function openMaterialDetail(matId){
     <div class="sheet-handle"></div>
     <div class="modal-hdr">
       <div style="min-width:0"><div style="font-weight:800;font-size:16px">${esc(m.title)}</div><div class="muted">${esc(m.subject)} • ${esc(m.workType)}</div></div>
-      <button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button>
+      <button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button>
     </div>
     <div class="modal-body col" style="gap:12px">
-      ${m.description?`<div class="col"><b style="color:var(--cyan)">📘 Задание / Описание</b><div class="gcard" style="position:relative;overflow:hidden"><div style="position:relative;z-index:1">${formatInlineMarkdownAndMath(m.description)}</div>${renderWatermarkHtml()}</div></div>`:''}
-      ${m.hasLessonBlob?`<div class="col"><b style="color:var(--cyan)">📄 Материал урока</b><div id="lessonBlobBox"></div></div>`:''}
-      ${(m.answerDescription || m.hasAnswerBlob)?`<div class="col" style="margin-top:4px"><b style="color:var(--emerald)">✅ Ответы и решение</b>
+      ${m.description?`<div class="col"><b class="row" style="gap:6px;color:var(--cyan)">${ic('book',15,'#22D3EE')}<span>Задание / Описание</span></b><div class="gcard" style="position:relative;overflow:hidden"><div style="position:relative;z-index:1">${formatInlineMarkdownAndMath(m.description)}</div>${renderWatermarkHtml()}</div></div>`:''}
+      ${m.hasLessonBlob?`<div class="col"><b class="row" style="gap:6px;color:var(--cyan)">${ic('file',15,'#22D3EE')}<span>Материал урока</span></b><div id="lessonBlobBox"></div></div>`:''}
+      ${(m.answerDescription || m.hasAnswerBlob)?`<div class="col" style="margin-top:4px"><b class="row" style="gap:6px;color:var(--emerald)">${ic('check',15,'#00E676')}<span>Ответы и решение</span></b>
         ${m.answerDescription?`<div class="gcard" style="position:relative;overflow:hidden"><div style="position:relative;z-index:1">${formatInlineMarkdownAndMath(m.answerDescription)}</div>${renderWatermarkHtml()}</div>`:''}
         ${m.hasAnswerBlob?`<div id="answerBlobBox"></div>`:''}
       </div>`:''}
       <div class="wrap" style="padding-top:6px">
-        <button class="btn btn-cyan btn-sm" onclick="shareMaterialToChatPrompt(${m.id})">📤 Отправить в чат</button>
-        ${canEdit?`<button class="btn btn-ghost btn-sm" onclick="openMaterialForm(${m.id})">✏️ Изменить</button>`:''}
+        <button class="btn btn-cyan btn-sm" onclick="shareMaterialToChatPrompt(${m.id})">${ic('forward',14,'#04101B')}<span>Отправить в чат</span></button>
+        ${canEdit?`<button class="btn btn-ghost btn-sm" onclick="openMaterialForm(${m.id})">${ic('edit',14)}<span>Изменить</span></button>`:''}
         ${canDelAns&&(m.answerDescription||m.hasAnswerBlob)?`<button class="btn btn-danger btn-sm" onclick="deleteMaterialAnswer(${m.id})">Удалить ответы</button>`:''}
-        ${canDel?`<button class="btn btn-danger btn-sm" onclick="deleteMaterial(${m.id})">🗑 Удалить</button>`:''}
+        ${canDel?`<button class="btn btn-danger btn-sm" onclick="deleteMaterial(${m.id})">${ic('trash',14,'#FCA5A5')}<span>Удалить</span></button>`:''}
       </div>
     </div>
   </div>`);
@@ -12281,7 +12828,7 @@ function openMaterialForm(matId){
   let ansB64='', ansName=m?.answerFileName||'', ansType=m?.answerFileType||'';
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
-    <div class="modal-hdr"><b>${m?'Редактировать материал':'Новый материал'}</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+    <div class="modal-hdr"><b>${m?'Редактировать материал':'Новый материал'}</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col" style="gap:10px">
       <input id="mfTitle" class="inp" placeholder="Заголовок" value="${esc(m?.title||'')}"/>
       <div class="row">
@@ -12294,17 +12841,29 @@ function openMaterialForm(matId){
       </div>
       <div class="row">
         <input id="mfDate" class="inp" placeholder="Дата (ДД.ММ.ГГГГ)" value="${esc(m?.dateFor||'')}"/>
-        <label class="row" style="white-space:nowrap;gap:8px">${renderToggleHtml('id="mfPrem"', m?.isPremium)} <span>⭐ Premium</span></label>
+        <label class="row" style="white-space:nowrap;gap:8px">${renderToggleHtml('id="mfPrem"', m?.isPremium)} ${ic('star',13,'#FFD54F')}<span>Premium</span></label>
       </div>
       <textarea id="mfDesc" class="txtarea" rows="3" placeholder="Описание / условие">${esc(m?.description||'')}</textarea>
-      <div class="row"><label class="btn btn-ghost btn-sm" style="flex:1">📎 Файл урока (Фото/PDF)<input type="file" accept="image/*,.pdf" id="mfFile1" hidden/></label><span id="mfF1Lbl" class="muted" style="max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(lessonName||'Не выбран')}</span></div>
+      <div class="row"><div class="btn btn-ghost btn-sm ios-file-btn" style="flex:1">${ic('paperclip',15)}<span>Файл урока (Фото/PDF)</span><input type="file" accept="image/*,.pdf" id="mfFile1" class="ios-file-inp"/></div><span id="mfF1Lbl" class="muted" style="max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(lessonName||'Не выбран')}</span></div>
       <textarea id="mfAnsDesc" class="txtarea" rows="3" placeholder="Текст ответов">${esc(m?.answerDescription||'')}</textarea>
-      <div class="row"><label class="btn btn-ghost btn-sm" style="flex:1">📎 Файл ответов (Фото/PDF)<input type="file" accept="image/*,.pdf" id="mfFile2" hidden/></label><span id="mfF2Lbl" class="muted" style="max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(ansName||'Не выбран')}</span></div>
+      <div class="row"><div class="btn btn-ghost btn-sm ios-file-btn" style="flex:1">${ic('paperclip',15)}<span>Файл ответов (Фото/PDF)</span><input type="file" accept="image/*,.pdf" id="mfFile2" class="ios-file-inp"/></div><span id="mfF2Lbl" class="muted" style="max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(ansName||'Не выбран')}</span></div>
       <button class="btn btn-cyan" id="mfSaveBtn">${m?'Сохранить изменения':'Опубликовать'}</button>
     </div>
   </div>`);
-  document.getElementById('mfFile1').onchange = async e=>{ const f=e.target.files[0]; if(!f)return; lessonB64=await fileToBase64(f); lessonName=f.name; lessonType=f.type.includes('pdf')?'pdf':'image'; document.getElementById('mfF1Lbl').textContent=f.name; };
-  document.getElementById('mfFile2').onchange = async e=>{ const f=e.target.files[0]; if(!f)return; ansB64=await fileToBase64(f); ansName=f.name; ansType=f.type.includes('pdf')?'pdf':'image'; document.getElementById('mfF2Lbl').textContent=f.name; };
+  bindIosFileInput('mfFile1', async files=>{
+    const f = files[0]; if(!f) return;
+    lessonB64 = await fileToBase64(f);
+    lessonName = f.name;
+    lessonType = String(f.type||'').includes('pdf') || /\.pdf$/i.test(f.name) ? 'pdf' : 'image';
+    const lbl = document.getElementById('mfF1Lbl'); if (lbl) lbl.textContent = f.name;
+  });
+  bindIosFileInput('mfFile2', async files=>{
+    const f = files[0]; if(!f) return;
+    ansB64 = await fileToBase64(f);
+    ansName = f.name;
+    ansType = String(f.type||'').includes('pdf') || /\.pdf$/i.test(f.name) ? 'pdf' : 'image';
+    const lbl = document.getElementById('mfF2Lbl'); if (lbl) lbl.textContent = f.name;
+  });
   document.getElementById('mfSaveBtn').onclick = async ()=>{
     try{
       const payload = {
@@ -12322,7 +12881,7 @@ function openMaterialForm(matId){
       };
       if (m) await api(`/api/materials/${m.id}`, { method:'PUT', body:JSON.stringify(payload) });
       else await api('/api/materials', { method:'POST', body:JSON.stringify(payload) });
-      closeModal(); toast('Сохранено ✅'); await loadMaterials(); render();
+      closeModal(); toast('Сохранено'); await loadMaterials(); render();
     }catch(e){ toast(e.message,'err'); }
   };
 }
@@ -12369,12 +12928,12 @@ function renderAiScreen(container){
   container.innerHTML = `<div class="screen-fixed screen-anim">
     <div class="chat-hdr between">
       <div style="min-width:0">
-        <div class="h2">🤖 ИИ-Репетитор</div>
+        <div class="h2 row" style="gap:7px">${ic('sparkles',19,'#22D3EE')}<span>ИИ-Репетитор</span></div>
         <div class="muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Формулы • Чертежи • Гео-Атлас • Русский</div>
       </div>
       <div class="row" style="flex-shrink:0">
-        <button class="btn btn-ghost btn-sm" onclick="openAiHistoryModal()">🕘 История (${S.aiChats.length})</button>
-        <button class="btn btn-cyan btn-sm" onclick="S.aiCurrent={id:'',title:'Новый диалог',mode:S.aiCurrent.mode,messages:[],images:[],streaming:false,streamText:''};render()">＋</button>
+        <button class="btn btn-ghost btn-sm" onclick="openAiHistoryModal()">${ic('history',14)}<span>История (${S.aiChats.length})</span></button>
+        <button class="btn btn-cyan btn-sm" title="Новый диалог" onclick="S._aiDraftText='';S.aiCurrent={id:'',title:'Новый диалог',mode:S.aiCurrent.mode,messages:[],images:[],streaming:false,streamText:''};render()">${ic('plus',16)}</button>
       </div>
     </div>
     <div class="row" style="padding:8px 12px;border-bottom:1px solid var(--border);background:var(--obsidian);gap:8px">
@@ -12383,12 +12942,12 @@ function renderAiScreen(container){
         <button class="seg-btn ${!isBrief?'active':''}" ${st.aiDetailedDisabled&&!S.user.isAdmin?'disabled':''} onclick="S.aiCurrent.mode='DETAILED';render()">Развёрнутый</button>
         <button class="seg-btn ${isBrief?'active':''}" ${st.aiBriefDisabled&&!S.user.isAdmin?'disabled':''} onclick="S.aiCurrent.mode='BRIEF';render()">Краткий</button>
       </div>
-      ${cur.messages.length?`<button class="chip" style="flex-shrink:0" onclick="shareAiToChatPrompt()">📤 В чат</button>`:''}
+      ${cur.messages.length?`<button class="chip" style="flex-shrink:0" onclick="shareAiToChatPrompt()">${ic('forward',12,'#22D3EE')}<span>В чат</span></button>`:''}
     </div>
-    ${disabled ? `<div style="padding:32px;text-align:center" class="muted">🛠️ Нейросеть временно отключена на тех. работы.</div>` : `
+    ${disabled ? `<div style="padding:32px;text-align:center" class="muted row"><span style="margin:auto" class="row">${ic('wrench',16,'#38BDF8')}<span>Нейросеть временно отключена на тех. работы.</span></span></div>` : `
     <div class="chat-msgs" id="aiMsgList">
-      ${!cur.messages.length && !cur.streaming ? `<div class="gcard col" style="margin:auto;max-width:420px;text-align:center">
-        <div style="font-size:34px">⚡🤖</div>
+      ${!cur.messages.length && !cur.streaming ? `<div class="gcard col" style="margin:auto;max-width:420px;text-align:center;align-items:center">
+        <div>${heroArt('ai')}</div>
         <div class="h2">Готов решить любую задачу!</div>
         <div class="muted" style="line-height:1.45">Прикрепи до 5 фото или напиши условие. Я построю геометрический чертёж в Python, карту по географии или полный разбор по русскому языку.</div>
         <div class="muted" style="font-size:11px">Режим: ${isBrief?'Краткий':'Развёрнутый'} • Расширенное ИИ: ${S.localEnhancedAi?'Вкл (в Настройках)':'Выкл'}</div>
@@ -12401,19 +12960,19 @@ function renderAiScreen(container){
           <div class="bubble">
             ${mImgs.length?`<div class="wrap" style="margin-bottom:6px">${mImgs.map(im=>`<img src="${esc(im)}" style="width:86px;height:86px;object-fit:cover;border-radius:10px;cursor:pointer" onclick="openLightbox('${esc(im)}','Фото к задаче',false)"/>`).join('')}</div>`:''}
             <div>${m.role==='user'?esc(m.content):renderRichAiHtml(m.content)}</div>
-            ${m.role==='assistant'?`<div class="between" style="margin-top:6px"><span class="muted">GDZgo AI</span><div class="row" style="gap:4px"><button class="btn btn-ghost btn-sm" onclick="copyAiMsg(${i})">📋 Копировать</button><button class="btn btn-ghost btn-sm" style="min-width:30px;padding:0 8px" title="Ещё" onclick="toggleAiRetryPop(event,${i})">▾</button></div></div>`:''}
-            ${bugDraft?`<button class="btn btn-gold btn-sm" style="margin-top:8px;width:100%" onclick="openAiSupportBugModal(${i})">📝 Отправить жалобу в поддержку (by AI)</button>`:''}
+            ${m.role==='assistant'?`<div class="between" style="margin-top:6px"><span class="muted">GDZgo AI</span><div class="row" style="gap:4px"><button class="btn btn-ghost btn-sm" onclick="copyAiMsg(${i})">${ic('copy',13)}<span>Копировать</span></button><button class="btn btn-ghost btn-sm" style="min-width:30px;padding:0 8px" title="Ещё" onclick="toggleAiRetryPop(event,${i})">${ic('chevD',13)}</button></div></div>`:''}
+            ${bugDraft?`<button class="btn btn-gold btn-sm" style="margin-top:8px;width:100%" onclick="openAiSupportBugModal(${i})">${ic('mail',14,'#110D00')}<span>Отправить жалобу в поддержку (by AI)</span></button>`:''}
           </div>
         </div>
       `;}).join('')}
       ${cur.streaming ? `<div class="msg-row other"><div class="bubble" id="aiStreamBubble">${formatInlineMarkdownAndMath(stripPythonBlocksForCopy(cur.streamText) || 'Печатает...')}</div></div>` : ''}
     </div>
     <div class="composer" style="padding-bottom:calc(82px + var(--safe-b))">
-      ${cur.images.length?`<div class="wrap">${cur.images.map((im,idx)=>`<div style="position:relative"><img src="${im}" style="width:52px;height:52px;object-fit:cover;border-radius:9px"/><button onclick="S.aiCurrent.images.splice(${idx},1);render()" style="position:absolute;top:-4px;right:-4px;background:#EF4444;color:#fff;border-radius:50%;width:18px;height:18px;font-size:11px">✕</button></div>`).join('')}</div>`:''}
+      ${cur.images.length?`<div class="wrap">${cur.images.map((im,idx)=>`<div style="position:relative"><img src="${im}" style="width:52px;height:52px;object-fit:cover;border-radius:9px"/><button onclick="S.aiCurrent.images.splice(${idx},1);render()" style="position:absolute;top:-4px;right:-4px;background:#EF4444;color:#fff;border-radius:50%;width:18px;height:18px;display:flex;align-items:center;justify-content:center">${ic('close',10,'#fff')}</button></div>`).join('')}</div>`:''}
       <div class="row">
-        <label class="btn btn-ghost btn-sm" title="Прикрепить фото (до 5)">📷<input type="file" accept="image/*" multiple hidden id="aiPhotoInp"/></label>
-        <input id="aiTxtInp" class="inp" placeholder="Напишите задачу или вопрос..." style="flex:1" ${cur.streaming?'disabled':''}/>
-        <button class="btn btn-cyan btn-sm" id="aiSendBtn" ${cur.streaming?'disabled':''}>➤</button>
+        <div class="btn btn-ghost btn-sm ios-file-btn" title="Прикрепить фото (до 5)">${ic('camera',18,'#22D3EE')}<input type="file" accept="image/*" multiple id="aiPhotoInp" class="ios-file-inp"/></div>
+        <input id="aiTxtInp" class="inp" placeholder="Напишите задачу или вопрос..." value="${esc(S._aiDraftText||'')}" style="flex:1" ${cur.streaming?'disabled':''}/>
+        <button class="btn btn-cyan btn-sm" id="aiSendBtn" title="Отправить" ${cur.streaming?'disabled':''}>${ic('send',16,'#04101B')}</button>
       </div>
     </div>`}
   </div>`;
@@ -12423,17 +12982,22 @@ function renderAiScreen(container){
     hydrateRichBlocks(box);
     box.scrollTop = box.scrollHeight;
   }
-  const ph = document.getElementById('aiPhotoInp');
-  if (ph) ph.onchange = async e=>{
-    for (const f of Array.from(e.target.files).slice(0, 5 - S.aiCurrent.images.length)){
-      S.aiCurrent.images.push(await fileToBase64(f));
+  bindIosFileInput('aiPhotoInp', async files=>{
+    const slots = 5 - S.aiCurrent.images.length;
+    if (slots <= 0){ toast('Максимум 5 фото', 'err'); return; }
+    const tiNow = document.getElementById('aiTxtInp');
+    if (tiNow) S._aiDraftText = tiNow.value;
+    for (const f of files.slice(0, slots)){
+      const b64 = await fileToBase64(f);
+      if (b64) S.aiCurrent.images.push(b64);
     }
     render();
-  };
+  });
   const sendFn = async ()=>{
     const inp = document.getElementById('aiTxtInp');
     const txt = (inp ? inp.value : '').trim();
     if ((!txt && !S.aiCurrent.images.length) || S.aiCurrent.streaming) return;
+    S._aiDraftText = '';
     if (!S.aiCurrent.id) S.aiCurrent.id = 'ai_' + Date.now();
     if (S.aiCurrent.messages.length === 0) S.aiCurrent.title = (txt || 'Фото задачи').slice(0, 48);
     const targetChat = S.aiCurrent;
@@ -12474,14 +13038,17 @@ function renderAiScreen(container){
   const sb = document.getElementById('aiSendBtn');
   if (sb) sb.onclick = sendFn;
   const ti = document.getElementById('aiTxtInp');
-  if (ti) ti.onkeydown = e=>{ if(e.key==='Enter') sendFn(); };
+  if (ti){
+    ti.oninput = ()=>{ S._aiDraftText = ti.value; };
+    ti.onkeydown = e=>{ if(e.key==='Enter') sendFn(); };
+  }
 }
 function copyAiMsg(idx){
   const m = S.aiCurrent.messages[idx];
   if (!m) return;
   const txt = (S.user && S.user.isAdmin) ? m.content : stripPythonBlocksForCopy(m.content);
   navigator.clipboard?.writeText(txt);
-  toast('Ответ скопирован ✅');
+  toast('Ответ скопирован');
 }
 function toggleAiRetryPop(ev, idx){
   ev.stopPropagation();
@@ -12498,7 +13065,7 @@ function toggleAiRetryPop(ev, idx){
   pop.style.right = 'auto';
   pop.style.bottom = 'auto';
   pop.style.zIndex = '220';
-  pop.innerHTML = `<button class="menu-item" onclick="closeAiRetryPop();retryAiMsg(${idx})">🔄 Повторить ответ</button>`;
+  pop.innerHTML = `<button class="menu-item" onclick="closeAiRetryPop();retryAiMsg(${idx})">${ic('refresh',15,'#22D3EE')}<span>Повторить ответ</span></button>`;
   document.body.appendChild(pop);
   const pw = pop.offsetWidth || 180, ph = pop.offsetHeight || 48;
   const left = Math.max(8, Math.min(window.innerWidth - pw - 8, rect.right - pw));
@@ -12551,13 +13118,13 @@ async function openAiHistoryModal(){
   await loadAiChats();
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
-    <div class="modal-hdr"><b>История диалогов с ИИ</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+    <div class="modal-hdr"><b>История диалогов с ИИ</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col">
       ${S.aiChats.length ? S.aiChats.map(c=>`<div class="gcard between">
         <div style="flex:1;cursor:pointer" onclick="openSavedAiChat('${esc(c.id)}')">
           <b>${esc(c.title)}</b><div class="muted">${c.messagesCount ?? (c.messages||[]).length} сообщ. • ${c.mode==='BRIEF'?'Краткий':'Развёрнутый'}</div>
         </div>
-        <button class="btn btn-danger btn-sm" onclick="api('/api/ai/chats/${esc(c.id)}',{method:'DELETE'}).then(()=>{loadAiChats();openAiHistoryModal();})">🗑</button>
+        <button class="btn btn-danger btn-sm" onclick="api('/api/ai/chats/${esc(c.id)}',{method:'DELETE'}).then(()=>{loadAiChats();openAiHistoryModal();})">${ic('trash',14,'#FCA5A5')}</button>
       </div>`).join('') : '<div class="muted" style="text-align:center;padding:24px">История пока пуста</div>'}
     </div>
   </div>`);
@@ -12589,11 +13156,11 @@ function renderChatsScreen(container){
   const chatsNotifOn = S.user?.notifyChatsTg !== false;
   container.innerHTML = `<div class="screen-scroll screen-anim col" style="gap:10px">
     <div class="between">
-      <div class="h1">💬 Чаты</div>
+      <div class="h1 row" style="gap:8px">${ic('chat',22,'#22D3EE')}<span>Чаты</span></div>
       <div class="row" style="gap:6px">
-        <button class="icon-circle" style="width:36px;height:36px;font-size:15px" title="Уведомления о сообщениях в Telegram" onclick="toggleChatNotifPref()">${chatsNotifOn?'🔔':'🔕'}</button>
-        <button class="btn btn-ghost btn-sm" onclick="openNewDmModal()">＋ ЛС</button>
-        <button class="btn btn-cyan btn-sm" onclick="openNewGroupModal()">👥 Группа</button>
+        <button class="icon-circle" style="width:36px;height:36px" title="Уведомления о сообщениях в Telegram" onclick="toggleChatNotifPref()">${chatsNotifOn?ic('bell',17,'#22D3EE'):ic('bellOff',17,'#94A3B8')}</button>
+        <button class="btn btn-ghost btn-sm" onclick="openNewDmModal()">${ic('plus',14)}<span>ЛС</span></button>
+        <button class="btn btn-cyan btn-sm" onclick="openNewGroupModal()">${ic('users',14,'#04101B')}<span>Группа</span></button>
       </div>
     </div>
     ${S.rooms.length ? S.rooms.map(r=>`
@@ -12613,7 +13180,7 @@ function renderChatsScreen(container){
           ${r.unreadCount>0?`<span class="badge" style="background:var(--cyan);color:#04101B">${r.unreadCount}</span>`:''}
         </div>
       </div>
-    `).join('') : `<div class="gcard" style="text-align:center;padding:28px"><div class="muted">Чатов пока нет. Нажмите «＋ ЛС», чтобы найти собеседника!</div></div>`}
+    `).join('') : `<div class="gcard" style="text-align:center;padding:28px"><div class="muted">Чатов пока нет. Нажмите «ЛС», чтобы найти собеседника!</div></div>`}
   </div>`;
 }
 
@@ -12627,22 +13194,22 @@ function renderChatRoomScreen(container){
   container.innerHTML = `<div class="screen-fixed screen-anim">
     <div class="chat-hdr" style="${isDirect&&hdrBgUrl ? bgCropStyle(hdrBgUrl,'CHAT_HEADER',peer.bgCrops) : ''}">
       ${hdrBgUrl?`<div style="position:absolute;inset:0;background:rgba(7,10,17,.74)"></div>`:''}
-      <button class="btn btn-ghost btn-sm" style="position:relative;z-index:1;min-width:38px" onclick="S.activeRoom=null;loadRooms().then(render)">←</button>
+      <button class="btn btn-ghost btn-sm" style="position:relative;z-index:1;min-width:38px" onclick="S.activeRoom=null;loadRooms().then(render)">${ic('arrowL',16)}</button>
       <div class="row" style="flex:1;min-width:0;position:relative;z-index:1;cursor:pointer" onclick="${isDirect && peer ? `openUserProfileModal(${peer.id})` : `openGroupManageModal()`}">
         ${isDirect && peer ? renderAvatarHtml(peer, 38, true, true) : renderAvatarHtml({fullName:r.title,avatarUrl:r.avatarUrl||(r.hasAvatar?`/api/chats/room-avatar/${r.id}`:''),avatarAccent:r.avatarAccent},38,false,false)}
         <div style="min-width:0;flex:1">
           <div class="row" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${isDirect&&peer ? renderNickHtml(peer.fullName, peer.nickColor1, peer.nickColor2) : `<b>${esc(r.title)}</b>`}</div>
-          <div class="muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${isDirect&&peer ? (peer.online?'🟢 в сети':'был(а) '+esc(peer.lastSeen)) : `${S.roomMembers.filter(x=>!x.isGroupBanned).length} участников`}</div>
+          <div class="muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${isDirect&&peer ? (peer.online?`<span class="row" style="gap:4px;display:inline-flex">${ic('orbGreen',9)}<span>в сети</span></span>`:'был(а) '+esc(peer.lastSeen)) : `${S.roomMembers.filter(x=>!x.isGroupBanned).length} участников`}</div>
         </div>
       </div>
       <div style="position:relative;z-index:1;flex-shrink:0" class="row">
-        <button class="btn btn-ghost btn-sm" title="Запросить оплату" onclick="openPayRequestModal()">⭐</button>
-        ${!isDirect?`<button class="btn btn-ghost btn-sm" title="Управление группой" onclick="openGroupManageModal()">⚙️</button>`:''}
+        <button class="btn btn-ghost btn-sm" title="Запросить оплату" onclick="openPayRequestModal()">${ic('star',16,'#FFD54F')}</button>
+        ${!isDirect?`<button class="btn btn-ghost btn-sm" title="Управление группой" onclick="openGroupManageModal()">${ic('sliders',16)}</button>`:''}
       </div>
     </div>
 
     ${r.pinnedMsg?`<div class="between" style="padding:7px 12px;background:rgba(34,211,238,.12);border-bottom:1px solid rgba(34,211,238,.3)">
-      <div style="font-size:12px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">📌 <b>${esc(r.pinnedMsg.senderName)}:</b> ${esc(r.pinnedMsg.text)}</div>
+      <div class="row" style="font-size:12px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;gap:5px">${ic('pin',13,'#22D3EE')}<span><b>${esc(r.pinnedMsg.senderName)}:</b> ${esc(r.pinnedMsg.text)}</span></div>
     </div>`:''}
 
     <div class="chat-msgs" id="roomMsgBox">
@@ -12650,14 +13217,14 @@ function renderChatRoomScreen(container){
     </div>
 
     <div class="composer">
-      ${S.replyTo?`<div class="between msg-reply-q"><span>Ответ на <b>${esc(S.replyTo.senderName)}</b>: ${esc(S.replyTo.text)}</span><button onclick="S.replyTo=null;render()">✕</button></div>`:''}
-      ${S.editMsg?`<div class="between msg-reply-q" style="border-color:var(--gold)"><span>Редактирование сообщения</span><button onclick="S.editMsg=null;render()">✕</button></div>`:''}
+      ${S.replyTo?`<div class="between msg-reply-q"><span>Ответ на <b>${esc(S.replyTo.senderName)}</b>: ${esc(S.replyTo.text)}</span><button onclick="S.replyTo=null;render()">${ic('close',12)}</button></div>`:''}
+      ${S.editMsg?`<div class="between msg-reply-q" style="border-color:var(--gold)"><span>Редактирование сообщения</span><button onclick="S.editMsg=null;render()">${ic('close',12)}</button></div>`:''}
       <div class="row">
-        <input type="file" accept="image/*" hidden id="chatPhotoInp"/>
-        <button class="btn btn-ghost btn-sm" id="roomAttachBtn" title="Прикрепить" style="min-width:38px;font-size:16px">＋</button>
-        <button class="btn btn-ghost btn-sm" id="chatVoiceBtn" title="Голосовое">🎤</button>
+        <div class="btn btn-ghost btn-sm ios-file-btn" title="Прикрепить фото" style="min-width:38px">${ic('camera',17,'#22D3EE')}<input type="file" accept="image/*" id="chatPhotoInp" class="ios-file-inp"/></div>
+        <button class="btn btn-ghost btn-sm" id="roomAttachBtn" title="Вложения" style="min-width:38px">${ic('plus',16)}</button>
+        <button class="btn btn-ghost btn-sm" id="chatVoiceBtn" title="Голосовое">${ic('mic',16)}</button>
         <input id="chatTxtInp" class="inp" placeholder="${r.myMember&&r.myMember.isMuted?'Вы в муте...':'Сообщение...'}" value="${S.editMsg?esc(S.editMsg.text):''}" style="flex:1" ${r.myMember&&r.myMember.isMuted?'disabled':''}/>
-        <button class="btn btn-cyan btn-sm" id="chatSendBtn">➤</button>
+        <button class="btn btn-cyan btn-sm" id="chatSendBtn" title="Отправить">${ic('send',16,'#04101B')}</button>
       </div>
     </div>
   </div>`;
@@ -12679,32 +13246,29 @@ function renderChatRoomScreen(container){
     pop.style.bottom = 'auto';
     pop.style.zIndex = '220';
     pop.innerHTML = `
-      <button class="menu-item" onclick="closeRoomAttachPop();document.getElementById('chatPhotoInp')?.click()">📷 Фото</button>
-      <button class="menu-item" onclick="closeRoomAttachPop();openShareMaterialPickerForRoom(${r.id})">📚 Материал</button>
-      <button class="menu-item" onclick="closeRoomAttachPop();openShareAiPickerForRoom(${r.id})">🤖 Чат с ИИ</button>
-      <button class="menu-item" onclick="closeRoomAttachPop();openPayRequestModal()">⭐ Попросить покупку</button>
+      <button class="menu-item" onclick="closeRoomAttachPop();openShareMaterialPickerForRoom(${r.id})">${ic('book',15,'#22D3EE')}<span>Материал</span></button>
+      <button class="menu-item" onclick="closeRoomAttachPop();openShareAiPickerForRoom(${r.id})">${ic('robot',15,'#A78BFA')}<span>Чат с ИИ</span></button>
+      <button class="menu-item" onclick="closeRoomAttachPop();openPayRequestModal()">${ic('star',15,'#FFD54F')}<span>Попросить покупку</span></button>
     `;
     document.body.appendChild(pop);
-    const pw = pop.offsetWidth || 215, ph = pop.offsetHeight || 190;
+    const pw = pop.offsetWidth || 215, ph = pop.offsetHeight || 150;
     const left = Math.max(8, Math.min(window.innerWidth - pw - 8, rect.left));
     const top = rect.top - ph - 8 >= 8 ? (rect.top - ph - 8) : Math.max(8, window.innerHeight - ph - 8);
     pop.style.left = left + 'px';
     pop.style.top = top + 'px';
   };
 
-  const pi = document.getElementById('chatPhotoInp');
-  if (pi) pi.onchange = async e=>{
-    const f = e.target.files[0]; if(!f) return;
+  bindIosFileInput('chatPhotoInp', async files=>{
+    const f = files[0]; if(!f) return;
     const b64 = await fileToBase64(f);
     openSendPhotoOptionsModal(r.id, b64, f.name);
-    pi.value = '';
-  };
+  });
 
   let mediaRec = null, voiceChunks = [], voiceStart = 0;
   const vb = document.getElementById('chatVoiceBtn');
   if (vb) vb.onclick = async ()=>{
     if (mediaRec && mediaRec.state === 'recording'){
-      mediaRec.stop(); vb.textContent = '🎤'; vb.classList.remove('btn-danger');
+      mediaRec.stop(); vb.innerHTML = ic('mic',16); vb.classList.remove('btn-danger');
       return;
     }
     try{
@@ -12720,8 +13284,8 @@ function renderChatRoomScreen(container){
         await api(`/api/chats/${r.id}/messages`, { method:'POST', body:JSON.stringify({ kind:'VOICE', mediaBase64:b64, mediaName:'voice.webm', voiceSec:sec }) });
         await openChatRoom(r.id);
       };
-      mediaRec.start(); vb.textContent = '⏹'; vb.classList.add('btn-danger');
-      toast('Запись голоса... Нажмите ⏹ чтобы отправить');
+      mediaRec.start(); vb.innerHTML = ic('stop',16,'#FCA5A5'); vb.classList.add('btn-danger');
+      toast('Запись голоса... Нажмите Стоп чтобы отправить');
     }catch(e){ toast('Микрофон недоступен в этом браузере','err'); }
   };
 
@@ -12745,13 +13309,13 @@ function renderChatRoomScreen(container){
 
 function openSendPhotoOptionsModal(rid, b64, fileName){
   openModal(`<div class="modal-dialog">
-    <div class="modal-hdr"><b>📷 Отправить фото</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+    <div class="modal-hdr"><b class="row" style="gap:6px">${ic('camera',16,'#22D3EE')}<span>Отправить фото</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col" style="gap:10px">
       <img src="${b64}" style="max-height:190px;max-width:100%;object-fit:contain;border-radius:12px;background:#050811"/>
       <input id="cpCaption" class="inp" placeholder="Подпись к фото (необязательно)"/>
       <div class="col" style="gap:5px">
         <div class="muted">Цена за просмотр в монетах (0 — бесплатно):</div>
-        <div class="wrap">${[0,3,5,10,25].map(v=>`<button class="chip" onclick="document.getElementById('cpCoin').value='${v}'">${v===0?'Бесплатно':v+' 🪙'}</button>`).join('')}</div>
+        <div class="wrap">${[0,3,5,10,25].map(v=>`<button class="chip" onclick="document.getElementById('cpCoin').value='${v}'">${v===0?'Бесплатно':`<span>${v}</span>${ic('coin',12,'#FFD54F')}`}</button>`).join('')}</div>
         <input id="cpCoin" type="number" min="0" class="inp" value="0"/>
       </div>
       <button class="btn btn-cyan" id="cpSendGo">Отправить в чат</button>
@@ -12774,31 +13338,31 @@ function renderChatMsgHtml(m){
   const mUrl = m.mediaUrl ? blobUrl(m.mediaUrl) : '';
   let bodyHtml = '';
   if (m.isDeleted){
-    bodyHtml = `<span class="muted" style="font-style:italic">🗑 Сообщение удалено (${esc(m.deletedByName)})</span>`;
+    bodyHtml = `<span class="muted row" style="font-style:italic;gap:4px">${ic('trash',13,'#94A3B8')}<span>Сообщение удалено (${esc(m.deletedByName)})</span></span>`;
   } else if (m.kind === 'IMAGE'){
     if (!m.isUnlocked){
       const coinsOff = Boolean(S.settings?.payCoinsDisabledTg);
-      bodyHtml = `<div class="col" style="text-align:center;padding:8px">
-        <div style="font-size:28px">🔒📷</div>
-        <b>Платное фото • ${m.coinPrice} 🪙</b>
-        <button class="btn ${coinsOff?'is-unavail':'btn-gold'} btn-sm" ${coinsOff?'disabled':`onclick="event.stopPropagation();unlockMsg(${m.id})"`}>${coinsOff?'⛔ Оплата монетами недоступна':`Открыть за ${m.coinPrice} монет`}</button>
+      bodyHtml = `<div class="col" style="text-align:center;padding:8px;align-items:center">
+        <div>${ic('lock',26,'#FFD54F')}</div>
+        <b class="row" style="gap:4px"><span>Платное фото • ${m.coinPrice}</span>${ic('coin',13,'#FFD54F')}</b>
+        <button class="btn ${coinsOff?'is-unavail':'btn-gold'} btn-sm" ${coinsOff?'disabled':`onclick="event.stopPropagation();unlockMsg(${m.id})"`}>${coinsOff?`${ic('ban',13,'#94A3B8')}<span>Оплата монетами недоступна</span>`:`Открыть за ${m.coinPrice} монет`}</button>
       </div>`;
     } else {
       bodyHtml = `<div style="position:relative;overflow:hidden;border-radius:12px;background:#090F1D;min-height:90px">
         ${renderWatermarkHtml()}
-        <img class="msg-photo" src="${esc(mUrl)}" onclick="event.stopPropagation();openMsgLightbox(${m.id})" alt="Фото" onerror="this.outerHTML='<div class=muted style=padding:16px>📷 Фото недоступно</div>'"/>
+        <img class="msg-photo" src="${esc(mUrl)}" onclick="event.stopPropagation();openMsgLightbox(${m.id})" alt="Фото" onerror="this.outerHTML='<div class=muted style=padding:16px>Фото недоступно</div>'"/>
       </div>${m.text?`<div style="margin-top:6px">${esc(m.text)}</div>`:''}`;
     }
   } else if (m.kind === 'VOICE'){
     bodyHtml = `<div class="row" onclick="event.stopPropagation()"><audio controls preload="none" src="${esc(mUrl)}" style="max-width:210px;height:36px"></audio><span class="muted">${m.voiceSec}с</span></div>`;
   } else if (m.kind === 'MATERIAL'){
     bodyHtml = `<div class="gcard col" style="background:#0A1424;gap:4px;cursor:pointer" onclick="event.stopPropagation();S.tab='catalog';loadMaterials().then(()=>openMaterialDetail(${m.sharedMatId}))">
-      <b style="color:var(--cyan)">📚 ${esc(m.sharedMatTitle)}</b>
+      <b class="row" style="color:var(--cyan);gap:5px">${ic('book',14,'#22D3EE')}<span>${esc(m.sharedMatTitle)}</span></b>
       <div class="muted">${esc(m.sharedMatSubject)} • Нажмите, чтобы открыть</div>
     </div>`;
   } else if (m.kind === 'AI_CHAT'){
     bodyHtml = `<div class="gcard col" style="background:#0A1424;gap:4px;cursor:pointer" onclick="event.stopPropagation();openMsgSharedAi(${m.id})">
-      <b style="color:var(--indigo)">🤖 Диалог с ИИ: ${esc(m.sharedAiTitle)}</b>
+      <b class="row" style="color:var(--indigo);gap:5px">${ic('robot',14,'#818CF8')}<span>Диалог с ИИ: ${esc(m.sharedAiTitle)}</span></b>
       <div class="muted">Нажмите, чтобы прочитать разбор</div>
     </div>`;
   } else if (m.kind === 'PAYMENT_REQUEST' && m.paymentRequest){
@@ -12808,11 +13372,11 @@ function renderChatMsgHtml(m){
     const coinsOff = Boolean(S.settings?.payCoinsDisabledTg);
     const gramOff = Boolean(S.settings?.payGramDisabledTg);
     bodyHtml = `<div class="gcard col" style="background:#101B2E;border-color:${isPaid?'#00E676':'#FFC107'};gap:6px">
-      <b style="color:${isPaid?'#00E676':'#FFD54F'}">${isPaid?'✅ Оплачено':'⭐ Запрос оплаты'}: ${label}</b>
+      <b class="row" style="gap:5px;color:${isPaid?'#00E676':'#FFD54F'}">${isPaid?ic('check',14,'#00E676'):ic('star',14,'#FFD54F')}<span>${isPaid?'Оплачено':'Запрос оплаты'}: ${label}</span></b>
       <div class="muted">Стоимость: ${pr.coinCost} монет ${isPaid?('• Оплатил: '+esc(pr.paidByName)):''}</div>
       ${!isPaid && !isMe ? `
-        <button class="btn ${coinsOff?'is-unavail':'btn-gold'} btn-sm" ${coinsOff?'disabled':`onclick="event.stopPropagation();payChatRequest(${pr.id})"`}>🪙 Монетами за ${esc(pr.requesterName)} (+15 🪙) ${coinsOff?'• ⛔ Недоступно':''}</button>
-        <button class="btn ${gramOff?'is-unavail':'btn-cyan'} btn-sm" ${gramOff?'disabled':`onclick="event.stopPropagation();openGramPaymentModal('${pr.itemKind==='COINS'?'COINS':'PREMIUM'}',${pr.planDays||30},${pr.coinsAmount||0},0,${pr.id})"`}>💎 Оплатить через GRAM (+15 🪙) ${gramOff?'• ⛔ Недоступно':''}</button>
+        <button class="btn ${coinsOff?'is-unavail':'btn-gold'} btn-sm" ${coinsOff?'disabled':`onclick="event.stopPropagation();payChatRequest(${pr.id})"`}>${ic('coin',14,coinsOff?'#94A3B8':'#110D00')}<span>Монетами за ${esc(pr.requesterName)} (+15)${coinsOff?' • Недоступно':''}</span></button>
+        <button class="btn ${gramOff?'is-unavail':'btn-cyan'} btn-sm" ${gramOff?'disabled':`onclick="event.stopPropagation();openGramPaymentModal('${pr.itemKind==='COINS'?'COINS':'PREMIUM'}',${pr.planDays||30},${pr.coinsAmount||0},0,${pr.id})"`}>${ic('gem',14,gramOff?'#94A3B8':'#04101B')}<span>Оплатить через GRAM (+15)${gramOff?' • Недоступно':''}</span></button>
       ` : ''}
     </div>`;
   } else {
@@ -12824,7 +13388,7 @@ function renderChatMsgHtml(m){
   return `<div class="msg-row ${isMe?'me':'other'}">
     ${!isMe?`<div class="row" style="margin-bottom:3px;cursor:pointer;flex-wrap:wrap;gap:4px" onclick="${senderClick}">${renderNickHtml(m.senderName, m.senderNick1, m.senderNick2)} ${renderRoleBadgeHtml(m,'senderRole')} ${renderGroupRoleBadgeHtml(m.senderGroupRole)}</div>`:''}
     <div class="bubble" onclick="openMsgMenu(${m.id})">
-      ${m.forwardedFromName?`<div class="muted" style="font-size:11px;margin-bottom:2px">↪ Переслано от ${esc(m.forwardedFromName)}</div>`:''}
+      ${m.forwardedFromName?`<div class="muted row" style="font-size:11px;margin-bottom:2px;gap:4px">${ic('forward',11,'#94A3B8')}<span>Переслано от ${esc(m.forwardedFromName)}</span></div>`:''}
       ${m.replyToId?`<div class="msg-reply-q"><b>${esc(m.replySenderName)}</b>: ${esc(m.replyPreview)}</div>`:''}
       ${bodyHtml}
     </div>
@@ -12837,7 +13401,7 @@ function openMsgLightbox(msgId){ const m = S.roomMessages.find(x=>x.id===msgId);
 function openMsgSharedAi(msgId){ const m = S.roomMessages.find(x=>x.id===msgId); if(m) openSharedAiModal(m.sharedAiTitle||'Диалог с ИИ', m.id); }
 function startReplyMsg(msgId){ const m = S.roomMessages.find(x=>x.id===msgId); if(!m) return; S.replyTo={id:m.id,senderName:m.senderName||'',text:(m.text||'').slice(0,50)}; closeModal(true); render(); }
 function startEditMsg(msgId){ const m = S.roomMessages.find(x=>x.id===msgId); if(!m) return; S.editMsg={id:m.id,text:m.text||''}; closeModal(true); render(); }
-function copyChatMsgText(mid){ const m=S.roomMessages.find(x=>x.id===mid); if(m&&m.text){ navigator.clipboard?.writeText(m.text); closeModal(); toast('Текст скопирован ✅'); } }
+function copyChatMsgText(mid){ const m=S.roomMessages.find(x=>x.id===mid); if(m&&m.text){ navigator.clipboard?.writeText(m.text); closeModal(); toast('Текст скопирован'); } }
 
 function openMsgMenu(msgId){
   const m = S.roomMessages.find(x=>x.id===msgId); if(!m || m.isDeleted) return;
@@ -12849,16 +13413,16 @@ function openMsgMenu(msgId){
 
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
-    <div class="modal-hdr"><b>Действия с сообщением</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+    <div class="modal-hdr"><b>Действия с сообщением</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col">
       <div class="wrap">${REACTIONS.map(em=>`<button class="chip" onclick="toggleReaction(${m.id},'${em}');closeModal()">${em}</button>`).join('')}</div>
-      <button class="btn btn-ghost" onclick="startReplyMsg(${m.id})">↩️ Ответить</button>
-      <button class="btn btn-ghost" onclick="openForwardMsgModal(${m.id})">📨 Переслать</button>
-      ${m.text?`<button class="btn btn-ghost" onclick="copyChatMsgText(${m.id})">📋 Копировать</button>`:''}
-      ${canPin?`<button class="btn btn-ghost" onclick="api('/api/chats/${r.id}/pin',{method:'POST',body:JSON.stringify({msgId:${m.id}})}).then(()=>{closeModal(true);openChatRoom(${r.id});})">📌 Закрепить</button>`:''}
-      ${isMe||S.user.isAdmin?`<button class="btn btn-ghost" onclick="startEditMsg(${m.id})">✏️ Редактировать</button>`:''}
-      ${m.isEdited?`<button class="btn btn-ghost" onclick="openEditHistoryModal(${m.id})">🕒 История изменений</button>`:''}
-      ${canDel?`<button class="btn btn-danger" onclick="api('/api/chats/messages/${m.id}',{method:'DELETE'}).then(()=>{closeModal(true);openChatRoom(${r.id});})">🗑 Удалить</button>`:''}
+      <button class="btn btn-ghost" onclick="startReplyMsg(${m.id})">${ic('reply',15)}<span>Ответить</span></button>
+      <button class="btn btn-ghost" onclick="openForwardMsgModal(${m.id})">${ic('forward',15)}<span>Переслать</span></button>
+      ${m.text?`<button class="btn btn-ghost" onclick="copyChatMsgText(${m.id})">${ic('copy',15)}<span>Копировать</span></button>`:''}
+      ${canPin?`<button class="btn btn-ghost" onclick="api('/api/chats/${r.id}/pin',{method:'POST',body:JSON.stringify({msgId:${m.id}})}).then(()=>{closeModal(true);openChatRoom(${r.id});})">${ic('pin',15)}<span>Закрепить</span></button>`:''}
+      ${isMe||S.user.isAdmin?`<button class="btn btn-ghost" onclick="startEditMsg(${m.id})">${ic('edit',15)}<span>Редактировать</span></button>`:''}
+      ${m.isEdited?`<button class="btn btn-ghost" onclick="openEditHistoryModal(${m.id})">${ic('history',15)}<span>История изменений</span></button>`:''}
+      ${canDel?`<button class="btn btn-danger" onclick="api('/api/chats/messages/${m.id}',{method:'DELETE'}).then(()=>{closeModal(true);openChatRoom(${r.id});})">${ic('trash',15,'#FCA5A5')}<span>Удалить</span></button>`:''}
     </div>
   </div>`);
 }
@@ -12867,7 +13431,7 @@ async function openForwardMsgModal(msgId){
   const m = S.roomMessages.find(x=>x.id===msgId); if(!m) return;
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
-    <div class="modal-hdr"><b>📨 Переслать сообщение</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+    <div class="modal-hdr"><b class="row" style="gap:6px">${ic('forward',15,'#22D3EE')}<span>Переслать сообщение</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col">${S.rooms.map(r=>`<button class="gcard row" onclick="forwardMsgSend(${m.id},${r.id})">${esc(r.title)}</button>`).join('')}</div>
   </div>`);
 }
@@ -12876,24 +13440,24 @@ async function forwardMsgSend(msgId, targetRid){
   try{
     const payload = {
       kind: m.kind==='MATERIAL'||m.kind==='AI_CHAT' ? m.kind : 'TEXT',
-      text: m.text || (m.kind==='IMAGE'?'📷 Фото':(m.kind==='VOICE'?`🎤 Голосовое (${m.voiceSec}с)`:'')),
+      text: m.text || (m.kind==='IMAGE'?'Фото':(m.kind==='VOICE'?`Голосовое (${m.voiceSec}с)`:'')),
       forwardedFromName: m.senderName || 'Пользователь',
       sharedMatId: m.sharedMatId, sharedMatTitle: m.sharedMatTitle, sharedMatSubject: m.sharedMatSubject, sharedMatClass: m.sharedMatClass,
       sharedAiId: m.sharedAiId, sharedAiTitle: m.sharedAiTitle, sharedAiJson: m.sharedAiJson,
     };
     await api(`/api/chats/${targetRid}/messages`, { method:'POST', body:JSON.stringify(payload) });
-    closeModal(); toast('Переслано ✅');
+    closeModal(); toast('Переслано');
   }catch(e){ toast(e.message,'err'); }
 }
 async function toggleReaction(mid, emoji){ await api(`/api/chats/messages/${mid}/react`, { method:'POST', body:JSON.stringify({ emoji }) }); await openChatRoom(S.activeRoom.id); }
-async function unlockMsg(mid){ try{ await api(`/api/chats/messages/${mid}/unlock`, { method:'POST' }); toast('Фото открыто ✅'); await openChatRoom(S.activeRoom.id); }catch(e){ toast(e.message,'err'); } }
-async function payChatRequest(reqId){ try{ const r = await api(`/api/chats/payment-requests/${reqId}/pay`, { method:'POST' }); toast(`Оплачено! Вам начислено +${r.bonus} монет 🪙`,'gold'); await openChatRoom(S.activeRoom.id); }catch(e){ toast(e.message,'err'); } }
+async function unlockMsg(mid){ try{ await api(`/api/chats/messages/${mid}/unlock`, { method:'POST' }); toast('Фото открыто'); await openChatRoom(S.activeRoom.id); }catch(e){ toast(e.message,'err'); } }
+async function payChatRequest(reqId){ try{ const r = await api(`/api/chats/payment-requests/${reqId}/pay`, { method:'POST' }); toast(`Оплачено! Вам начислено +${r.bonus} монет`,'gold'); await openChatRoom(S.activeRoom.id); }catch(e){ toast(e.message,'err'); } }
 
 async function openEditHistoryModal(mid){
   const r = await api(`/api/chats/messages/${mid}/edits`);
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
-    <div class="modal-hdr"><b>История редактирования</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+    <div class="modal-hdr"><b>История редактирования</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col">${(r.edits||[]).map(e=>`<div class="gcard col"><div class="muted">${esc(e.editorName)} • ${esc(e.editedAt)}</div><div>Было: ${esc(e.oldText)}</div><div style="color:var(--cyan)">Стало: ${esc(e.newText)}</div></div>`).join('')}</div>
   </div>`);
 }
@@ -12902,7 +13466,7 @@ function openSharedAiModal(title, msgId){
   let msgs = []; try{ msgs = JSON.parse(m.sharedAiJson||'[]'); }catch(_){}
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
-    <div class="modal-hdr"><b>🤖 ${esc(title)}</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+    <div class="modal-hdr"><b class="row" style="gap:6px">${ic('robot',15,'#818CF8')}<span>${esc(title)}</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col" id="sharedAiBody">${msgs.map(x=>{
       const imgs = normAiImgs(x);
       return `<div class="gcard"><b>${x.role==='user'?'Вопрос':'ИИ GDZgo'}:</b>${imgs.length?`<div class="wrap" style="margin-top:6px">${imgs.map(im=>`<img src="${esc(im)}" style="width:76px;height:76px;object-fit:cover;border-radius:9px;cursor:pointer" onclick="openLightbox('${esc(im)}','Фото',false)"/>`).join('')}</div>`:''}<div style="margin-top:4px">${x.role==='user'?esc(x.content):renderRichAiHtml(x.content)}</div></div>`;
@@ -12921,23 +13485,23 @@ async function openUserProfileModal(uid){
       <div class="sheet-handle"></div>
       <div style="position:relative;padding:24px 16px 18px;border-bottom:1px solid var(--border);${bgUrl?bgCropStyle(bgUrl,'CHAT_PROFILE',p.bgCrops):'background:var(--navy)'}">
         ${bgUrl?`<div style="position:absolute;inset:0;background:rgba(7,10,17,.68)"></div>`:''}
-        <button class="btn btn-ghost btn-sm" style="position:absolute;top:12px;right:12px;z-index:2" onclick="closeModal()">✕</button>
+        <button class="btn btn-ghost btn-sm" style="position:absolute;top:12px;right:12px;z-index:2" onclick="closeModal()">${ic('close',14)}</button>
         <div class="col" style="position:relative;z-index:1;align-items:center;text-align:center">
           ${renderAvatarHtml(p, 78, true, true)}
           <div style="font-size:19px">${renderNickHtml(p.fullName, p.nickColor1, p.nickColor2)} ${renderRoleBadgeHtml(p)}</div>
-          <div class="muted">@${esc(p.login)} • ${esc(p.schoolClass)} • ${p.online?'🟢 в сети':'был(а) '+esc(p.lastSeen)}</div>
+          <div class="muted">@${esc(p.login)} • ${esc(p.schoolClass)} • ${p.online?`<span class="row" style="gap:4px;display:inline-flex">${ic('orbGreen',9)}<span>в сети</span></span>`:'был(а) '+esc(p.lastSeen)}</div>
           <div class="wrap" style="justify-content:center">
-            ${p.isPremium?'<span class="badge b-prem">⭐ PREMIUM</span>':''}
-            <span class="badge b-gold">⚡ Серия ${p.streakDays} дн.</span>
-            <span class="badge" style="background:rgba(255,255,255,.1)">📚 ${r.materialsCount} мат.</span>
+            ${p.isPremium?`<span class="badge b-prem">${ic('star',11,'#FFD54F')}<span>PREMIUM</span></span>`:''}
+            <span class="badge b-gold">${ic('bolt',11,'#FFD54F')}<span>Серия ${p.streakDays} дн.</span></span>
+            <span class="badge" style="background:rgba(255,255,255,.1)">${ic('book',11,'#E2E8F0')}<span>${r.materialsCount} мат.</span></span>
           </div>
         </div>
       </div>
       <div class="modal-body col">
         ${p.bio?`<div class="gcard"><div class="muted">О себе</div><div style="margin-top:3px">${esc(p.bio)}</div></div>`:''}
         ${!isMe?`<div class="row">
-          <button class="btn btn-cyan" style="flex:1" onclick="startDmWith(${p.id})">💬 Написать</button>
-          <button class="btn ${r.blockedByMe?'btn-emerald':'btn-danger'}" onclick="toggleBlockUser(${p.id},${!r.blockedByMe})">${r.blockedByMe?'Разблокировать':'🚫 Блок'}</button>
+          <button class="btn btn-cyan" style="flex:1" onclick="startDmWith(${p.id})">${ic('chat',15,'#04101B')}<span>Написать</span></button>
+          <button class="btn ${r.blockedByMe?'btn-emerald':'btn-danger'}" onclick="toggleBlockUser(${p.id},${!r.blockedByMe})">${r.blockedByMe?'Разблокировать':`${ic('ban',14,'#FCA5A5')}<span>Блок</span>`}</button>
         </div>`:''}
       </div>
     </div>`);
@@ -12960,7 +13524,7 @@ let _userSearchTimer = null;
 async function openNewDmModal(){
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
-    <div class="modal-hdr"><b>Начать личный чат</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+    <div class="modal-hdr"><b>Начать личный чат</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col" id="dmList">
       <input class="inp" id="dmSearchInp" placeholder="Поиск по нику или @логину (от 3 букв)..." oninput="searchDmUsers(this.value)"/>
       <div id="dmUsersRows" class="col"><div class="muted" style="text-align:center;padding:18px">Введите минимум 3 символа для поиска</div></div>
@@ -12979,7 +13543,7 @@ function searchDmUsers(q){
     try{
       const r = await api('/api/chats/users-search?q=' + encodeURIComponent(clean));
       const list = r.users || [];
-      if (box) box.innerHTML = list.length ? list.map(u=>`<div class="gcard between" style="cursor:pointer" onclick="startDmWith(${u.id})"><div class="row">${renderAvatarHtml(u,40,true,false)}<div><div>${renderNickHtml(u.fullName,u.nickColor1,u.nickColor2)} ${renderRoleBadgeHtml(u)}</div><div class="muted">@${esc(u.login)} • ${esc(u.schoolClass)}</div></div></div><span>→</span></div>`).join('') : `<div class="muted" style="text-align:center;padding:18px">Пользователи не найдены</div>`;
+      if (box) box.innerHTML = list.length ? list.map(u=>`<div class="gcard between" style="cursor:pointer" onclick="startDmWith(${u.id})"><div class="row">${renderAvatarHtml(u,40,true,false)}<div><div>${renderNickHtml(u.fullName,u.nickColor1,u.nickColor2)} ${renderRoleBadgeHtml(u)}</div><div class="muted">@${esc(u.login)} • ${esc(u.schoolClass)}</div></div></div>${ic('arrowR',15,'#22D3EE')}</div>`).join('') : `<div class="muted" style="text-align:center;padding:18px">Пользователи не найдены</div>`;
     }catch(e){ toast(e.message,'err'); }
   }, 240);
 }
@@ -12989,7 +13553,7 @@ async function openNewGroupModal(){
   _ngSelected = new Map();
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
-    <div class="modal-hdr"><b>Новая группа</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+    <div class="modal-hdr"><b>Новая группа</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col" style="gap:9px">
       <input id="ngTitle" class="inp" placeholder="Название группы"/>
       <input id="ngDesc" class="inp" placeholder="Описание (необязательно)"/>
@@ -13002,7 +13566,7 @@ async function openNewGroupModal(){
 }
 function _renderNgSelected(){
   const box = document.getElementById('ngSelChips');
-  if (box) box.innerHTML = Array.from(_ngSelected.values()).map(u=>`<span class="chip active" onclick="_ngSelected.delete(${u.id});_renderNgSelected();searchNewGroupUsers(document.getElementById('ngSearchInp')?.value||'')">${esc(u.fullName)} ✕</span>`).join('');
+  if (box) box.innerHTML = Array.from(_ngSelected.values()).map(u=>`<span class="chip active" onclick="_ngSelected.delete(${u.id});_renderNgSelected();searchNewGroupUsers(document.getElementById('ngSearchInp')?.value||'')"><span>${esc(u.fullName)}</span>${ic('close',11)}</span>`).join('');
 }
 function searchNewGroupUsers(q){
   clearTimeout(_userSearchTimer);
@@ -13062,19 +13626,19 @@ function openGroupManageModal(){
 
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
-    <div class="modal-hdr"><b>⚙️ Управление группой</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+    <div class="modal-hdr"><b class="row" style="gap:6px">${ic('sliders',16,'#22D3EE')}<span>Управление группой</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col" style="gap:10px">
       <div class="row" style="justify-content:center">${renderAvatarHtml({fullName:r.title,avatarUrl:grpAv,avatarAccent:r.avatarAccent},68,false,false)}</div>
       ${canEditInfo?`
-        <label class="btn btn-ghost btn-sm">📷 Изменить фото группы<input type="file" accept="image/*" hidden id="gmAvInp"/></label>
+        <div class="btn btn-ghost btn-sm ios-file-btn">${ic('camera',15,'#22D3EE')}<span>Изменить фото группы</span><input type="file" accept="image/*" id="gmAvInp" class="ios-file-inp"/></div>
         <input id="gmTitle" class="inp" value="${esc(r.title)}" placeholder="Название группы"/>
         <input id="gmDesc" class="inp" value="${esc(r.description)}" placeholder="Описание"/>
-        <button class="btn btn-cyan btn-sm" onclick="api('/api/chats/${r.id}/group/update',{method:'POST',body:JSON.stringify({title:document.getElementById('gmTitle').value,description:document.getElementById('gmDesc').value})}).then(()=>{openChatRoom(${r.id});toast('Обновлено ✅');})">Сохранить название и описание</button>
+        <button class="btn btn-cyan btn-sm" onclick="api('/api/chats/${r.id}/group/update',{method:'POST',body:JSON.stringify({title:document.getElementById('gmTitle').value,description:document.getElementById('gmDesc').value})}).then(()=>{openChatRoom(${r.id});toast('Обновлено');})">Сохранить название и описание</button>
       `:`<div class="col" style="text-align:center"><b>${esc(r.title)}</b>${r.description?`<div class="muted">${esc(r.description)}</div>`:''}</div>`}
 
       ${isAdm?`
         <div class="gcard col" style="gap:7px">
-          <b>🛡️ Разрешения участников</b>
+          <b class="row" style="gap:6px">${ic('shield',15,'#22D3EE')}<span>Разрешения участников</span></b>
           <label class="between"><span>Менять название и фото</span>${renderToggleHtml(`onchange="saveGroupSettings({allowMembersChangeInfo:this.checked})"`, st.allowMembersChangeInfo)}</label>
           <label class="between"><span>Приглашать новых</span>${renderToggleHtml(`onchange="saveGroupSettings({allowMembersInviteUsers:this.checked})"`, st.allowMembersInviteUsers!==false)}</label>
           <label class="between"><span>Закреплять сообщения</span>${renderToggleHtml(`onchange="saveGroupSettings({allowMembersPin:this.checked})"`, st.allowMembersPin)}</label>
@@ -13083,11 +13647,11 @@ function openGroupManageModal(){
               ${[[0,'Выкл'],[5,'5 сек'],[15,'15 сек'],[30,'30 сек'],[60,'1 мин'],[300,'5 мин']].map(([v,lbl])=>`<option value="${v}" ${Number(st.slowModeSec||0)===v?'selected':''}>${lbl}</option>`).join('')}
             </select>
           </div>
-          ${me.isAdmin?`<label class="between"><span>👻 Режим Невидимки (Админ)</span>${renderToggleHtml(`onchange="api('/api/chats/${r.id}/group/stealth',{method:'POST',body:JSON.stringify({stealth:this.checked})}).then(()=>{toast('Обновлено');openChatRoom(${r.id}).then(openGroupManageModal);})"`, myM.isStealth)}</label>`:''}
+          ${me.isAdmin?`<label class="between"><span class="row" style="gap:6px">${ic('ghost',15,'#A78BFA')}<span>Режим Невидимки (Админ)</span></span>${renderToggleHtml(`onchange="api('/api/chats/${r.id}/group/stealth',{method:'POST',body:JSON.stringify({stealth:this.checked})}).then(()=>{toast('Обновлено');openChatRoom(${r.id}).then(openGroupManageModal);})"`, myM.isStealth)}</label>`:''}
         </div>
       `:''}
 
-      ${canInvite?`<button class="btn btn-emerald btn-sm" onclick="openAddGroupMembersModal(${r.id})">＋ Добавить участников</button>`:''}
+      ${canInvite?`<button class="btn btn-emerald btn-sm" onclick="openAddGroupMembersModal(${r.id})">${ic('plus',14,'#03150B')}<span>Добавить участников</span></button>`:''}
 
       <div class="seg-box">
         <div class="seg-thumb" style="width:calc(50% - 4px);transform:translateX(${isBannedTab?'100%':'0%'})"></div>
@@ -13100,11 +13664,11 @@ function openGroupManageModal(){
           ${renderAvatarHtml(m,36,true,false)}
           <div style="min-width:0">
             <div class="row" style="gap:4px;flex-wrap:wrap">${renderNickHtml(m.fullName,m.nickColor1,m.nickColor2)} ${renderRoleBadgeHtml(m)} ${renderGroupRoleBadgeHtml(m.groupRole)}</div>
-            <div class="muted">@${esc(m.login)}${m.isMuted?' • 🔇 Мут':''}${m.isGroupBanned?' • ⛔ Бан':''}</div>
+            <div class="muted">@${esc(m.login)}${m.isMuted?' • Мут':''}${m.isGroupBanned?' • Бан':''}</div>
           </div>
         </div>
         <div class="row" style="flex-shrink:0">
-          ${canModerateGroupMember(m) ? `<button class="btn btn-ghost btn-sm" onclick="openGroupMemberModModal(${m.id})">🛡️</button>` : ''}
+          ${canModerateGroupMember(m) ? `<button class="btn btn-ghost btn-sm" onclick="openGroupMemberModModal(${m.id})">${ic('shield',15,'#22D3EE')}</button>` : ''}
         </div>
       </div>`).join('') : `<div class="muted" style="text-align:center;padding:12px">${isBannedTab?'Заблокированных в группе нет':'Участников нет'}</div>`}
 
@@ -13112,14 +13676,13 @@ function openGroupManageModal(){
     </div>
   </div>`);
 
-  const gai = document.getElementById('gmAvInp');
-  if (gai) gai.onchange = async e=>{
-    const f = e.target.files[0]; if(!f) return;
+  bindIosFileInput('gmAvInp', async files=>{
+    const f = files[0]; if(!f) return;
     const b64 = await fileToBase64(f);
     await api(`/api/chats/${r.id}/group/update`, { method:'POST', body:JSON.stringify({ avatarBase64:b64 }) });
-    toast('Фото группы обновлено ✅');
+    toast('Фото группы обновлено');
     await openChatRoom(r.id); openGroupManageModal();
-  };
+  });
 }
 
 async function saveGroupSettings(patch){
@@ -13128,7 +13691,7 @@ async function saveGroupSettings(patch){
   try{
     await api(`/api/chats/${r.id}/group/settings`, { method:'POST', body:JSON.stringify({ settings:cur }) });
     r.settings = cur;
-    toast('Настройки группы обновлены ✅');
+    toast('Настройки группы обновлены');
   }catch(e){ toast(e.message,'err'); }
 }
 
@@ -13142,12 +13705,12 @@ function openGroupMemberModModal(targetUid){
   const canSetRole = me.isAdmin || ['CREATOR','OWNER','ADMIN'].includes(String((r.myMember||{}).role||'').toUpperCase()) || (r.myMember?.groupPerms?.appointModerators);
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
-    <div class="modal-hdr"><b>🛡️ Модерация: ${esc(m.fullName)}</b><button class="btn btn-ghost btn-sm" onclick="openGroupManageModal()">←</button></div>
+    <div class="modal-hdr"><b class="row" style="gap:6px">${ic('shield',15,'#22D3EE')}<span>Модерация: ${esc(m.fullName)}</span></b><button class="btn btn-ghost btn-sm" onclick="openGroupManageModal()">${ic('arrowL',15)}</button></div>
     <div class="modal-body col" style="gap:10px">
-      ${me.isAdmin?`<div class="muted" style="color:var(--cyan)">🕶️ Права администратора проекта / Невидимки: можно кикать, банить и менять роли даже админам и создателю.</div>`:''}
+      ${me.isAdmin?`<div class="muted row" style="color:var(--cyan);gap:6px">${ic('ghost',14,'#22D3EE')}<span>Права администратора проекта / Невидимки: можно кикать, банить и менять роли даже админам и создателю.</span></div>`:''}
       <div class="gcard col" style="gap:6px">
-        <b>🔇 Мут в группе</b>
-        ${m.isMuted ? `<button class="btn btn-emerald btn-sm" onclick="grpModAct(${m.id},'unmute',{})">🔊 Снять мут</button>` : `
+        <b class="row" style="gap:6px">${ic('bellOff',14,'#FBBF24')}<span>Мут в группе</span></b>
+        ${m.isMuted ? `<button class="btn btn-emerald btn-sm" onclick="grpModAct(${m.id},'unmute',{})">${ic('bell',14,'#03150B')}<span>Снять мут</span></button>` : `
           <div class="wrap">
             <button class="chip" onclick="grpModAct(${m.id},'mute',{untilMs:Date.now()+5*60000})">5 мин</button>
             <button class="chip" onclick="grpModAct(${m.id},'mute',{untilMs:Date.now()+60*60000})">1 час</button>
@@ -13156,14 +13719,14 @@ function openGroupMemberModModal(targetUid){
           </div>`}
       </div>
       <div class="gcard col" style="gap:6px">
-        <b>⛔ Бан и исключение</b>
+        <b class="row" style="gap:6px">${ic('ban',14,'#FCA5A5')}<span>Бан и исключение</span></b>
         ${m.isGroupBanned
-          ? `<button class="btn btn-emerald btn-sm" onclick="grpModAct(${m.id},'unban',{})">✅ Разбанить в группе</button>`
-          : `<input id="gmBanReason" class="inp" placeholder="Причина бана (необязательно)"/><button class="btn btn-danger btn-sm" onclick="grpModAct(${m.id},'ban',{reason:document.getElementById('gmBanReason').value,untilMs:-1})">⛔ Забанить в группе</button>`}
-        <button class="btn btn-ghost btn-sm" onclick="grpModAct(${m.id},'kick',{})">✕ Выгнать (Кик)</button>
+          ? `<button class="btn btn-emerald btn-sm" onclick="grpModAct(${m.id},'unban',{})">${ic('check',14,'#03150B')}<span>Разбанить в группе</span></button>`
+          : `<input id="gmBanReason" class="inp" placeholder="Причина бана (необязательно)"/><button class="btn btn-danger btn-sm" onclick="grpModAct(${m.id},'ban',{reason:document.getElementById('gmBanReason').value,untilMs:-1})">${ic('ban',14,'#FCA5A5')}<span>Забанить в группе</span></button>`}
+        <button class="btn btn-ghost btn-sm" onclick="grpModAct(${m.id},'kick',{})">${ic('close',13)}<span>Выгнать (Кик)</span></button>
       </div>
       ${canSetRole?`<div class="gcard col" style="gap:6px">
-        <b>🎭 Роль и права модератора</b>
+        <b class="row" style="gap:6px">${ic('sliders',14,'#A78BFA')}<span>Роль и права модератора</span></b>
         <select id="gmRoleSel" class="sel">
           <option value="MEMBER" ${curRole==='MEMBER'?'selected':''}>Участник</option>
           <option value="MODERATOR" ${curRole==='MODERATOR'?'selected':''}>Модератор группы</option>
@@ -13190,7 +13753,7 @@ async function grpModAct(targetUid, act, extra){
   try{
     const r = S.activeRoom; if(!r) return;
     await api(`/api/chats/${r.id}/group/member-action`, { method:'POST', body:JSON.stringify(Object.assign({ targetUid, act }, extra||{})) });
-    toast('Выполнено ✅');
+    toast('Выполнено');
     await openChatRoom(r.id);
     openGroupManageModal();
   }catch(e){ toast(e.message,'err'); }
@@ -13201,7 +13764,7 @@ async function openAddGroupMembersModal(rid){
   _agmSelected = new Map();
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
-    <div class="modal-hdr"><b>＋ Добавить в группу</b><button class="btn btn-ghost btn-sm" onclick="openGroupManageModal()">←</button></div>
+    <div class="modal-hdr"><b class="row" style="gap:6px">${ic('plus',15,'#22D3EE')}<span>Добавить в группу</span></b><button class="btn btn-ghost btn-sm" onclick="openGroupManageModal()">${ic('arrowL',15)}</button></div>
     <div class="modal-body col" style="gap:9px">
       <div id="agmSelChips" class="wrap"></div>
       <input id="agmSearchInp" class="inp" placeholder="Поиск по нику или @логину (от 3 букв)..." oninput="searchAddGroupUsers(${rid},this.value)"/>
@@ -13236,7 +13799,7 @@ async function addGroupMembersSubmit(rid){
   const addIds = Array.from(_agmSelected.keys());
   if (!addIds.length) return toast('Выберите хотя бы одного участника','err');
   await api(`/api/chats/${rid}/group/members`, { method:'POST', body:JSON.stringify({ addIds }) });
-  toast('Участники добавлены ✅');
+  toast('Участники добавлены');
   await openChatRoom(rid); openGroupManageModal();
 }
 
@@ -13245,8 +13808,8 @@ async function openShareMaterialPickerForRoom(rid){
     if (!S.materials.length) await loadMaterials();
     openModal(`<div class="modal-sheet">
       <div class="sheet-handle"></div>
-      <div class="modal-hdr"><b>📚 Отправить материал в чат</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
-      <div class="modal-body col" style="gap:8px">${S.materials.length ? S.materials.slice(0,40).map(m=>`<button class="gcard between" onclick="sendMatToRoom(${rid},${m.id})"><span style="text-align:left"><b>${esc(m.title)}</b><div class="muted">${esc(m.subject)} • ${esc(m.schoolClass)}</div></span><span>➤</span></button>`).join('') : '<div class="muted">Нет доступных материалов</div>'}</div>
+      <div class="modal-hdr"><b class="row" style="gap:6px">${ic('book',16,'#22D3EE')}<span>Отправить материал в чат</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
+      <div class="modal-body col" style="gap:8px">${S.materials.length ? S.materials.slice(0,40).map(m=>`<button class="gcard between" onclick="sendMatToRoom(${rid},${m.id})"><span style="text-align:left"><b>${esc(m.title)}</b><div class="muted">${esc(m.subject)} • ${esc(m.schoolClass)}</div></span>${ic('arrowR',15,'var(--cyan)')}</button>`).join('') : '<div class="muted">Нет доступных материалов</div>'}</div>
     </div>`);
   }catch(e){ toast(e.message,'err'); }
 }
@@ -13254,7 +13817,7 @@ async function sendMatToRoom(rid, matId){
   const m = S.materials.find(x=>x.id===matId); if(!m) return;
   try{
     await api(`/api/chats/${rid}/messages`, { method:'POST', body:JSON.stringify({ kind:'MATERIAL', sharedMatId:m.id, sharedMatTitle:m.title, sharedMatSubject:m.subject, sharedMatClass:m.schoolClass, sharedMatPremium:m.isPremium }) });
-    closeModal(true); await openChatRoom(rid); toast('Материал отправлен ✅');
+    closeModal(true); await openChatRoom(rid); toast('Материал отправлен');
   }catch(e){ toast(e.message,'err'); }
 }
 async function openShareAiPickerForRoom(rid){
@@ -13265,8 +13828,8 @@ async function openShareAiPickerForRoom(rid){
     (S.aiChats||[]).forEach(c=>{ if(!list.some(x=>x.id===c.id) && (c.messages||[]).length) list.push(c); });
     openModal(`<div class="modal-sheet">
       <div class="sheet-handle"></div>
-      <div class="modal-hdr"><b>🤖 Отправить диалог с ИИ</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
-      <div class="modal-body col" style="gap:8px">${list.length ? list.map((c,i)=>`<button class="gcard between" onclick="sendAiPickerIdxToRoom(${rid},${i})"><span style="text-align:left"><b>${esc(c.title||'Диалог с ИИ')}</b><div class="muted">${(c.messages||[]).length} сообщений</div></span><span>➤</span></button>`).join('') : '<div class="muted">Сохранённых диалогов с ИИ пока нет</div>'}</div>
+      <div class="modal-hdr"><b class="row" style="gap:6px">${ic('robot',16,'#22D3EE')}<span>Отправить диалог с ИИ</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
+      <div class="modal-body col" style="gap:8px">${list.length ? list.map((c,i)=>`<button class="gcard between" onclick="sendAiPickerIdxToRoom(${rid},${i})"><span style="text-align:left"><b>${esc(c.title||'Диалог с ИИ')}</b><div class="muted">${(c.messages||[]).length} сообщений</div></span>${ic('arrowR',15,'var(--cyan)')}</button>`).join('') : '<div class="muted">Сохранённых диалогов с ИИ пока нет</div>'}</div>
     </div>`);
     window._pickerAiList = list;
   }catch(e){ toast(e.message,'err'); }
@@ -13275,13 +13838,13 @@ async function sendAiPickerIdxToRoom(rid, idx){
   const c = (window._pickerAiList||[])[idx]; if(!c) return;
   try{
     await api(`/api/chats/${rid}/messages`, { method:'POST', body:JSON.stringify({ kind:'AI_CHAT', sharedAiId:c.id||('ai_'+Date.now()), sharedAiTitle:c.title||'Диалог с ИИ', sharedAiJson:JSON.stringify(c.messages||[]) }) });
-    closeModal(true); await openChatRoom(rid); toast('Диалог с ИИ отправлен ✅');
+    closeModal(true); await openChatRoom(rid); toast('Диалог с ИИ отправлен');
   }catch(e){ toast(e.message,'err'); }
 }
 
 function openPayRequestModal(){
   openModal(`<div class="modal-dialog">
-    <div class="modal-hdr"><b>⭐ Запросить оплату в чате</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+    <div class="modal-hdr"><b class="row" style="gap:6px">${ic('star',15,'#FFD54F')}<span>Запросить оплату в чате</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col">
       <button class="btn btn-gold" onclick="sendPayReq('PREMIUM_10',0)">Premium 10 дней (100 монет)</button>
       <button class="btn btn-gold" onclick="sendPayReq('PREMIUM_30',0)">Premium 30 дней (190 монет)</button>
@@ -13298,12 +13861,12 @@ async function shareMaterialToChatPrompt(matId){
   const m = S.materials.find(x=>x.id===matId); if(!m) return;
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
-    <div class="modal-hdr"><b>Отправить материал в чат</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+    <div class="modal-hdr"><b>Отправить материал в чат</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col">${S.rooms.map(r=>`<button class="gcard row" onclick="shareMatSend(${r.id})">${esc(r.title)}</button>`).join('')}</div>
   </div>`);
   window.shareMatSend = async rid=>{
     await api(`/api/chats/${rid}/messages`, { method:'POST', body:JSON.stringify({ kind:'MATERIAL', sharedMatId:m.id, sharedMatTitle:m.title, sharedMatSubject:m.subject, sharedMatClass:m.schoolClass, sharedMatPremium:m.isPremium }) });
-    closeModal(); toast('Материал отправлен ✅');
+    closeModal(); toast('Материал отправлен');
   };
 }
 async function shareAiToChatPrompt(){
@@ -13311,12 +13874,12 @@ async function shareAiToChatPrompt(){
   const c = S.aiCurrent;
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
-    <div class="modal-hdr"><b>Отправить диалог с ИИ</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+    <div class="modal-hdr"><b>Отправить диалог с ИИ</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col">${S.rooms.map(r=>`<button class="gcard row" onclick="shareAiSend(${r.id})">${esc(r.title)}</button>`).join('')}</div>
   </div>`);
   window.shareAiSend = async rid=>{
     await api(`/api/chats/${rid}/messages`, { method:'POST', body:JSON.stringify({ kind:'AI_CHAT', sharedAiId:c.id, sharedAiTitle:c.title, sharedAiJson:JSON.stringify(c.messages) }) });
-    closeModal(); toast('Диалог отправлен ✅');
+    closeModal(); toast('Диалог отправлен');
   };
 }
 
@@ -13365,12 +13928,12 @@ function toggleSettingsEditDropdown(ev){
   pop.style.bottom = 'auto';
   pop.style.zIndex = '220';
   pop.innerHTML = `
-    <button class="menu-item" onclick="closeEditDropMenu();openEditNameModal()">✏️ Имя, фамилия и цвет ника</button>
-    <button class="menu-item" onclick="closeEditDropMenu();openAvatarAndStreakModal()">🖼️ Фото профиля</button>
-    <button class="menu-item" onclick="closeEditDropMenu();openAccountModal()">👤 Аккаунт</button>
-    <button class="menu-item" onclick="closeEditDropMenu();openAppearanceModal()">✨ Оформление</button>
-    <button class="menu-item" onclick="closeEditDropMenu();openCropEditorModal()">🎨 Фон профиля</button>
-    <button class="menu-item" onclick="closeEditDropMenu();openPrivacyModal()">🔒 Конфиденциальность</button>
+    <button class="menu-item" onclick="closeEditDropMenu();openEditNameModal()"><span class="row" style="gap:8px">${ic('edit',15,'#22D3EE')}<span>Имя, фамилия и цвет ника</span></span></button>
+    <button class="menu-item" onclick="closeEditDropMenu();openAvatarAndStreakModal()"><span class="row" style="gap:8px">${ic('image',15,'#A78BFA')}<span>Фото профиля</span></span></button>
+    <button class="menu-item" onclick="closeEditDropMenu();openAccountModal()"><span class="row" style="gap:8px">${ic('user',15,'#38BDF8')}<span>Аккаунт</span></span></button>
+    <button class="menu-item" onclick="closeEditDropMenu();openAppearanceModal()"><span class="row" style="gap:8px">${ic('sparkles',15,'#FBBF24')}<span>Оформление</span></span></button>
+    <button class="menu-item" onclick="closeEditDropMenu();openCropEditorModal()"><span class="row" style="gap:8px">${ic('palette',15,'#00E676')}<span>Фон профиля</span></span></button>
+    <button class="menu-item" onclick="closeEditDropMenu();openPrivacyModal()"><span class="row" style="gap:8px">${ic('lock',15,'#94A3B8')}<span>Конфиденциальность</span></span></button>
   `;
   document.body.appendChild(pop);
   const pw = pop.offsetWidth || 245, ph = pop.offsetHeight || 250;
@@ -13398,28 +13961,23 @@ function renderSettingsScreen(container){
   const stabIdx = stab === 'bgs' ? 0 : (stab === 'appearance' ? 1 : 2);
   const refCode = (S.referrals && S.referrals.myCode) || u.referralCode || '0000000';
   const disc = Number(st.premiumDiscountPercent || 0);
-  const s10 = st.effective10dStars || st.stars10dPrice || 50;
-  const s30 = st.effective30dStars || st.stars30dPrice || 100;
-  const g10 = st.effective10dGram || ((st.effective10dRub||89)/(st.gramRubRate||350));
-  const g30 = st.effective30dGram || ((st.effective30dRub||199)/(st.gramRubRate||350));
-  const rateGram = st.gramRubRate || 350;
   const seasons = [
-    ['snow','❄️ Новогодний снег', st.snowEnabled],
-    ['halloween','🎃 Хеллоуин', st.halloweenEnabled],
-    ['summer','🌊 Лето', st.summerEnabled],
-    ['spring','🌱 Весна', st.springEnabled],
-    ['autumn','🍂 Осень', st.autumnEnabled],
+    ['snow', `${ic('snow',15,'#7DD3FC')}<span>Новогодний снег</span>`, st.snowEnabled],
+    ['halloween', `${ic('pumpkin',15,'#FB923C')}<span>Хеллоуин</span>`, st.halloweenEnabled],
+    ['summer', `${ic('wave',15,'#38BDF8')}<span>Лето</span>`, st.summerEnabled],
+    ['spring', `${ic('flower',15,'#F472B6')}<span>Весна</span>`, st.springEnabled],
+    ['autumn', `${ic('leaf',15,'#F59E0B')}<span>Осень</span>`, st.autumnEnabled],
   ].filter(x=>x[2]);
 
   container.innerHTML = `<div class="screen-scroll screen-anim col" style="gap:12px">
     <div class="between" style="gap:10px">
-      <button class="icon-circle" title="Поддержка и жалобы" onclick="openSupportModal()">🎧</button>
+      <button class="icon-circle" title="Поддержка и жалобы" onclick="openSupportModal()">${ic('headphones',18)}</button>
       <div style="flex:1;text-align:center;min-width:0">
         <div style="font-size:16.5px;font-weight:800">Настройки и профиль</div>
         <div class="muted" style="font-size:11px">Профиль, оформление и приватность</div>
       </div>
       <button class="icon-circle" title="Уведомления" onclick="openUserNotificationsModal()">
-        🔔
+        ${ic('bell',18)}
         ${S.unseenNoticeCount>0?`<span class="icon-badge-dot">${S.unseenNoticeCount>9?'9+':S.unseenNoticeCount}</span>`:''}
       </button>
     </div>
@@ -13434,7 +13992,7 @@ function renderSettingsScreen(container){
         <div style="flex:1;min-width:0">
           <div class="row" style="gap:6px">
             <span style="font-size:18px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${renderNickHtml(u.fullName, u.nickColor1, u.nickColor2)}</span>
-            <button class="btn btn-ghost btn-sm" style="min-height:26px;padding:0 7px;flex-shrink:0" onclick="openEditNameModal()">✏️</button>
+            <button class="btn btn-ghost btn-sm" style="min-height:26px;padding:0 7px;flex-shrink:0" onclick="openEditNameModal()">${ic('edit',13)}</button>
           </div>
           <div class="muted">@${esc(u.login)} • ${esc(u.schoolClass)} ${renderRoleBadgeHtml(u)}</div>
           <div class="row" style="margin-top:8px;gap:6px">
@@ -13447,27 +14005,27 @@ function renderSettingsScreen(container){
 
       <div class="between" style="position:relative;z-index:2;margin-top:auto;padding-top:12px;align-items:flex-end">
         <div class="wrap" style="flex:1">
-          <span class="badge b-gold">🪙 ${u.coins}</span>
-          ${u.isPremium?'<span class="badge b-prem">⭐ PREMIUM</span>':''}
-          <button class="badge" style="background:rgba(239,68,68,.18);color:#FCA5A5;border:1px solid rgba(239,68,68,.4)" onclick="openMyWarningsModal()">⚠️ Предупр.: ${u.warningCount||0}/3</button>
-          <span class="badge" style="background:rgba(250,204,21,.15);color:#FACC15" onclick="openAvatarAndStreakModal()">⚡ ${u.streakDays} дн. (${pct}%)</span>
+          <span class="badge b-gold">${ic('coin',12,'#FBBF24')} ${u.coins}</span>
+          ${u.isPremium?`<span class="badge b-prem">${ic('star',12,'#FFD54F')} PREMIUM</span>`:''}
+          <button class="badge" style="background:rgba(239,68,68,.18);color:#FCA5A5;border:1px solid rgba(239,68,68,.4)" onclick="openMyWarningsModal()">${ic('alert',12,'#FCA5A5')} Предупр.: ${u.warningCount||0}/3</button>
+          <span class="badge" style="background:rgba(250,204,21,.15);color:#FACC15" onclick="openAvatarAndStreakModal()">${ic('bolt',12,'#FACC15')} ${u.streakDays} дн. (${pct}%)</span>
         </div>
         <div style="position:relative;flex-shrink:0">
-          <button class="btn btn-ghost btn-sm" id="editDropBtn">Изменить ▾</button>
+          <button class="btn btn-ghost btn-sm" id="editDropBtn">Изменить ${ic('chevD',13)}</button>
         </div>
       </div>
     </div>
 
     <div class="seg-box">
       <div class="seg-thumb" style="width:calc(33.333% - 3px);transform:translateX(${stabIdx*100}%)"></div>
-      <button class="seg-btn ${stab==='bgs'?'active':''}" onclick="S.settingsTab='bgs';render()">🖼️ Фоны (${ownedBgs.length})</button>
-      <button class="seg-btn ${stab==='appearance'?'active':''}" onclick="S.settingsTab='appearance';render()">✨ Оформление</button>
-      <button class="seg-btn ${stab==='shop'?'active':''}" onclick="S.settingsTab='shop';render()">⭐ Магазин</button>
+      <button class="seg-btn ${stab==='bgs'?'active':''}" onclick="S.settingsTab='bgs';render()">${ic('image',14)}<span>Фоны (${ownedBgs.length})</span></button>
+      <button class="seg-btn ${stab==='appearance'?'active':''}" onclick="S.settingsTab='appearance';render()">${ic('sparkles',14)}<span>Оформление</span></button>
+      <button class="seg-btn ${stab==='shop'?'active':''}" onclick="S.settingsTab='shop';render()">${ic('star',14)}<span>Магазин</span></button>
     </div>
 
     ${stab==='bgs' ? `
       <div class="col">
-        ${u.activeBgId?`<button class="btn btn-ghost btn-sm" onclick="openCropEditorModal()">✂️ Настроить кадрирование активного фона (4 зоны)</button>`:''}
+        ${u.activeBgId?`<button class="btn btn-ghost btn-sm" onclick="openCropEditorModal()">${ic('crop',14,'#22D3EE')}<span>Настроить кадрирование активного фона (4 зоны)</span></button>`:''}
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
           <div class="gcard col" style="text-align:center;cursor:pointer;border-color:${u.activeBgId===0?'var(--cyan)':'var(--border)'}" onclick="equipBg(0)">
             <div style="height:82px;border-radius:12px;background:var(--navy);display:flex;align-items:center;justify-content:center">Без фона</div>
@@ -13477,7 +14035,7 @@ function renderSettingsScreen(container){
             <div class="gcard col" style="padding:8px;cursor:pointer;border-color:${u.activeBgId===b.id?'var(--cyan)':'var(--border)'}" onclick="equipBg(${b.id})">
               <img src="${blobUrl(b.url)}" style="width:100%;height:82px;object-fit:cover;border-radius:11px"/>
               <div style="font-weight:700;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(b.title)}</div>
-              <div class="muted">${u.activeBgId===b.id?'✓ Активен':'Нажать чтобы надеть'}</div>
+              <div class="muted">${u.activeBgId===b.id?'Активен':'Нажать чтобы надеть'}</div>
             </div>
           `).join('')}
         </div>
@@ -13485,70 +14043,70 @@ function renderSettingsScreen(container){
     ` : (stab==='appearance' ? `
       <div class="col" style="gap:10px">
         <div class="gcard col" style="gap:8px">
-          <b>🎨 Тема приложения</b>
+          <b class="row" style="gap:6px">${ic('palette',15,'#22D3EE')}<span>Тема приложения</span></b>
           <div class="seg-box">
             <div class="seg-thumb" style="width:calc(50% - 4px);transform:translateX(${S.localTheme==='light'?'100%':'0%'})"></div>
-            <button class="seg-btn ${S.localTheme==='dark'?'active':''}" onclick="S.localTheme='dark';localStorage.setItem('gdz_local_theme','dark');render()">🌙 Тёмная</button>
-            <button class="seg-btn ${S.localTheme==='light'?'active':''}" onclick="S.localTheme='light';localStorage.setItem('gdz_local_theme','light');render()">☀️ Светлая</button>
+            <button class="seg-btn ${S.localTheme==='dark'?'active':''}" onclick="S.localTheme='dark';localStorage.setItem('gdz_local_theme','dark');render()">${ic('moon',14)}<span>Тёмная</span></button>
+            <button class="seg-btn ${S.localTheme==='light'?'active':''}" onclick="S.localTheme='light';localStorage.setItem('gdz_local_theme','light');render()">${ic('sun',14)}<span>Светлая</span></button>
           </div>
         </div>
-        <label class="gcard between" style="cursor:pointer"><div class="col" style="gap:2px;flex:1"><b>🧠 Расширенное ИИ</b><div class="muted">Python-чертежи, Geo-Атлас и морфемный/синтаксический разбор</div></div>${renderToggleHtml(`onchange="S.localEnhancedAi=this.checked;localStorage.setItem('gdz_enhanced_ai',this.checked?'1':'0')"`, S.localEnhancedAi)}</label>
-        <label class="gcard between" style="cursor:pointer"><div class="col" style="gap:2px;flex:1"><b>🧊 Жидкое стекло</b><div class="muted">${st.forceDisableGlassMiniApp?'Принудительно отключено админом для Mini App':'Полупрозрачное размытие панелей'}</div></div>${renderToggleHtml(`onchange="S.localGlassOn=this.checked;localStorage.setItem('gdz_local_glass',this.checked?'1':'0');applyThemeAndGlass()"`, S.localGlassOn&&!st.forceDisableGlassMiniApp, st.forceDisableGlassMiniApp)}</label>
-        <label class="gcard between" style="cursor:pointer;border-color:${S.localFloatingControls&&!st.forceDisableFloatingMiniApp?'rgba(34,211,238,.55)':'var(--border)'}"><div class="col" style="gap:2px;flex:1"><b>🌀 Плавающие тумблеры и слайдеры</b><div class="muted" style="color:${st.forceDisableFloatingMiniApp?'#FCA5A5':'#FBBF24'}">${st.forceDisableFloatingMiniApp?'⛔ Принудительно отключено админом для Mini App':'Зажмите и перетащите тумблер или слайдер — переключение происходит после отпускания'}</div></div>${renderToggleHtml(`onchange="S.localFloatingControls=this.checked;localStorage.setItem('gdz_local_floating',this.checked?'1':'0');applyThemeAndGlass();render()"`, S.localFloatingControls&&!st.forceDisableFloatingMiniApp, st.forceDisableFloatingMiniApp)}</label>
-        ${seasons.length?`<div class="muted">Сезонные эффекты:</div>` + seasons.map(([k,lbl])=>`<label class="gcard between" style="cursor:pointer"><b>${lbl}</b>${renderToggleHtml(`onchange="S.localSeasons['${k}']=this.checked;localStorage.setItem('gdz_local_seasons',JSON.stringify(S.localSeasons));startSeasonalRenderer()"`, S.localSeasons[k]!==false)}</label>`).join(''):''}
+        <label class="gcard between" style="cursor:pointer"><div class="col" style="gap:2px;flex:1"><b class="row" style="gap:6px">${ic('brain',15,'#22D3EE')}<span>Расширенное ИИ</span></b><div class="muted">Python-чертежи, Geo-Атлас и морфемный/синтаксический разбор</div></div>${renderToggleHtml(`onchange="S.localEnhancedAi=this.checked;localStorage.setItem('gdz_enhanced_ai',this.checked?'1':'0')"`, S.localEnhancedAi)}</label>
+        <label class="gcard between" style="cursor:pointer"><div class="col" style="gap:2px;flex:1"><b class="row" style="gap:6px">${ic('ice',15,'#38BDF8')}<span>Жидкое стекло</span></b><div class="muted">${st.forceDisableGlassMiniApp?'Принудительно отключено админом для Mini App':'Полупрозрачное размытие панелей'}</div></div>${renderToggleHtml(`onchange="S.localGlassOn=this.checked;localStorage.setItem('gdz_local_glass',this.checked?'1':'0');applyThemeAndGlass()"`, S.localGlassOn&&!st.forceDisableGlassMiniApp, st.forceDisableGlassMiniApp)}</label>
+        <label class="gcard between" style="cursor:pointer;border-color:${S.localFloatingControls&&!st.forceDisableFloatingMiniApp?'rgba(34,211,238,.55)':'var(--border)'}"><div class="col" style="gap:2px;flex:1"><b class="row" style="gap:6px">${ic('sliders',15,'#22D3EE')}<span>Плавающие тумблеры и слайдеры</span></b><div class="muted" style="color:${st.forceDisableFloatingMiniApp?'#FCA5A5':'#FBBF24'}">${st.forceDisableFloatingMiniApp?'Принудительно отключено админом для Mini App':'Зажмите и перетащите тумблер или слайдер — переключение происходит после отпускания'}</div></div>${renderToggleHtml(`onchange="S.localFloatingControls=this.checked;localStorage.setItem('gdz_local_floating',this.checked?'1':'0');applyThemeAndGlass();render()"`, S.localFloatingControls&&!st.forceDisableFloatingMiniApp, st.forceDisableFloatingMiniApp)}</label>
+        ${seasons.length?`<div class="muted">Сезонные эффекты:</div>` + seasons.map(([k,lbl])=>`<label class="gcard between" style="cursor:pointer"><b class="row" style="gap:7px">${lbl}</b>${renderToggleHtml(`onchange="S.localSeasons['${k}']=this.checked;localStorage.setItem('gdz_local_seasons',JSON.stringify(S.localSeasons));startSeasonalRenderer()"`, S.localSeasons[k]!==false)}</label>`).join(''):''}
       </div>
     ` : `
       <div class="col" style="gap:12px">
         ${u.isPremium?`<div class="gcard between" style="border-color:rgba(255,193,7,.5)">
-          <div><b>🎁 Ежедневный бонус Premium</b><div class="muted">Забирайте +3 монеты каждый день!</div></div>
-          <button class="btn btn-gold btn-sm" id="dailyClaimBtn" onclick="claimDailyCoins(this)">+3 🪙</button>
+          <div><b class="row" style="gap:6px">${ic('gift',15,'#FBBF24')}<span>Ежедневный бонус Premium</span></b><div class="muted">Забирайте +3 монеты каждый день!</div></div>
+          <button class="btn btn-gold btn-sm" id="dailyClaimBtn" onclick="claimDailyCoins(this)">+3 ${ic('coin',12,'#110D00')}</button>
         </div>`:''}
 
         <div class="gcard pressable between" style="cursor:pointer;border-color:rgba(255,193,7,.5)" onclick="openShopPremiumWindow()">
           <div class="row" style="gap:10px;flex:1;min-width:0">
-            <div style="width:42px;height:42px;border-radius:14px;background:rgba(255,193,7,.18);display:flex;align-items:center;justify-content:center;font-size:20px;flex-shrink:0">⭐</div>
+            <div style="flex-shrink:0">${heroArt('premium')}</div>
             <div style="min-width:0">
               <div class="row" style="gap:6px"><b>GDZgo Premium</b>${disc>0?`<span class="badge b-gold">-${disc}%</span>`:''}<button type="button" class="icon-circle" style="width:24px;height:24px;font-size:12px;font-weight:900;background:rgba(148,163,184,.24);border-color:rgba(148,163,184,.45);color:#E2E8F0;flex-shrink:0" title="Что даёт Premium" onclick="event.stopPropagation();openPremiumHelpModal()">?</button></div>
-              <div class="muted">${u.isPremium?'Подписка активна • продлить':'Открывает все материалы и бонус +3 🪙'}</div>
+              <div class="muted">${u.isPremium?'Подписка активна • продлить':'Открывает все материалы и бонус +3 монеты'}</div>
             </div>
           </div>
-          <span style="color:var(--gold);font-weight:800">→</span>
+          ${ic('arrowR',16,'var(--gold)')}
         </div>
 
         <div class="gcard pressable between" style="cursor:pointer;border-color:rgba(34,211,238,.45)" onclick="openShopCoinsWindow()">
           <div class="row" style="gap:10px;flex:1;min-width:0">
-            <div style="width:42px;height:42px;border-radius:14px;background:rgba(34,211,238,.16);display:flex;align-items:center;justify-content:center;font-size:20px;flex-shrink:0">🪙</div>
+            <div style="flex-shrink:0">${heroArt('coins')}</div>
             <div style="min-width:0">
               <b>Пополнение монет</b>
-              <div class="muted">Баланс: ${u.coins} 🪙 • Telegram Stars и GRAM</div>
+              <div class="muted row" style="gap:4px"><span>Баланс: ${u.coins}</span>${ic('coin',12,'#FBBF24')}<span>• Telegram Stars и GRAM</span></div>
             </div>
           </div>
-          <span style="color:var(--cyan);font-weight:800">→</span>
+          ${ic('arrowR',16,'var(--cyan)')}
         </div>
 
         <div class="gcard pressable between" style="cursor:pointer;border-color:rgba(167,139,250,.45)" onclick="openShopBackgroundsWindow()">
           <div class="row" style="gap:10px;flex:1;min-width:0">
-            <div style="width:42px;height:42px;border-radius:14px;background:rgba(167,139,250,.18);display:flex;align-items:center;justify-content:center;font-size:20px;flex-shrink:0">🎨</div>
+            <div style="flex-shrink:0">${heroArt('themes')}</div>
             <div style="min-width:0">
               <b>Магазин фонов</b>
               <div class="muted">Всего: ${storeBgs.length} • Куплено: ${ownedBgs.length}</div>
             </div>
           </div>
-          <span style="color:var(--violet);font-weight:800">→</span>
+          ${ic('arrowR',16,'var(--violet)')}
         </div>
 
         ${S.referrals?`<div class="gcard col" style="gap:10px;border-color:rgba(34,211,238,.35)">
           <div class="between">
-            <div class="h2">🤝 Реферальная программа</div>
+            <div class="h2 row" style="gap:6px">${ic('users',16,'#22D3EE')}<span>Реферальная программа</span></div>
             <button class="icon-circle" style="width:32px;height:32px;font-weight:900" title="Как работает реферальная программа" onclick="openReferralHelpModal()">?</button>
           </div>
           <div class="muted">Ваш 7-значный реферальный код:</div>
           <div class="digit-boxes">${String(refCode).padEnd(7,'0').slice(0,7).split('').map(d=>`<div class="digit-box">${esc(d)}</div>`).join('')}</div>
           <div class="row">
-            <button class="btn btn-ghost btn-sm" style="flex:1" onclick="navigator.clipboard?.writeText('${esc(refCode)}');toast('Код скопирован ✅')">📋 Скопировать код</button>
-            <button class="btn btn-cyan btn-sm" style="flex:1" onclick="openMyReferralsModal()">👥 Мои рефералы (${S.referrals.referrals.length})</button>
+            <button class="btn btn-ghost btn-sm" style="flex:1" onclick="navigator.clipboard?.writeText('${esc(refCode)}');toast('Код скопирован')">${ic('copy',14)}<span>Скопировать код</span></button>
+            <button class="btn btn-cyan btn-sm" style="flex:1" onclick="openMyReferralsModal()">${ic('users',14,'#04101B')}<span>Мои рефералы (${S.referrals.referrals.length})</span></button>
           </div>
-          <div class="muted">Заработано: <b>${S.referrals.totalAllTimeEarned||0} 🪙</b> • В день: <b>+${S.referrals.totalDailyCoins||0} 🪙</b></div>
+          <div class="muted row" style="gap:4px"><span>Заработано: <b>${S.referrals.totalAllTimeEarned||0}</b></span>${ic('coin',12,'#FBBF24')}<span>• В день: <b>+${S.referrals.totalDailyCoins||0}</b></span>${ic('coin',12,'#FBBF24')}</div>
           ${!S.referrals.referredByLogin?`<div class="row"><input id="refCodeInp" class="inp" maxlength="7" inputmode="numeric" placeholder="Введите 7-значный код друга"/><button class="btn btn-cyan btn-sm" onclick="applyRefCode()">OK</button></div>`:`<div class="muted">Вы приглашены пользователем: <b>@${esc(S.referrals.referredByLogin)}</b></div>`}
         </div>`:''}
       </div>
@@ -13560,7 +14118,7 @@ function renderSettingsScreen(container){
 
 function openReferralHelpModal(){
   openModal(`<div class="modal-dialog">
-    <div class="modal-hdr"><b>🤝 Как работает реферальная система</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+    <div class="modal-hdr"><b class="row" style="gap:6px">${ic('users',15,'#22D3EE')}<span>Как работает реферальная система</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col" style="gap:10px;line-height:1.45">
       <div class="gcard col" style="gap:5px">
         <b>1. Ваш уникальный 7-значный код</b>
@@ -13572,7 +14130,7 @@ function openReferralHelpModal(){
       </div>
       <div class="gcard col" style="gap:5px">
         <b>3. Ежедневный доход с активности друзей</b>
-        <div class="muted">Через 5 дней после приглашения активный друг приносит вам монеты каждый день:<br/>• Серия 3+ дня → <b>+1 🪙/день</b><br/>• Серия 10+ дней → <b>+2 🪙/день</b><br/>• Серия 30+ дней → <b>+3 🪙/день</b></div>
+        <div class="muted">Через 5 дней после приглашения активный друг приносит вам монеты каждый день:<br/>• Серия 3+ дня → <b>+1 монета/день</b><br/>• Серия 10+ дней → <b>+2 монеты/день</b><br/>• Серия 30+ дней → <b>+3 монеты/день</b></div>
       </div>
       <div class="gcard col" style="gap:5px">
         <b>4. Кешбэк 20% с пополнений</b>
@@ -13584,11 +14142,11 @@ function openReferralHelpModal(){
 
 function openPremiumHelpModal(){
   openModal(`<div class="modal-dialog">
-    <div class="modal-hdr"><b>👑 Что даёт GDZgo Premium</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+    <div class="modal-hdr"><b class="row" style="gap:6px">${ic('crown',15,'#FFD54F')}<span>Что даёт GDZgo Premium</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col" style="gap:10px;line-height:1.45">
       <div class="gcard col" style="gap:5px;border-color:rgba(255,193,7,.4)">
         <b style="color:var(--gold)">1. Доступ к ответам с пометкой Premium</b>
-        <div class="muted">Все закрытые материалы, решения и ответы с пометкой ⭐ Premium открываются сразу без траты монет.</div>
+        <div class="muted">Все закрытые материалы, решения и ответы с пометкой Premium открываются сразу без траты монет.</div>
       </div>
       <div class="gcard col" style="gap:5px;border-color:rgba(255,193,7,.4)">
         <b style="color:var(--gold)">2. Возможность делать цветной ник</b>
@@ -13610,14 +14168,14 @@ function openMyReferralsModal(){
   const refs = (S.referrals && S.referrals.referrals) || [];
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
-    <div class="modal-hdr"><b>👥 Мои рефералы (${refs.length})</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+    <div class="modal-hdr"><b class="row" style="gap:6px">${ic('users',15,'#22D3EE')}<span>Мои рефералы (${refs.length})</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col">
-      <div class="gcard between"><span>Ежедневный доход:</span><b style="color:var(--gold)">+${S.referrals?.totalDailyCoins||0} 🪙/день</b></div>
+      <div class="gcard between"><span>Ежедневный доход:</span><b class="row" style="color:var(--gold);gap:4px">+${S.referrals?.totalDailyCoins||0} ${ic('coin',12,'#FBBF24')}/день</b></div>
       ${refs.length ? refs.map(rf=>`<div class="gcard between" style="cursor:pointer" onclick="openUserProfileModal(${rf.id})">
         <div class="row">${renderAvatarHtml(rf,38,false,true)}<div><b>${esc(rf.fullName)}</b><div class="muted">@${esc(rf.login)} • ${esc(rf.referredAt)}</div></div></div>
         <div class="col" style="align-items:flex-end;gap:2px">
-          <span class="badge b-gold">+${rf.dailyCoinsRate} 🪙/д</span>
-          <span class="muted" style="font-size:10.5px">${rf.fourDayPremGranted?'⭐ +4д получено':'До +4д Prem'}</span>
+          <span class="badge b-gold">+${rf.dailyCoinsRate} ${ic('coin',11,'#FBBF24')}/д</span>
+          <span class="muted" style="font-size:10.5px">${rf.fourDayPremGranted?'+4д получено':'До +4д Prem'}</span>
         </div>
       </div>`).join('') : '<div class="muted" style="text-align:center;padding:24px">Вы ещё никого не пригласили</div>'}
     </div>
@@ -13642,7 +14200,7 @@ async function buyPremCoins(days){
   try{ await api('/api/shop/buy-premium-coins', { method:'POST', body:JSON.stringify({ days }) }); toast('Premium активирован!','gold'); closeModal(true); await bootstrapApp(); }catch(e){ toast(e.message,'err'); }
 }
 async function equipBg(bgId){
-  try{ await api('/api/shop/equip-bg', { method:'POST', body:JSON.stringify({ bgId }) }); S.user.activeBgId = bgId; toast('Фон обновлён ✅'); render(); }catch(e){ toast(e.message,'err'); }
+  try{ await api('/api/shop/equip-bg', { method:'POST', body:JSON.stringify({ bgId }) }); S.user.activeBgId = bgId; toast('Фон обновлён'); render(); }catch(e){ toast(e.message,'err'); }
 }
 async function buyBgCoins(bgId){
   try{ await api(`/api/shop/backgrounds/${bgId}/buy-coins`, { method:'POST' }); toast('Фон куплен и надет!','gold'); await loadSettingsData(); await bootstrapApp(); }catch(e){ toast(e.message,'err'); }
@@ -13653,7 +14211,7 @@ async function buyViaStars(itemKind, coinsAmount=100, targetBgId=0){
     const ord = r.order;
     if (tgApp && ord.invoiceLink && typeof tgApp.openInvoice === 'function'){
       tgApp.openInvoice(ord.invoiceLink, async status => {
-        if (status === 'paid') { toast('Оплата Stars прошла успешно ⭐','gold'); await bootstrapApp(); }
+        if (status === 'paid') { toast('Оплата Stars прошла успешно','gold'); await bootstrapApp(); }
         else if (status === 'cancelled') toast('Оплата отменена');
         else toast('Статус оплаты: ' + status);
       });
@@ -13667,7 +14225,7 @@ async function buyViaStars(itemKind, coinsAmount=100, targetBgId=0){
   }catch(e){ toast(e.message,'err'); }
 }
 async function applyRefCode(){
-  try{ await api('/api/referrals/apply', { method:'POST', body:JSON.stringify({ code:document.getElementById('refCodeInp').value.trim() }) }); toast('Реферальный код применён ✅'); await loadSettingsData(); render(); }catch(e){ toast(e.message,'err'); }
+  try{ await api('/api/referrals/apply', { method:'POST', body:JSON.stringify({ code:document.getElementById('refCodeInp').value.trim() }) }); toast('Реферальный код применён'); await loadSettingsData(); render(); }catch(e){ toast(e.message,'err'); }
 }
 
 function openEditNameModal(){
@@ -13680,7 +14238,7 @@ function openEditNameModal(){
     const bio = document.getElementById('enBio')?.value ?? u.bio;
     openModal(`<div class="modal-sheet">
       <div class="sheet-handle"></div>
-      <div class="modal-hdr"><b>✏️ Имя, фамилия и цвет ника</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+      <div class="modal-hdr"><b class="row" style="gap:6px">${ic('edit',15,'#22D3EE')}<span>Имя, фамилия и цвет ника</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
       <div class="modal-body col">
         <div class="gcard" style="text-align:center;font-size:18px" id="enPreview">${renderNickHtml((fn+' '+ln).trim()||u.login, c1, c2)}</div>
         <div class="row"><input id="enFirst" class="inp" placeholder="Имя" value="${esc(fn)}"/><input id="enLast" class="inp" placeholder="Фамилия" value="${esc(ln)}"/></div>
@@ -13703,7 +14261,7 @@ function openEditNameModal(){
           bio: document.getElementById('enBio').value,
           nickColor1: c1, nickColor2: c2,
         }) });
-        S.user = r.user; closeModal(); toast('Профиль обновлён ✅'); render();
+        S.user = r.user; closeModal(); toast('Профиль обновлён'); render();
       }catch(e){ toast(e.message,'err'); }
     };
   };
@@ -13716,10 +14274,10 @@ function openAvatarAndStreakModal(){
   const ms = [3, 10, 20, 30, 67];
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
-    <div class="modal-hdr"><b>🖼️ Фото профиля и молния</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+    <div class="modal-hdr"><b class="row" style="gap:6px">${ic('image',15,'#A78BFA')}<span>Фото профиля и молния</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col" style="align-items:center;text-align:center;gap:12px">
       ${renderAvatarHtml(u, 94, false, true)}
-      <div class="h2">Серия: ⚡ ${u.streakDays} дн.</div>
+      <div class="h2 row" style="gap:6px;justify-content:center">${ic('bolt',18,'#FACC15')}<span>Серия: ${u.streakDays} дн.</span></div>
       <div class="gcard col" style="width:100%;gap:6px">
         <div class="between"><span class="muted">Сегодняшний таймер (180 сек)</span><b>${Math.min(180,u.todayActiveSec||0)} / 180с</b></div>
         <div style="height:8px;border-radius:4px;background:var(--navy);overflow:hidden"><div style="height:100%;width:${pct}%;background:linear-gradient(90deg,#FACC15,#22D3EE)"></div></div>
@@ -13727,20 +14285,20 @@ function openAvatarAndStreakModal(){
         <div class="wrap" style="justify-content:center">
           ${ms.map(d=>{
             const unlocked = (u.streakDays||0) >= d;
-            return `<button class="chip ${unlocked?'prem-active':''}" onclick="${unlocked?`showStreakMilestoneOverlay(${d})`:`toast('Откройте серию ${d} дней')`}">${unlocked?'⚡':'🔒'} ${d} дн.</button>`;
+            return `<button class="chip ${unlocked?'prem-active':''}" onclick="${unlocked?`showStreakMilestoneOverlay(${d})`:`toast('Откройте серию ${d} дней')`}">${unlocked?ic('bolt',12,'#FACC15'):ic('lock',12)}<span>${d} дн.</span></button>`;
           }).join('')}
         </div>
       </div>
-      <label class="btn btn-cyan" style="width:100%">📷 Загрузить новое фото профиля<input type="file" accept="image/*" hidden id="avFileInp"/></label>
+      <div class="btn btn-cyan ios-file-btn" style="width:100%">${ic('camera',16,'#04101B')}<span>Загрузить новое фото профиля</span><input type="file" accept="image/*" id="avFileInp" class="ios-file-inp"/></div>
       ${u.hasAvatar?`<button class="btn btn-danger" style="width:100%" onclick="api('/api/profile',{method:'POST',body:JSON.stringify({avatarBase64:''})}).then(r=>{S.user=r.user;closeModal();render();})">Удалить фото</button>`:''}
     </div>
   </div>`);
-  document.getElementById('avFileInp').onchange = async e=>{
-    const f = e.target.files[0]; if(!f) return;
+  bindIosFileInput('avFileInp', async files => {
+    const f = files[0]; if(!f) return;
     const b64 = await fileToBase64(f);
     const r = await api('/api/profile', { method:'POST', body:JSON.stringify({ avatarBase64: b64 }) });
-    S.user = r.user; closeModal(); toast('Аватар обновлён ✅'); render();
-  };
+    S.user = r.user; closeModal(); toast('Аватар обновлён'); render();
+  });
 }
 
 function openCropEditorModal(){
@@ -13755,7 +14313,7 @@ function openCropEditorModal(){
     const c = crops[activeSlot] || { cx:0.5, cy:0.5, z:1 };
     openModal(`<div class="modal-sheet">
       <div class="sheet-handle"></div>
-      <div class="modal-hdr"><b>🎨 Кадрирование фона</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+      <div class="modal-hdr"><b class="row" style="gap:6px">${ic('palette',15,'#00E676')}<span>Кадрирование фона</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
       <div class="modal-body col">
         <div class="wrap">${BG_SLOTS.map(s=>`<button class="chip ${activeSlot===s.key?'active':''}" onclick="window._cropSlot('${s.key}')">${s.title}</button>`).join('')}</div>
         <div class="muted">${sl.desc} (тащите пальцем и меняйте масштаб)</div>
@@ -13798,7 +14356,7 @@ function openCropEditorModal(){
     stage.addEventListener('pointercancel', endDrag);
     document.getElementById('cropSaveBtn').onclick = async ()=>{
       await api('/api/shop/bg-crops', { method:'POST', body:JSON.stringify({ crops }) });
-      S.user.bgCrops = crops; closeModal(); toast('Кадрирование сохранено ✅'); render();
+      S.user.bgCrops = crops; closeModal(); toast('Кадрирование сохранено'); render();
     };
   };
   draw();
@@ -13807,25 +14365,25 @@ function openCropEditorModal(){
 function openAppearanceModal(){
   const st = S.settings || {};
   const seasons = [
-    ['snow','❄️ Новогодний снег', st.snowEnabled],
-    ['halloween','🎃 Хеллоуин', st.halloweenEnabled],
-    ['summer','🌊 Лето', st.summerEnabled],
-    ['spring','🌱 Весна', st.springEnabled],
-    ['autumn','🍂 Осень', st.autumnEnabled],
+    ['snow', `${ic('snow',15,'#7DD3FC')}<span>Новогодний снег</span>`, st.snowEnabled],
+    ['halloween', `${ic('pumpkin',15,'#FB923C')}<span>Хеллоуин</span>`, st.halloweenEnabled],
+    ['summer', `${ic('wave',15,'#38BDF8')}<span>Лето</span>`, st.summerEnabled],
+    ['spring', `${ic('flower',15,'#F472B6')}<span>Весна</span>`, st.springEnabled],
+    ['autumn', `${ic('leaf',15,'#F59E0B')}<span>Осень</span>`, st.autumnEnabled],
   ].filter(x=>x[2]);
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
-    <div class="modal-hdr"><b>✨ Оформление и ИИ</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+    <div class="modal-hdr"><b class="row" style="gap:6px">${ic('sparkles',15,'#FBBF24')}<span>Оформление и ИИ</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col">
       <div class="seg-box">
         <div class="seg-thumb" style="width:calc(50% - 4px);transform:translateX(${S.localTheme==='light'?'100%':'0%'})"></div>
-        <button class="seg-btn ${S.localTheme==='dark'?'active':''}" onclick="S.localTheme='dark';localStorage.setItem('gdz_local_theme','dark');applyThemeAndGlass();openAppearanceModal()">🌙 Тёмная</button>
-        <button class="seg-btn ${S.localTheme==='light'?'active':''}" onclick="S.localTheme='light';localStorage.setItem('gdz_local_theme','light');applyThemeAndGlass();openAppearanceModal()">☀️ Светлая</button>
+        <button class="seg-btn ${S.localTheme==='dark'?'active':''}" onclick="S.localTheme='dark';localStorage.setItem('gdz_local_theme','dark');applyThemeAndGlass();openAppearanceModal()">${ic('moon',14)}<span>Тёмная</span></button>
+        <button class="seg-btn ${S.localTheme==='light'?'active':''}" onclick="S.localTheme='light';localStorage.setItem('gdz_local_theme','light');applyThemeAndGlass();openAppearanceModal()">${ic('sun',14)}<span>Светлая</span></button>
       </div>
-      <label class="gcard between" style="cursor:pointer"><div class="col" style="gap:2px;flex:1"><b>🧠 Расширенное ИИ</b><div class="muted">Python-чертежи, Geo-Атлас и морфемный/синтаксический разбор</div></div>${renderToggleHtml(`onchange="S.localEnhancedAi=this.checked;localStorage.setItem('gdz_enhanced_ai',this.checked?'1':'0')"`, S.localEnhancedAi)}</label>
-      <label class="gcard between" style="cursor:pointer"><div class="col" style="gap:2px;flex:1"><b>🧊 Жидкое стекло</b><div class="muted">${st.forceDisableGlassMiniApp?'Принудительно отключено админом для Mini App':'Полупрозрачное размытие панелей'}</div></div>${renderToggleHtml(`onchange="S.localGlassOn=this.checked;localStorage.setItem('gdz_local_glass',this.checked?'1':'0');applyThemeAndGlass()"`, S.localGlassOn&&!st.forceDisableGlassMiniApp, st.forceDisableGlassMiniApp)}</label>
-      <label class="gcard between" style="cursor:pointer;border-color:${S.localFloatingControls&&!st.forceDisableFloatingMiniApp?'rgba(34,211,238,.55)':'var(--border)'}"><div class="col" style="gap:2px;flex:1"><b>🌀 Плавающие тумблеры и слайдеры</b><div class="muted" style="color:${st.forceDisableFloatingMiniApp?'#FCA5A5':'#FBBF24'}">${st.forceDisableFloatingMiniApp?'⛔ Принудительно отключено админом для Mini App':'⚠️ Может больше нагружать бот — интерфейс может начать тормозить (можно двигать и крутить)'}</div></div>${renderToggleHtml(`onchange="S.localFloatingControls=this.checked;localStorage.setItem('gdz_local_floating',this.checked?'1':'0');applyThemeAndGlass();openAppearanceModal()"`, S.localFloatingControls&&!st.forceDisableFloatingMiniApp, st.forceDisableFloatingMiniApp)}</label>
-      ${seasons.length?`<div class="muted">Сезонные эффекты:</div>` + seasons.map(([k,lbl])=>`<label class="gcard between" style="cursor:pointer"><b>${lbl}</b>${renderToggleHtml(`onchange="S.localSeasons['${k}']=this.checked;localStorage.setItem('gdz_local_seasons',JSON.stringify(S.localSeasons));startSeasonalRenderer()"`, S.localSeasons[k]!==false)}</label>`).join(''):''}
+      <label class="gcard between" style="cursor:pointer"><div class="col" style="gap:2px;flex:1"><b class="row" style="gap:6px">${ic('brain',15,'#22D3EE')}<span>Расширенное ИИ</span></b><div class="muted">Python-чертежи, Geo-Атлас и морфемный/синтаксический разбор</div></div>${renderToggleHtml(`onchange="S.localEnhancedAi=this.checked;localStorage.setItem('gdz_enhanced_ai',this.checked?'1':'0')"`, S.localEnhancedAi)}</label>
+      <label class="gcard between" style="cursor:pointer"><div class="col" style="gap:2px;flex:1"><b class="row" style="gap:6px">${ic('ice',15,'#38BDF8')}<span>Жидкое стекло</span></b><div class="muted">${st.forceDisableGlassMiniApp?'Принудительно отключено админом для Mini App':'Полупрозрачное размытие панелей'}</div></div>${renderToggleHtml(`onchange="S.localGlassOn=this.checked;localStorage.setItem('gdz_local_glass',this.checked?'1':'0');applyThemeAndGlass()"`, S.localGlassOn&&!st.forceDisableGlassMiniApp, st.forceDisableGlassMiniApp)}</label>
+      <label class="gcard between" style="cursor:pointer;border-color:${S.localFloatingControls&&!st.forceDisableFloatingMiniApp?'rgba(34,211,238,.55)':'var(--border)'}"><div class="col" style="gap:2px;flex:1"><b class="row" style="gap:6px">${ic('sliders',15,'#22D3EE')}<span>Плавающие тумблеры и слайдеры</span></b><div class="muted" style="color:${st.forceDisableFloatingMiniApp?'#FCA5A5':'#FBBF24'}">${st.forceDisableFloatingMiniApp?'Принудительно отключено админом для Mini App':'Может больше нагружать бот — интерфейс может начать тормозить (можно двигать и крутить)'}</div></div>${renderToggleHtml(`onchange="S.localFloatingControls=this.checked;localStorage.setItem('gdz_local_floating',this.checked?'1':'0');applyThemeAndGlass();openAppearanceModal()"`, S.localFloatingControls&&!st.forceDisableFloatingMiniApp, st.forceDisableFloatingMiniApp)}</label>
+      ${seasons.length?`<div class="muted">Сезонные эффекты:</div>` + seasons.map(([k,lbl])=>`<label class="gcard between" style="cursor:pointer"><b class="row" style="gap:7px">${lbl}</b>${renderToggleHtml(`onchange="S.localSeasons['${k}']=this.checked;localStorage.setItem('gdz_local_seasons',JSON.stringify(S.localSeasons));startSeasonalRenderer()"`, S.localSeasons[k]!==false)}</label>`).join(''):''}
     </div>
   </div>`);
 }
@@ -13837,31 +14395,31 @@ function openAccountModal(){
     const u = S.user;
     openModal(`<div class="modal-sheet">
       <div class="sheet-handle"></div>
-      <div class="modal-hdr"><b>👤 Аккаунт</b><button class="btn btn-ghost btn-sm" onclick="_stopTgAuthPoll();closeModal()">✕</button></div>
+      <div class="modal-hdr"><b class="row" style="gap:6px">${ic('user',15,'#38BDF8')}<span>Аккаунт</span></b><button class="btn btn-ghost btn-sm" onclick="_stopTgAuthPoll();closeModal()">${ic('close',14)}</button></div>
       <div class="modal-body col" style="gap:10px">
         <div class="gcard col" style="gap:5px">
           <div>Логин: <b>@${esc(u.login)}</b></div>
           <div>Класс: <b>${esc(u.schoolClass)}</b></div>
-          <div>Telegram: <b>${u.tgUserId ? '✅ Закреплён (ID '+u.tgUserId+')' : 'не закреплён'}</b></div>
+          <div>Telegram: <b>${u.tgUserId ? 'Закреплён (ID '+u.tgUserId+')' : 'не закреплён'}</b></div>
           <div>Код безопасности: <b style="color:var(--cyan);font-family:monospace">${esc(u.securityCode||'—')}</b></div>
         </div>
         ${bindSess ? `
           <div class="gcard col" style="border-color:rgba(34,211,238,.55);gap:8px;text-align:center">
-            <b>🔗 Закрепление аккаунта за Telegram</b>
+            <b class="row" style="justify-content:center;gap:6px">${ic('link',15,'#22D3EE')}<span>Закрепление аккаунта за Telegram</span></b>
             <div class="muted">Откройте бота и подтвердите закрепление (коды на экране):</div>
             <div class="row" style="justify-content:center;gap:8px">
               <div class="gcard" style="flex:1;padding:8px"><div class="muted" style="font-size:10px">КОД 1</div><b style="color:var(--cyan);font-size:18px">${esc(bindSess.code1)}</b></div>
               <div class="gcard" style="flex:1;padding:8px"><div class="muted" style="font-size:10px">КОД 2</div><b style="color:var(--cyan);font-size:18px">${esc(bindSess.code2)}</b></div>
             </div>
-            ${bindSess.botLink ? `<button class="btn btn-cyan btn-sm" onclick="tgApp&&tgApp.openTelegramLink?tgApp.openTelegramLink('${esc(bindSess.botLink)}'):window.open('${esc(bindSess.botLink)}','_blank')">✈️ Открыть Telegram бота</button>` : ''}
-            <div class="muted">⏳ Ожидаем подтверждения в боте...</div>
-            <button class="btn btn-ghost btn-sm" id="bindCancelBtn">✕ Отменить</button>
+            ${bindSess.botLink ? `<button class="btn btn-cyan btn-sm" onclick="tgApp&&tgApp.openTelegramLink?tgApp.openTelegramLink('${esc(bindSess.botLink)}'):window.open('${esc(bindSess.botLink)}','_blank')">${ic('telegram',14,'#04101B')}<span>Открыть Telegram бота</span></button>` : ''}
+            <div class="muted">Ожидаем подтверждения в боте...</div>
+            <button class="btn btn-ghost btn-sm" id="bindCancelBtn">${ic('close',13)}<span>Отменить</span></button>
           </div>
         ` : `
-          <button class="btn btn-cyan" id="bindTgBtn">${u.tgUserId ? '🔄 Перезакрепить аккаунт за другим Telegram' : '🔗 Закрепить аккаунт за Telegram'}</button>
-          ${u.tgUserId ? `<button class="btn btn-ghost" id="unbindTgBtn">🔓 Открепить Telegram</button>` : ''}
+          <button class="btn btn-cyan" id="bindTgBtn">${ic('link',15,'#04101B')}<span>${u.tgUserId ? 'Перезакрепить аккаунт за другим Telegram' : 'Закрепить аккаунт за Telegram'}</span></button>
+          ${u.tgUserId ? `<button class="btn btn-ghost" id="unbindTgBtn">${ic('unlock',15)}<span>Открепить Telegram</span></button>` : ''}
         `}
-        <button class="btn btn-ghost" onclick="_stopTgAuthPoll();openEditNameModal()">✏️ Изменить имя, класс и био</button>
+        <button class="btn btn-ghost" onclick="_stopTgAuthPoll();openEditNameModal()">${ic('edit',15)}<span>Изменить имя, класс и био</span></button>
         <button class="btn btn-danger" onclick="_stopTgAuthPoll();closeModal(true);logoutMiniApp()">Выйти из аккаунта</button>
       </div>
     </div>`);
@@ -13883,7 +14441,7 @@ function openAccountModal(){
             const pr = await api('/api/auth/tg/poll?token='+encodeURIComponent(bindSess.token));
             if (pr.status === 'CONFIRMED' && pr.user){
               _stopTgAuthPoll(); bindSess = null;
-              S.user = pr.user; toast('Аккаунт закреплён за Telegram ✅','gold');
+              S.user = pr.user; toast('Аккаунт закреплён за Telegram','gold');
               renderModal();
             } else if (pr.status === 'CANCELLED' || pr.status === 'EXPIRED' || pr.status === 'REJECTED'){
               _stopTgAuthPoll(); bindSess = null; renderModal(); toast('Закрепление отменено', 'err');
@@ -13908,7 +14466,7 @@ async function toggleChatNotifPref(){
   try{
     const r = await api('/api/profile', { method:'POST', body:JSON.stringify({ notifyChatsTg: nextVal }) });
     S.user = r.user;
-    toast(nextVal ? 'Уведомления чатов в боте включены 🔔' : 'Уведомления чатов в боте отключены 🔕');
+    toast(nextVal ? 'Уведомления чатов в боте включены' : 'Уведомления чатов в боте отключены');
     render();
   }catch(e){ toast(e.message,'err'); }
 }
@@ -13921,10 +14479,10 @@ async function openPrivacyModal(){
   try{ blocked = (await api('/api/chats/blocked')).users || []; }catch(_){}
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
-    <div class="modal-hdr"><b>🔒 Конфиденциальность и пароль</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+    <div class="modal-hdr"><b class="row" style="gap:6px">${ic('lock',15,'#22D3EE')}<span>Конфиденциальность и пароль</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col" style="gap:10px">
       <div class="gcard col" style="gap:8px;border-color:rgba(167,139,250,.4)">
-        <b>🔔 Уведомления</b>
+        <b class="row" style="gap:6px">${ic('bell',15,'#A78BFA')}<span>Уведомления</span></b>
         <label class="between" style="cursor:pointer">
           <div class="col" style="gap:2px;flex:1"><span>Сообщения в чатах (Telegram-бот)</span><div class="muted" style="font-size:11px">Только название чата, без текста</div></div>
           ${renderToggleHtml(`onchange="api('/api/profile',{method:'POST',body:JSON.stringify({notifyChatsTg:this.checked})}).then(r=>{S.user=r.user;toast(this.checked?'Уведомления чатов включены':'Уведомления чатов отключены')})"`, u.notifyChatsTg!==false)}
@@ -13955,18 +14513,18 @@ async function openPrivacyModal(){
           <option value="EVERYONE" ${u.privacyOnline==='EVERYONE'?'selected':''}>Все</option>
           <option value="NOBODY" ${u.privacyOnline==='NOBODY'?'selected':''}>Никто</option>
         </select>
-        <button class="btn btn-cyan btn-sm" onclick="api('/api/profile',{method:'POST',body:JSON.stringify({privacyMessages:document.getElementById('prMsgSel').value,privacyOnline:document.getElementById('prOnlSel').value})}).then(r=>{S.user=r.user;toast('Приватность сохранена ✅');})">Сохранить настройки приватности</button>
+        <button class="btn btn-cyan btn-sm" onclick="api('/api/profile',{method:'POST',body:JSON.stringify({privacyMessages:document.getElementById('prMsgSel').value,privacyOnline:document.getElementById('prOnlSel').value})}).then(r=>{S.user=r.user;toast('Приватность сохранена');})">Сохранить настройки приватности</button>
       </div>
 
       <div class="gcard col" style="gap:7px">
-        <b>🔑 Смена пароля</b>
+        <b class="row" style="gap:6px">${ic('key',15,'#FBBF24')}<span>Смена пароля</span></b>
         <input id="prOldPwd" type="password" class="inp" placeholder="Текущий пароль"/>
         <input id="prNewPwd" type="password" class="inp" placeholder="Новый пароль (от 4 символов)"/>
         <button class="btn btn-ghost btn-sm" onclick="changePasswordSubmit()">Обновить пароль</button>
       </div>
 
       <div class="gcard col" style="gap:7px">
-        <b>🚫 Чёрный список (${blocked.length})</b>
+        <b class="row" style="gap:6px">${ic('ban',15,'#FCA5A5')}<span>Чёрный список (${blocked.length})</span></b>
         ${blocked.length ? blocked.map(b=>`<div class="between" style="padding:4px 0;border-bottom:1px solid var(--border)">
           <div class="row">${renderAvatarHtml(b,32,false,false)}<span>${esc(b.fullName)} (@${esc(b.login)})</span></div>
           <button class="btn btn-emerald btn-sm" onclick="api('/api/chats/block',{method:'POST',body:JSON.stringify({targetUserId:${b.id},block:false})}).then(()=>{toast('Разблокирован');openPrivacyModal();})">Снять</button>
@@ -13981,7 +14539,7 @@ async function changePasswordSubmit(){
   if (!oldPassword || newPassword.length < 4) return toast('Введите старый пароль и новый (от 4 симв.)','err');
   try{
     const r = await api('/api/profile', { method:'POST', body:JSON.stringify({ oldPassword, newPassword }) });
-    S.user = r.user; toast('Пароль успешно изменён ✅');
+    S.user = r.user; toast('Пароль успешно изменён');
     document.getElementById('prOldPwd').value=''; document.getElementById('prNewPwd').value='';
   }catch(e){ toast(e.message,'err'); }
 }
@@ -13997,21 +14555,21 @@ async function openSupportModal(preselectWarnId=null, presetCategory='', presetM
   const aiOpts = (S.aiChats||[]).slice(0,10).map(c=>`Помощь по ИИ-диалогу: ${c.title}`);
 
   const optHtml = [
-    ...(warnOpts.length ? [`<optgroup label="⚠️ Ваши предупреждения">${warnOpts.map(([lbl,wid])=>`<option value="${esc(lbl)}" ${preselectWarnId===wid?'selected':''}>${esc(lbl)}</option>`).join('')}</optgroup>`] : []),
-    `<optgroup label="📋 Стандартные обращения">${stdOpts.map(s=>`<option value="${esc(s)}" ${presetCategory===s?'selected':''}>${esc(s)}</option>`).join('')}</optgroup>`,
-    ...(aiOpts.length ? [`<optgroup label="🤖 Ваши чаты с ИИ">${aiOpts.map(s=>`<option value="${esc(s)}">${esc(s)}</option>`).join('')}</optgroup>`] : []),
+    ...(warnOpts.length ? [`<optgroup label="Ваши предупреждения">${warnOpts.map(([lbl,wid])=>`<option value="${esc(lbl)}" ${preselectWarnId===wid?'selected':''}>${esc(lbl)}</option>`).join('')}</optgroup>`] : []),
+    `<optgroup label="Стандартные обращения">${stdOpts.map(s=>`<option value="${esc(s)}" ${presetCategory===s?'selected':''}>${esc(s)}</option>`).join('')}</optgroup>`,
+    ...(aiOpts.length ? [`<optgroup label="Ваши чаты с ИИ">${aiOpts.map(s=>`<option value="${esc(s)}">${esc(s)}</option>`).join('')}</optgroup>`] : []),
   ].join('');
 
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
-    <div class="modal-hdr"><b>🎧 Техподдержка и обжалования</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+    <div class="modal-hdr"><b class="row" style="gap:6px">${ic('headphones',16,'#22D3EE')}<span>Техподдержка и обжалования</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col" style="gap:10px">
       <div class="muted">Категория обращения:</div>
       <select id="supCat" class="sel">${optHtml}</select>
       <textarea id="supTxt" class="txtarea" rows="4" placeholder="Опишите ситуацию или приложите скриншот...">${esc(presetMessage||'')}</textarea>
-      ${byAiFooter ? `<div class="muted" style="font-size:11px;color:var(--gold)">🤖 Черновик подготовлен ИИ-репетитором. В конец обращения будет добавлена пометка «by AI».</div>` : ''}
+      ${byAiFooter ? `<div class="muted row" style="font-size:11px;color:var(--gold);gap:6px">${ic('robot',13,'#FFD54F')}<span>Черновик подготовлен ИИ-репетитором. В конец обращения будет добавлена пометка «by AI».</span></div>` : ''}
       <div class="row">
-        <label class="btn btn-ghost btn-sm" style="flex:1">📎 Прикрепить фото<input type="file" accept="image/*" hidden id="supFileInp"/></label>
+        <div class="btn btn-ghost btn-sm ios-file-btn" style="flex:1">${ic('paperclip',15)}<span>Прикрепить фото</span><input type="file" accept="image/*" id="supFileInp" class="ios-file-inp"/></div>
         <span id="supFileLbl" class="muted" style="max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Не выбран</span>
       </div>
       <button class="btn btn-cyan" id="supSendBtn">Отправить обращение</button>
@@ -14026,18 +14584,19 @@ async function openSupportModal(preselectWarnId=null, presetCategory='', presetM
       }).join('') : '<div class="muted">Обращений пока нет</div>'}
     </div>
   </div>`);
-  document.getElementById('supFileInp').onchange = async e=>{
-    const f = e.target.files[0]; if(!f) return;
+  bindIosFileInput('supFileInp', async files => {
+    const f = files[0]; if(!f) return;
     attB64 = await fileToBase64(f); attName = f.name;
-    document.getElementById('supFileLbl').textContent = f.name;
-  };
+    const lbl = document.getElementById('supFileLbl');
+    if (lbl) lbl.textContent = f.name;
+  });
   document.getElementById('supSendBtn').onclick = async ()=>{
     let message = document.getElementById('supTxt').value.trim();
     if (!message) return toast('Опишите проблему','err');
     if (byAiFooter && !/by\s+ai$/i.test(message)) message = message + '\n\nby AI';
     try{
       await api('/api/support/tickets', { method:'POST', body:JSON.stringify({ category:document.getElementById('supCat').value, message, mediaBase64:attB64, mediaName:attName }) });
-      toast('Обращение отправлено ✅');
+      toast('Обращение отправлено');
       openSupportModal();
     }catch(e){ toast(e.message,'err'); }
   };
@@ -14056,15 +14615,15 @@ function renderAdminHubScreen(container){
   const u = S.user, p = u.permissions || {};
   if (S.adminSection === 'menu'){
     container.innerHTML = `<div class="screen-scroll screen-anim col" style="gap:10px">
-      <div class="h1">🛡️ Панель управления</div>
+      <div class="h1 row" style="gap:8px">${ic('shield',22,'#22D3EE')}<span>Панель управления</span></div>
       <div class="muted">${u.isAdmin?'Главный администратор • Полный доступ':'Модератор • Активных прав: '+u.activePermsCount}</div>
-      ${(u.isAdmin||p.viewUsersList)?`<div class="gcard pressable between" onclick="openAdminSection('users')"><div><b>👥 Пользователи и модераторы</b><div class="muted">Поиск, аудит по 7 вкладкам, баны, монеты, кастомные права</div></div><span>→</span></div>`:''}
-      ${u.isAdmin?`<div class="gcard pressable between" style="border-color:rgba(239,68,68,.5)" onclick="openAdminSection('lip')"><div><b style="color:#FCA5A5">📡 lip-аккаунты</b><div class="muted">Поиск клонов по общему Wi-Fi и модели устройства</div></div><span>→</span></div>`:''}
-      ${(u.isAdmin||p.viewSecurityCode)?`<div class="gcard pressable between" onclick="openAdminSection('security')"><div><b>🔐 Код безопасности</b><div class="muted">Поиск пользователя по маске 5-значного кода</div></div><span>→</span></div>`:''}
-      ${(u.isAdmin||p.editAllContent||p.deleteAllMaterials)?`<div class="gcard pressable between" onclick="openAdminSection('materials')"><div><b>📚 Материалы и ответы</b><div class="muted">Управление базой публикаций</div></div><span>→</span></div>`:''}
-      ${u.isAdmin?`<div class="gcard pressable between" onclick="openAdminSection('shop')"><div><b>🎨 Магазин фонов</b><div class="muted">Загрузка статичных, GIF и лимитированных фонов</div></div><span>→</span></div>`:''}
-      ${(u.isAdmin||p.answerSupportTickets||p.viewTechSupport)?`<div class="gcard pressable between" onclick="openAdminSection('support')"><div><b>🛟 Техподдержка</b><div class="muted">Жалобы, обжалования и тех. раздел</div></div><span>→</span></div>`:''}
-      <div class="gcard pressable between" onclick="openAdminSection('special')"><div><b>⚡ Спец.действия</b><div class="muted">Тех.режим, ИИ, сезоны, прайс, жидкое стекло, сброс Super-Admin</div></div><span>→</span></div>
+      ${(u.isAdmin||p.viewUsersList)?`<div class="gcard pressable between" onclick="openAdminSection('users')"><div><b class="row" style="gap:6px">${ic('users',16,'#22D3EE')}<span>Пользователи и модераторы</span></b><div class="muted">Поиск, аудит по 7 вкладкам, баны, монеты, кастомные права</div></div>${ic('arrowR',16,'var(--muted)')}</div>`:''}
+      ${u.isAdmin?`<div class="gcard pressable between" style="border-color:rgba(239,68,68,.5)" onclick="openAdminSection('lip')"><div><b class="row" style="color:#FCA5A5;gap:6px">${ic('wifi',16,'#FCA5A5')}<span>lip-аккаунты</span></b><div class="muted">Поиск клонов по общему Wi-Fi и модели устройства</div></div>${ic('arrowR',16,'var(--muted)')}</div>`:''}
+      ${(u.isAdmin||p.viewSecurityCode)?`<div class="gcard pressable between" onclick="openAdminSection('security')"><div><b class="row" style="gap:6px">${ic('lock',16,'#22D3EE')}<span>Код безопасности</span></b><div class="muted">Поиск пользователя по маске 5-значного кода</div></div>${ic('arrowR',16,'var(--muted)')}</div>`:''}
+      ${(u.isAdmin||p.editAllContent||p.deleteAllMaterials)?`<div class="gcard pressable between" onclick="openAdminSection('materials')"><div><b class="row" style="gap:6px">${ic('book',16,'#22D3EE')}<span>Материалы и ответы</span></b><div class="muted">Управление базой публикаций</div></div>${ic('arrowR',16,'var(--muted)')}</div>`:''}
+      ${u.isAdmin?`<div class="gcard pressable between" onclick="openAdminSection('shop')"><div><b class="row" style="gap:6px">${ic('palette',16,'#A78BFA')}<span>Магазин фонов</span></b><div class="muted">Загрузка статичных, GIF и лимитированных фонов</div></div>${ic('arrowR',16,'var(--muted)')}</div>`:''}
+      ${(u.isAdmin||p.answerSupportTickets||p.viewTechSupport)?`<div class="gcard pressable between" onclick="openAdminSection('support')"><div><b class="row" style="gap:6px">${ic('headphones',16,'#38BDF8')}<span>Техподдержка</span></b><div class="muted">Жалобы, обжалования и тех. раздел</div></div>${ic('arrowR',16,'var(--muted)')}</div>`:''}
+      <div class="gcard pressable between" onclick="openAdminSection('special')"><div><b class="row" style="gap:6px">${ic('bolt',16,'#FACC15')}<span>Спец.действия</span></b><div class="muted">Тех.режим, ИИ, сезоны, прайс, жидкое стекло, сброс Super-Admin</div></div>${ic('arrowR',16,'var(--muted)')}</div>
     </div>`;
     return;
   }
@@ -14088,14 +14647,14 @@ async function openAdminSection(sec){
 
 function adminSubHdr(title){
   return `<div class="chat-hdr" style="border-radius:26px 26px 0 0;padding:12px 14px">
-    <button class="btn btn-ghost btn-sm" style="min-width:38px" onclick="S.adminSection='menu';render()">←</button>
-    <div class="h2" style="flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${title}</div>
+    <button class="btn btn-ghost btn-sm" style="min-width:38px" onclick="S.adminSection='menu';render()">${ic('arrowL',15)}</button>
+    <div class="h2 row" style="flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;gap:6px">${title}</div>
   </div>`;
 }
 
 function renderAdminUsersSection(container){
   container.innerHTML = `<div class="admin-subscreen">
-    ${adminSubHdr(`👥 Пользователи (${S.adminUsers.length})`)}
+    ${adminSubHdr(`${ic('users',16,'#22D3EE')}<span>Пользователи (${S.adminUsers.length})</span>`)}
     <div class="screen-scroll col" style="gap:10px;padding-top:12px;padding-bottom:28px">
       <input class="inp" placeholder="Фильтр по имени, @логину или классу..." oninput="filterAdmUsers(this.value)"/>
       <div id="admUsersList" class="col">${S.adminUsers.map(x=>admUserRowHtml(x)).join('')}</div>
@@ -14104,8 +14663,8 @@ function renderAdminUsersSection(container){
 }
 function admUserRowHtml(x){
   return `<div class="gcard pressable between" style="cursor:pointer" onclick="openUserAuditModal(${x.id})">
-    <div class="row" style="flex:1;min-width:0">${renderAvatarHtml(x,42,true,true)}<div style="min-width:0"><div class="row">${renderNickHtml(x.fullName,x.nickColor1,x.nickColor2)} ${renderRoleBadgeHtml(x)} ${x.isBanned?'<span class="badge b-admin">БАН</span>':''}</div><div class="muted">@${esc(x.login)} • ${esc(x.schoolClass)} • 🪙 ${x.coins}</div></div></div>
-    <span>→</span>
+    <div class="row" style="flex:1;min-width:0">${renderAvatarHtml(x,42,true,true)}<div style="min-width:0"><div class="row">${renderNickHtml(x.fullName,x.nickColor1,x.nickColor2)} ${renderRoleBadgeHtml(x)} ${x.isBanned?'<span class="badge b-admin">БАН</span>':''}</div><div class="muted row" style="gap:4px"><span>@${esc(x.login)} • ${esc(x.schoolClass)} • ${x.coins}</span>${ic('coin',11,'#FBBF24')}</div></div></div>
+    ${ic('arrowR',15,'var(--muted)')}
   </div>`;
 }
 function filterAdmUsers(q){
@@ -14132,8 +14691,8 @@ async function openUserAuditModal(uid, selectedRoomId=0){
     if (tab==='info'){
       bodyHtml = `<div class="gcard col" style="gap:5px">
         <div>Логин: <b>@${esc(ux.login)}</b> • Класс: <b>${esc(ux.schoolClass)}</b></div>
-        <div>Роль: <b>${ux.isAdmin?'Администратор':(ux.isModerator?'Модератор':'Ученик')}</b> • Права: <b>${ux.activePermsCount}</b> ${ux.hideRolePrefix?'• 👁 Префикс скрыт':''}</div>
-        <div>Монеты: <b>${ux.coins} 🪙</b> • Серия: <b>⚡ ${ux.streakDays} дн.</b></div>
+        <div>Роль: <b>${ux.isAdmin?'Администратор':(ux.isModerator?'Модератор':'Ученик')}</b> • Права: <b>${ux.activePermsCount}</b> ${ux.hideRolePrefix?'• Префикс скрыт':''}</div>
+        <div class="row" style="gap:5px"><span>Монеты: <b>${ux.coins}</b></span>${ic('coin',12,'#FBBF24')}<span>• Серия: <b>${ux.streakDays} дн.</b></span>${ic('bolt',12,'#FACC15')}</div>
         <div>Код безопасности: <b style="color:var(--cyan);font-family:monospace">${esc(ux.securityCode||'—')}</b></div>
         <div>Устройство: <b>${esc(ux.deviceModel||'—')} (${esc(ux.deviceOs||'—')})</b></div>
         <div>Wi-Fi: <b>${esc(ux.lastWifiSsid||'—')}</b></div>
@@ -14141,25 +14700,25 @@ async function openUserAuditModal(uid, selectedRoomId=0){
       <div class="wrap">
         ${(me.isAdmin||p.grantPremium)?`<button class="btn btn-gold btn-sm" onclick="admAct(${ux.id},'grant_prem',{days:30})">+30д Premium</button><button class="btn btn-ghost btn-sm" onclick="admAct(${ux.id},'revoke_prem',{})">Снять Prem</button>`:''}
         ${(me.isAdmin||p.grantModerator)?`<button class="btn btn-cyan btn-sm" onclick="admAct(${ux.id},'${ux.isModerator?'revoke_mod':'grant_mod'}',{})">${ux.isModerator?'Снять Мод':'Дать Мод'}</button>`:''}
-        ${me.isAdmin&&ux.isModerator?`<button class="btn btn-ghost btn-sm" onclick="openCustomPermsModal(${ux.id})">🎛️ Кастом. права</button>`:''}
-        ${(me.isAdmin||p.manageCoins)?`<button class="btn btn-ghost btn-sm" onclick="openAdmCoinsModal(${ux.id})">🪙 Монеты</button>`:''}
-        ${me.isAdmin?`<button class="btn btn-ghost btn-sm" onclick="openAdmStreakModal(${ux.id},${ux.streakDays||0})">⚡ Серия</button>`:''}
-        ${me.isAdmin?`<button class="btn btn-ghost btn-sm" onclick="openAdmEditUserModal(${ux.id})">✏️ Данные</button>`:''}
-        ${me.isAdmin?`<button class="btn btn-ghost btn-sm" onclick="openAdmGrantBgModal(${ux.id})">🎨 Выдать фон</button>`:''}
-        ${me.isAdmin?`<button class="btn btn-ghost btn-sm" onclick="admAct(${ux.id},'toggle_hide_prefix',{})">👁️ Префикс</button>`:''}
-        ${(me.isAdmin||p.issueWarnings)?`<button class="btn btn-ghost btn-sm" onclick="openAdmWarnModal(${ux.id})">⚠️ Предупр.</button>`:''}
-        ${(me.isAdmin||p.sendUserMessages)?`<button class="btn btn-ghost btn-sm" onclick="openAdmNoticeModal(${ux.id})">📩 Написать</button>`:''}
-        ${(me.isAdmin||p.banUsers)?`<button class="btn btn-danger btn-sm" onclick="openAdmBanModal(${ux.id},${ux.isBanned})">${ux.isBanned?'Разбанить':'⛔ Бан'}</button>`:''}
+        ${me.isAdmin&&ux.isModerator?`<button class="btn btn-ghost btn-sm" onclick="openCustomPermsModal(${ux.id})">${ic('sliders',13)}<span>Кастом. права</span></button>`:''}
+        ${(me.isAdmin||p.manageCoins)?`<button class="btn btn-ghost btn-sm" onclick="openAdmCoinsModal(${ux.id})">${ic('coin',13,'#FBBF24')}<span>Монеты</span></button>`:''}
+        ${me.isAdmin?`<button class="btn btn-ghost btn-sm" onclick="openAdmStreakModal(${ux.id},${ux.streakDays||0})">${ic('bolt',13,'#FACC15')}<span>Серия</span></button>`:''}
+        ${me.isAdmin?`<button class="btn btn-ghost btn-sm" onclick="openAdmEditUserModal(${ux.id})">${ic('edit',13)}<span>Данные</span></button>`:''}
+        ${me.isAdmin?`<button class="btn btn-ghost btn-sm" onclick="openAdmGrantBgModal(${ux.id})">${ic('palette',13,'#A78BFA')}<span>Выдать фон</span></button>`:''}
+        ${me.isAdmin?`<button class="btn btn-ghost btn-sm" onclick="admAct(${ux.id},'toggle_hide_prefix',{})">${ic('eye',13)}<span>Префикс</span></button>`:''}
+        ${(me.isAdmin||p.issueWarnings)?`<button class="btn btn-ghost btn-sm" onclick="openAdmWarnModal(${ux.id})">${ic('alert',13,'#FCA5A5')}<span>Предупр.</span></button>`:''}
+        ${(me.isAdmin||p.sendUserMessages)?`<button class="btn btn-ghost btn-sm" onclick="openAdmNoticeModal(${ux.id})">${ic('mail',13,'#38BDF8')}<span>Написать</span></button>`:''}
+        ${(me.isAdmin||p.banUsers)?`<button class="btn btn-danger btn-sm" onclick="openAdmBanModal(${ux.id},${ux.isBanned})">${ux.isBanned?'Разбанить':`${ic('ban',13)}<span>Бан</span>`}</button>`:''}
       </div>`;
     } else if (tab==='mats'){
       bodyHtml = d0.traces.map(t=>`<div class="gcard"><b>${esc(t.title)}</b><div class="muted">${esc(t.subject)} • ${esc(t.viewedAt)}</div></div>`).join('') || '<div class="muted">Нет просмотров</div>';
     } else if (tab==='ai'){
       bodyHtml = d0.aiChats.map(c=>`<div class="gcard pressable between" style="cursor:pointer" onclick="openAdminAiChatModal(${ux.id}, '${esc(c.id)}')">
         <div style="min-width:0;flex:1"><b>${esc(c.title)}</b><div class="muted">${c.messagesCount ?? (c.messages||[]).length} сообщ. • ${c.mode==='BRIEF'?'Краткий':'Развёрнутый'}</div></div>
-        <span>→</span>
+        ${ic('arrowR',15,'var(--muted)')}
       </div>`).join('') || '<div class="muted">Нет чатов ИИ</div>';
     } else if (tab==='warns'){
-      bodyHtml = d0.warnings.map(w=>`<div class="gcard"><b>⚠️ ${esc(w.reason)}</b><div class="muted">От: ${esc(w.issuer)} • ${esc(w.createdAt)}</div></div>`).join('') || '<div class="muted">Предупреждений нет</div>';
+      bodyHtml = d0.warnings.map(w=>`<div class="gcard"><b class="row" style="gap:5px">${ic('alert',13,'#FCA5A5')}<span>${esc(w.reason)}</span></b><div class="muted">От: ${esc(w.issuer)} • ${esc(w.createdAt)}</div></div>`).join('') || '<div class="muted">Предупреждений нет</div>';
     } else if (tab==='prof'){
       bodyHtml = d0.profileChanges.map(c=>`<div class="gcard"><b>${esc(c.field)}</b>: ${esc(c.oldVal)} → <span style="color:var(--cyan)">${esc(c.newVal)}</span><div class="muted">${esc(c.createdAt)}</div></div>`).join('') || '<div class="muted">Изменений нет</div>';
     } else if (tab==='online'){
@@ -14169,14 +14728,14 @@ async function openUserAuditModal(uid, selectedRoomId=0){
         const rInfo = roomTranscript.room || {};
         const ghostSet = new Set((msgRoomsData && msgRoomsData.ghostRoomIds) || []);
         const isGhost = ghostSet.has(rInfo.id);
-        bodyHtml = `<div class="between"><button class="btn btn-ghost btn-sm" onclick="openUserAuditModal(${ux.id},0)">← К списку чатов</button><b>${esc(rInfo.title)}</b>
-          ${me.isAdmin && rInfo.kind==='GROUP' ? `<button class="btn ${isGhost?'btn-danger':'btn-cyan'} btn-sm" onclick="toggleStealthGroup(${rInfo.id},${!isGhost},${ux.id})">${isGhost?'👻 Выйти':'👻 Невидимкой'}</button>` : ''}
+        bodyHtml = `<div class="between"><button class="btn btn-ghost btn-sm" onclick="openUserAuditModal(${ux.id},0)">${ic('arrowL',13)}<span>К списку чатов</span></button><b>${esc(rInfo.title)}</b>
+          ${me.isAdmin && rInfo.kind==='GROUP' ? `<button class="btn ${isGhost?'btn-danger':'btn-cyan'} btn-sm" onclick="toggleStealthGroup(${rInfo.id},${!isGhost},${ux.id})">${ic('ghost',13)}<span>${isGhost?'Выйти':'Невидимкой'}</span></button>` : ''}
         </div>
         ${(roomTranscript.messages||[]).map(m=>`<div class="gcard col" style="gap:4px;border-color:${m.isDeleted?'rgba(239,68,68,.45)':'var(--border)'}">
           <div class="between"><b>${esc(m.senderName)} (@${esc(m.senderLogin)})</b><span class="muted">${esc(m.createdAt)}</span></div>
           ${m.isDeleted?`<span class="badge b-admin">УДАЛЕНО (${esc(m.deletedByName)})</span>`:''}
           ${m.mediaUrl?`<img src="${esc(blobUrl(m.mediaUrl))}" style="max-width:160px;border-radius:9px;cursor:pointer" onclick="openLightbox('${esc(blobUrl(m.mediaUrl))}','Аудит фото',false)"/>`:''}
-          <div style="font-size:13px">${esc(m.rawText || m.text || (m.kind==='VOICE'?`🎤 Голосовое (${m.voiceSec}с)`:''))}</div>
+          <div style="font-size:13px">${esc(m.rawText || m.text || (m.kind==='VOICE'?`Голосовое (${m.voiceSec}с)`:''))}</div>
         </div>`).join('') || '<div class="muted">Сообщений нет</div>'}`;
       } else {
         const rooms = (msgRoomsData && msgRoomsData.rooms) || [];
@@ -14185,20 +14744,20 @@ async function openUserAuditModal(uid, selectedRoomId=0){
         bodyHtml = `<div class="muted">Переписки пользователя (${rooms.length}):</div>
         ${rooms.map(rm=>`<div class="gcard between" style="cursor:pointer" onclick="openUserAuditModal(${ux.id},${rm.id})">
           <div style="flex:1;min-width:0"><b>${esc(rm.title)}</b><div class="muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${rm.messagesCount} сообщ. • ${esc(rm.lastMessage||'пусто')}</div></div>
-          <span>→</span>
+          ${ic('arrowR',15,'var(--muted)')}
         </div>`).join('') || '<div class="muted">Нет чатов</div>'}
-        ${me.isAdmin && allGroups.length ? `<div class="muted" style="margin-top:8px">👻 Stealth Ghost в группах:</div>` + allGroups.map(g=>{
+        ${me.isAdmin && allGroups.length ? `<div class="muted row" style="margin-top:8px;gap:5px">${ic('ghost',13,'#22D3EE')}<span>Stealth Ghost в группах:</span></div>` + allGroups.map(g=>{
           const inG = ghostSet.has(g.id);
-          return `<div class="gcard between"><span style="cursor:pointer;flex:1" onclick="openUserAuditModal(${ux.id},${g.id})">${esc(g.title)}</span><button class="btn ${inG?'btn-danger':'btn-ghost'} btn-sm" onclick="toggleStealthGroup(${g.id},${!inG},${ux.id})">${inG?'Выйти 👻':'Войти 👻'}</button></div>`;
+          return `<div class="gcard between"><span style="cursor:pointer;flex:1" onclick="openUserAuditModal(${ux.id},${g.id})">${esc(g.title)}</span><button class="btn ${inG?'btn-danger':'btn-ghost'} btn-sm" onclick="toggleStealthGroup(${g.id},${!inG},${ux.id})">${ic('ghost',13)}<span>${inG?'Выйти':'Войти'}</span></button></div>`;
         }).join('') : ''}`;
       }
     } else if (tab==='stars'){
-      bodyHtml = d0.starsOrders.map(o=>`<div class="gcard between"><b>${esc(o.itemKind)} ${o.bgTitle?('('+esc(o.bgTitle)+')'):''}</b><span class="badge b-gold">${o.starsAmount} ⭐ • ${o.status==='PAID'?'Оплачено':'Ожидает'}</span></div>`).join('') || '<div class="muted">Заказов Stars нет</div>';
+      bodyHtml = d0.starsOrders.map(o=>`<div class="gcard between"><b>${esc(o.itemKind)} ${o.bgTitle?('('+esc(o.bgTitle)+')'):''}</b><span class="badge b-gold">${o.starsAmount} ${ic('star',11,'#FFD54F')} • ${o.status==='PAID'?'Оплачено':'Ожидает'}</span></div>`).join('') || '<div class="muted">Заказов Stars нет</div>';
     }
 
     openModal(`<div class="modal-sheet">
       <div class="sheet-handle"></div>
-      <div class="modal-hdr"><b>🔍 ${esc(ux.fullName)} (@${esc(ux.login)})</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+      <div class="modal-hdr"><b class="row" style="gap:6px">${ic('search',15,'#22D3EE')}<span>${esc(ux.fullName)} (@${esc(ux.login)})</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
       <div class="row" style="padding:8px 12px;overflow-x:auto;border-bottom:1px solid var(--border);flex-shrink:0">
         ${[['info','Инфо'],['mats','Материалы'],['ai','ИИ-чаты'],['warns',`Преды (${d0.warnings.length})`],['prof','Профиль'],['online','Онлайн/Wi-Fi'],['chats','Мессенджер'],['stars','Stars']].map(([k,l])=>`<button class="chip ${tab===k?'active':''}" onclick="S.adminUserAuditTab='${k}';openUserAuditModal(${ux.id})">${l}</button>`).join('')}
       </div>
@@ -14221,10 +14780,10 @@ async function openAdminAiChatModal(targetUid, chatId){
         <div class="sheet-handle"></div>
         <div class="modal-hdr">
           <div class="row" style="min-width:0;flex:1">
-            <button class="btn btn-ghost btn-sm" onclick="S.adminUserAuditTab='ai';openUserAuditModal(${targetUid})">←</button>
-            <b style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">🤖 ${esc(chat.title)}</b>
+            <button class="btn btn-ghost btn-sm" onclick="S.adminUserAuditTab='ai';openUserAuditModal(${targetUid})">${ic('arrowL',14)}</button>
+            <b class="row" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;gap:6px">${ic('robot',15,'#22D3EE')}<span>${esc(chat.title)}</span></b>
           </div>
-          <button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button>
+          <button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button>
         </div>
         <div class="modal-body col" id="admAiBody" style="gap:10px">
           ${msgs.length ? msgs.map((m,i)=>{
@@ -14233,8 +14792,8 @@ async function openAdminAiChatModal(targetUid, chatId){
             const editingThis = isAdm && !isUser && editIdx === i;
             return `<div class="gcard col" style="gap:6px;border-color:${isUser?'rgba(34,211,238,.4)':'rgba(0,230,118,.35)'}">
               <div class="between">
-                <b style="color:${isUser?'var(--cyan)':'var(--emerald)'}">${isUser?'👤 Пользователь':'🤖 ИИ'}</b>
-                ${isAdm && !isUser ? `<button class="btn btn-ghost btn-sm" onclick="window._admAiToggleEdit(${i})">${editingThis?'Отмена':'✏️ Изменить ответ ИИ'}</button>` : ''}
+                <b class="row" style="color:${isUser?'var(--cyan)':'var(--emerald)'};gap:5px">${isUser?ic('user',14,'var(--cyan)'):ic('robot',14,'var(--emerald)')}<span>${isUser?'Пользователь':'ИИ'}</span></b>
+                ${isAdm && !isUser ? `<button class="btn btn-ghost btn-sm" onclick="window._admAiToggleEdit(${i})">${editingThis?'Отмена':`${ic('edit',13)}<span>Изменить ответ ИИ</span>`}</button>` : ''}
               </div>
               ${imgs.length?`<div class="wrap">${imgs.map(im=>`<img src="${esc(im)}" style="width:72px;height:72px;object-fit:cover;border-radius:8px;cursor:pointer" onclick="openLightbox('${esc(im)}','Фото',false)"/>`).join('')}</div>`:''}
               ${editingThis ? `
@@ -14244,11 +14803,11 @@ async function openAdminAiChatModal(targetUid, chatId){
             </div>`;
           }).join('') : '<div class="muted" style="text-align:center;padding:18px">Сообщений нет</div>'}
           ${isAdm ? `<div class="gcard col" style="gap:8px;border-color:rgba(255,193,7,.45)">
-            <b>🛠️ Управление диалогом (только Администратор)</b>
+            <b class="row" style="gap:6px">${ic('wrench',14,'#FBBF24')}<span>Управление диалогом (только Администратор)</span></b>
             <textarea id="admAiNewTxt" class="txtarea" rows="3" placeholder="Текст сообщения (от имени ИИ или от имени ученика)..."></textarea>
             <div class="row">
-              <button class="btn btn-emerald btn-sm" style="flex:1" onclick="window._admAiSend('append_ai')">🤖 Ответить как ИИ</button>
-              <button class="btn btn-cyan btn-sm" style="flex:1" onclick="window._admAiSend('append_user')">👤 Отправить от ученика</button>
+              <button class="btn btn-emerald btn-sm" style="flex:1" onclick="window._admAiSend('append_ai')">${ic('robot',14,'#03150B')}<span>Ответить как ИИ</span></button>
+              <button class="btn btn-cyan btn-sm" style="flex:1" onclick="window._admAiSend('append_user')">${ic('user',14,'#04101B')}<span>Отправить от ученика</span></button>
             </div>
           </div>` : ''}
         </div>
@@ -14266,7 +14825,7 @@ async function openAdminAiChatModal(targetUid, chatId){
         });
         Object.assign(chat, res.chat);
         editIdx = -1;
-        toast('Ответ ИИ обновлён ✅');
+        toast('Ответ ИИ обновлён');
         draw();
       }catch(e){ toast(e.message,'err'); }
     };
@@ -14278,7 +14837,7 @@ async function openAdminAiChatModal(targetUid, chatId){
           method:'POST', body:JSON.stringify({ action: act, content: val })
         });
         Object.assign(chat, res.chat);
-        toast(act==='append_ai'?'Ответ ИИ добавлен ✅':'Сообщение от ученика добавлено ✅');
+        toast(act==='append_ai'?'Ответ ИИ добавлен':'Сообщение от ученика добавлено');
         draw();
       }catch(e){ toast(e.message,'err'); }
     };
@@ -14289,14 +14848,14 @@ async function openAdminAiChatModal(targetUid, chatId){
 async function toggleStealthGroup(rid, join, auditUid){
   try{
     await api('/api/mini-admin/stealth-group', { method:'POST', body:JSON.stringify({ roomId:rid, join }) });
-    toast(join?'Вы вошли в группу как Невидимка 👻':'Вы вышли из группы');
+    toast(join?'Вы вошли в группу как Невидимка':'Вы вышли из группы');
     if (auditUid) openUserAuditModal(auditUid, rid);
   }catch(e){ toast(e.message,'err'); }
 }
 async function admAct(uid, action, extra){
   try{
     await api('/api/mini-admin/user-action', { method:'POST', body:JSON.stringify(Object.assign({ targetUid:uid, action }, extra)) });
-    toast('Выполнено ✅');
+    toast('Выполнено');
     await openUserAuditModal(uid);
     if(S.adminSection==='users') S.adminUsers=(await api('/api/mini-admin/users')).users||[];
   }catch(e){ toast(e.message,'err'); }
@@ -14304,7 +14863,7 @@ async function admAct(uid, action, extra){
 
 function openAdmCoinsModal(uid){
   openModal(`<div class="modal-dialog">
-    <div class="modal-hdr"><b>🪙 Управление монетами</b><button class="btn btn-ghost btn-sm" onclick="openUserAuditModal(${uid})">←</button></div>
+    <div class="modal-hdr"><b class="row" style="gap:6px">${ic('coin',15,'#FBBF24')}<span>Управление монетами</span></b><button class="btn btn-ghost btn-sm" onclick="openUserAuditModal(${uid})">${ic('arrowL',14)}</button></div>
     <div class="modal-body col">
       <div class="wrap">${[10,50,100,-10,-50].map(v=>`<button class="chip" onclick="document.getElementById('acDelta').value='${v}'">${v>0?'+':''}${v}</button>`).join('')}</div>
       <input id="acDelta" type="number" class="inp" value="50" placeholder="Дельта (+ или -)"/>
@@ -14314,7 +14873,7 @@ function openAdmCoinsModal(uid){
 }
 function openAdmStreakModal(uid, cur){
   openModal(`<div class="modal-dialog">
-    <div class="modal-hdr"><b>⚡ Изменить серию</b><button class="btn btn-ghost btn-sm" onclick="openUserAuditModal(${uid})">←</button></div>
+    <div class="modal-hdr"><b class="row" style="gap:6px">${ic('bolt',15,'#FACC15')}<span>Изменить серию</span></b><button class="btn btn-ghost btn-sm" onclick="openUserAuditModal(${uid})">${ic('arrowL',14)}</button></div>
     <div class="modal-body col">
       <div class="wrap">${[0,3,10,20,30,67].map(d=>`<button class="chip" onclick="document.getElementById('asDays').value='${d}'">${d} дн.</button>`).join('')}</div>
       <input id="asDays" type="number" class="inp" value="${cur||0}" min="0"/>
@@ -14324,7 +14883,7 @@ function openAdmStreakModal(uid, cur){
 }
 function openAdmWarnModal(uid){
   openModal(`<div class="modal-dialog">
-    <div class="modal-hdr"><b>⚠️ Выдать предупреждение</b><button class="btn btn-ghost btn-sm" onclick="openUserAuditModal(${uid})">←</button></div>
+    <div class="modal-hdr"><b class="row" style="gap:6px">${ic('alert',15,'#FCA5A5')}<span>Выдать предупреждение</span></b><button class="btn btn-ghost btn-sm" onclick="openUserAuditModal(${uid})">${ic('arrowL',14)}</button></div>
     <div class="modal-body col">
       <input id="awReason" class="inp" placeholder="Причина предупреждения..."/>
       <button class="btn btn-danger" onclick="if(document.getElementById('awReason').value.trim()) admAct(${uid},'warn',{reason:document.getElementById('awReason').value.trim()})">Выдать предупреждение</button>
@@ -14333,7 +14892,7 @@ function openAdmWarnModal(uid){
 }
 function openAdmNoticeModal(uid){
   openModal(`<div class="modal-dialog">
-    <div class="modal-hdr"><b>📩 Сообщение от администрации</b><button class="btn btn-ghost btn-sm" onclick="openUserAuditModal(${uid})">←</button></div>
+    <div class="modal-hdr"><b class="row" style="gap:6px">${ic('mail',15,'#38BDF8')}<span>Сообщение от администрации</span></b><button class="btn btn-ghost btn-sm" onclick="openUserAuditModal(${uid})">${ic('arrowL',14)}</button></div>
     <div class="modal-body col">
       <input id="anTitle" class="inp" value="Сообщение от администрации" placeholder="Заголовок"/>
       <textarea id="anBody" class="txtarea" rows="3" placeholder="Текст системного уведомления..."></textarea>
@@ -14344,7 +14903,7 @@ function openAdmNoticeModal(uid){
 function openAdmBanModal(uid, isB){
   if (isB) return admAct(uid, 'unban', {});
   openModal(`<div class="modal-dialog">
-    <div class="modal-hdr"><b>⛔ Блокировка аккаунта</b><button class="btn btn-ghost btn-sm" onclick="openUserAuditModal(${uid})">←</button></div>
+    <div class="modal-hdr"><b class="row" style="gap:6px">${ic('ban',15,'#FCA5A5')}<span>Блокировка аккаунта</span></b><button class="btn btn-ghost btn-sm" onclick="openUserAuditModal(${uid})">${ic('arrowL',14)}</button></div>
     <div class="modal-body col">
       <input id="abReason" class="inp" value="Нарушение правил" placeholder="Причина бана"/>
       <div class="wrap">${[[0,'Навсегда'],[1,'1 ч'],[24,'24 ч'],[168,'7 дн.']].map(([h,l])=>`<button class="chip" onclick="document.getElementById('abHours').value='${h}'">${l}</button>`).join('')}</div>
@@ -14358,7 +14917,7 @@ function openAdmEditUserModal(uid){
   const u = (S.adminAuditData && S.adminAuditData.user) || S.adminUsers.find(x=>x.id===uid); if(!u) return;
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
-    <div class="modal-hdr"><b>✏️ Редактировать: @${esc(u.login)}</b><button class="btn btn-ghost btn-sm" onclick="openUserAuditModal(${uid})">←</button></div>
+    <div class="modal-hdr"><b class="row" style="gap:6px">${ic('edit',15,'#22D3EE')}<span>Редактировать: @${esc(u.login)}</span></b><button class="btn btn-ghost btn-sm" onclick="openUserAuditModal(${uid})">${ic('arrowL',14)}</button></div>
     <div class="modal-body col">
       <input id="aeFn" class="inp" placeholder="Имя" value="${esc(u.firstName||'')}"/>
       <input id="aeLn" class="inp" placeholder="Фамилия" value="${esc(u.lastName||'')}"/>
@@ -14374,7 +14933,7 @@ async function openAdmGrantBgModal(uid){
   const bgs = r.backgrounds || [];
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
-    <div class="modal-hdr"><b>🎨 Выдать фон пользователю</b><button class="btn btn-ghost btn-sm" onclick="openUserAuditModal(${uid})">←</button></div>
+    <div class="modal-hdr"><b class="row" style="gap:6px">${ic('palette',15,'#A78BFA')}<span>Выдать фон пользователю</span></b><button class="btn btn-ghost btn-sm" onclick="openUserAuditModal(${uid})">${ic('arrowL',14)}</button></div>
     <div class="modal-body col">
       ${bgs.length ? bgs.map(b=>`<div class="gcard between"><div class="row"><img src="${blobUrl(b.url)}" style="width:42px;height:42px;border-radius:9px;object-fit:cover"/><b>${esc(b.title)}</b></div><button class="btn btn-cyan btn-sm" onclick="admAct(${uid},'grant_bg',{bgId:${b.id},equip:true})">Выдать</button></div>`).join('') : '<div class="muted">Фонов пока нет</div>'}
     </div>
@@ -14420,7 +14979,7 @@ function openCustomPermsModal(uid){
     const cd = Number(perms.warningCooldownHours ?? 24);
     openModal(`<div class="modal-sheet">
       <div class="sheet-handle"></div>
-      <div class="modal-hdr"><b>🎛️ Кастомные права: @${esc(u.login)}</b><button class="btn btn-ghost btn-sm" onclick="openUserAuditModal(${uid})">←</button></div>
+      <div class="modal-hdr"><b class="row" style="gap:6px">${ic('sliders',15,'#22D3EE')}<span>Кастомные права: @${esc(u.login)}</span></b><button class="btn btn-ghost btn-sm" onclick="openUserAuditModal(${uid})">${ic('arrowL',14)}</button></div>
       <div class="modal-body col" style="gap:10px">
         <div class="seg-box">
           <div class="seg-thumb" style="width:calc(33.333% - 3px);transform:translateX(${topTab==='mat'?'0%':(topTab==='adm'?'100%':'200%')})"></div>
@@ -14468,11 +15027,11 @@ function openCustomPermsModal(uid){
 }
 
 async function renderAdminLipSection(container){
-  container.innerHTML = `<div class="admin-subscreen">${adminSubHdr('📡 lip-аккаунты')}<div class="screen-scroll"><div class="muted">Поиск совпадений Wi-Fi...</div></div></div>`;
+  container.innerHTML = `<div class="admin-subscreen">${adminSubHdr(`${ic('wifi',16,'#FCA5A5')}<span>lip-аккаунты</span>`)}<div class="screen-scroll"><div class="muted">Поиск совпадений Wi-Fi...</div></div></div>`;
   const r = await api('/api/mini-admin/lip-accounts');
   const pairs = r.pairs || [];
   container.innerHTML = `<div class="admin-subscreen">
-    ${adminSubHdr('📡 lip-аккаунты')}
+    ${adminSubHdr(`${ic('wifi',16,'#FCA5A5')}<span>lip-аккаунты</span>`)}
     <div class="screen-scroll col" style="gap:10px;padding-top:12px;padding-bottom:28px">
       <div class="gcard"><b>Подозрительных пар: ${pairs.length}</b><div class="muted">Профилей с Wi-Fi: ${r.wifiUsersCount} из ${r.totalUsers}</div></div>
       ${pairs.length ? pairs.map(pr=>`<div class="gcard col" style="border-color:${pr.sameDeviceModel?'var(--red)':'var(--orange)'}">
@@ -14486,7 +15045,7 @@ async function renderAdminLipSection(container){
 
 function renderAdminSecuritySection(container){
   container.innerHTML = `<div class="admin-subscreen">
-    ${adminSubHdr('🔐 Поиск по коду (ББЦЦБ)')}
+    ${adminSubHdr(`${ic('lock',16,'#22D3EE')}<span>Поиск по коду (ББЦЦБ)</span>`)}
     <div class="screen-scroll col" style="gap:12px;padding-top:14px;padding-bottom:28px">
       <div class="gcard col" style="gap:10px;text-align:center">
         <div class="muted">Введите известные символы кода (пустые ячейки или * — любой символ):</div>
@@ -14522,11 +15081,11 @@ async function renderAdminMaterialsSection(container){
   await loadMaterials();
   container.innerHTML = `<div class="admin-subscreen">
     <div class="chat-hdr between" style="border-radius:26px 26px 0 0;padding:12px 14px">
-      <div class="row"><button class="btn btn-ghost btn-sm" onclick="S.adminSection='menu';render()">←</button><div class="h2">📚 Материалы</div></div>
-      <button class="btn btn-cyan btn-sm" onclick="openMaterialForm(null)">＋ Добавить</button>
+      <div class="row"><button class="btn btn-ghost btn-sm" onclick="S.adminSection='menu';render()">${ic('arrowL',15)}</button><div class="h2 row" style="gap:6px">${ic('book',16,'#22D3EE')}<span>Материалы</span></div></div>
+      <button class="btn btn-cyan btn-sm" onclick="openMaterialForm(null)">${ic('plus',14,'#04101B')}<span>Добавить</span></button>
     </div>
     <div class="screen-scroll col" style="gap:10px;padding-top:12px;padding-bottom:28px">
-      ${S.materials.map(m=>`<div class="gcard between"><div onclick="openMaterialDetail(${m.id})" style="cursor:pointer;flex:1;min-width:0"><b style="display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(m.title)}</b><div class="muted">${esc(m.subject)} • ${esc(m.schoolClass)}</div></div><button class="btn btn-ghost btn-sm" onclick="openMaterialForm(${m.id})">✏️</button></div>`).join('')}
+      ${S.materials.map(m=>`<div class="gcard between"><div onclick="openMaterialDetail(${m.id})" style="cursor:pointer;flex:1;min-width:0"><b style="display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(m.title)}</b><div class="muted">${esc(m.subject)} • ${esc(m.schoolClass)}</div></div><button class="btn btn-ghost btn-sm" onclick="openMaterialForm(${m.id})">${ic('edit',14)}</button></div>`).join('')}
     </div>
   </div>`;
 }
@@ -14536,37 +15095,41 @@ async function renderAdminShopSection(container){
   const bgs = r.backgrounds || [];
   let bgFileB64='', bgMime='image/jpeg';
   container.innerHTML = `<div class="admin-subscreen">
-    ${adminSubHdr('🎨 Магазин фонов')}
+    ${adminSubHdr(`${ic('palette',16,'#A78BFA')}<span>Магазин фонов</span>`)}
     <div class="screen-scroll col" style="gap:10px;padding-top:12px;padding-bottom:28px">
       <div class="gcard col">
         <input id="abTitle" class="inp" placeholder="Название фона"/>
         <div class="row"><input id="abCoins" type="number" class="inp" placeholder="Цена в монетах" value="50"/><input id="abStars" type="number" class="inp" placeholder="Цена в Stars" value="25"/></div>
         <div class="row"><select id="abKind" class="sel"><option value="STATIC">Статичный</option><option value="ANIMATED">Анимированный (GIF)</option><option value="LIMITED">Лимитный</option></select><input id="abMax" type="number" class="inp" placeholder="Лимит шт. (пусто = без)"/></div>
-        <label class="btn btn-ghost">📷 Выбрать изображение / GIF<input type="file" accept="image/*" hidden id="abFile"/></label>
+        <div class="btn btn-ghost ios-file-btn">${ic('image',16,'#22D3EE')}<span>Выбрать изображение / GIF</span><input type="file" accept="image/*" id="abFile" class="ios-file-inp"/></div>
         <button class="btn btn-cyan" id="abPubBtn">Опубликовать в магазин</button>
       </div>
       ${bgs.map(b=>`<div class="gcard col" style="gap:6px">
         <div class="between">
-          <div class="row" style="flex:1;min-width:0"><img src="${blobUrl(b.url)}" style="width:46px;height:46px;border-radius:10px;object-fit:cover;flex-shrink:0"/><div style="min-width:0"><b>${esc(b.title)}</b><div class="muted">🪙 ${b.priceCoins} • ⭐ ${b.priceStars} • Продано: ${b.soldCount}${b.maxQty?'/'+b.maxQty:''}</div><div class="muted">Сборы: ${b.spentCoins||0} 🪙 • ${b.earnedStars||0} ⭐ • ${b.earnedRub||0} ₽</div></div></div>
+          <div class="row" style="flex:1;min-width:0"><img src="${blobUrl(b.url)}" style="width:46px;height:46px;border-radius:10px;object-fit:cover;flex-shrink:0"/><div style="min-width:0"><b>${esc(b.title)}</b><div class="muted row" style="gap:4px"><span>${b.priceCoins}</span>${ic('coin',11,'#FBBF24')}<span>• ${b.priceStars}</span>${ic('star',11,'#FFD54F')}<span>• Продано: ${b.soldCount}${b.maxQty?'/'+b.maxQty:''}</span></div><div class="muted">Сборы: ${b.spentCoins||0} мон. • ${b.earnedStars||0} Stars • ${b.earnedRub||0} ₽</div></div></div>
           <div class="row" style="flex-shrink:0">
-            <button class="btn btn-cyan btn-sm" onclick="grantBgToLoginModal(${b.id})">🎁</button>
-            <button class="btn btn-danger btn-sm" onclick="api('/api/mini-admin/shop-bg/${b.id}',{method:'DELETE'}).then(()=>renderAdminShopSection(document.getElementById('tabStage')))">🗑</button>
+            <button class="btn btn-cyan btn-sm" onclick="grantBgToLoginModal(${b.id})">${ic('gift',14,'#04101B')}</button>
+            <button class="btn btn-danger btn-sm" onclick="api('/api/mini-admin/shop-bg/${b.id}',{method:'DELETE'}).then(()=>renderAdminShopSection(document.getElementById('tabStage')))">${ic('trash',14,'#FCA5A5')}</button>
           </div>
         </div>
       </div>`).join('')}
     </div>
   </div>`;
-  document.getElementById('abFile').onchange = async e=>{ const f=e.target.files[0]; if(!f)return; bgFileB64=await fileToBase64(f); bgMime=f.type||'image/jpeg'; toast('Файл загружен ✅'); };
+  bindIosFileInput('abFile', async files => {
+    const f = files[0]; if(!f) return;
+    bgFileB64 = await fileToBase64(f); bgMime = f.type || 'image/jpeg';
+    toast('Файл загружен');
+  });
   document.getElementById('abPubBtn').onclick = async ()=>{
     try{
       await api('/api/mini-admin/shop-bg', { method:'POST', body:JSON.stringify({ title:document.getElementById('abTitle').value, priceCoins:Number(document.getElementById('abCoins').value||0), priceStars:Number(document.getElementById('abStars').value||0), kind:document.getElementById('abKind').value, maxQty:Number(document.getElementById('abMax').value||0)||null, mediaBase64:bgFileB64, mimeType:bgMime }) });
-      toast('Фон опубликован ✅'); renderAdminShopSection(container);
+      toast('Фон опубликован'); renderAdminShopSection(container);
     }catch(e){ toast(e.message,'err'); }
   };
 }
 function grantBgToLoginModal(bgId){
   openModal(`<div class="modal-dialog">
-    <div class="modal-hdr"><b>🎁 Выдать фон пользователю</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
+    <div class="modal-hdr"><b class="row" style="gap:6px">${ic('gift',15,'#22D3EE')}<span>Выдать фон пользователю</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col">
       <input id="gbUserQ" class="inp" placeholder="Логин (@user) или ID пользователя"/>
       <button class="btn btn-cyan" id="gbSendBtn">Выдать и надеть</button>
@@ -14579,7 +15142,7 @@ function grantBgToLoginModal(bgId){
       const target = S.adminUsers.find(u=>String(u.id)===q || (u.login||'').toLowerCase()===q.replace(/^@/,'').toLowerCase());
       if (!target) return toast('Пользователь не найден','err');
       await api('/api/mini-admin/shop/grant-bg', { method:'POST', body:JSON.stringify({ targetUid:target.id, bgId, equip:true }) });
-      closeModal(); toast(`Фон выдан @${target.login} ✅`);
+      closeModal(); toast(`Фон выдан @${target.login}`);
     }catch(e){ toast(e.message,'err'); }
   };
 }
@@ -14593,7 +15156,7 @@ function renderAdminSupportSection(container){
     .slice()
     .sort((a,b)=>(Number(!!b.authorIsPremium)-Number(!!a.authorIsPremium)) || (rankSt(a.status)-rankSt(b.status)) || (Number(b.id)-Number(a.id)));
   container.innerHTML = `<div class="admin-subscreen">
-    ${adminSubHdr('🛟 Техподдержка')}
+    ${adminSubHdr(`${ic('headphones',16,'#38BDF8')}<span>Техподдержка</span>`)}
     <div class="screen-scroll col" style="gap:10px;padding-top:12px;padding-bottom:28px">
       <div class="seg-box">
         <div class="seg-thumb" style="width:calc(50% - 4px);transform:translateX(${isTech?'100%':'0%'})"></div>
@@ -14602,11 +15165,11 @@ function renderAdminSupportSection(container){
       </div>
       <div class="gcard col" style="gap:8px;padding:10px 12px">
         <label class="between" style="cursor:pointer">
-          <div class="col" style="gap:1px;flex:1"><b>🔔 Уведомления о жалобах (Telegram)</b><div class="muted" style="font-size:11px">Формат: «новая жалоба | количество»</div></div>
-          ${renderToggleHtml(`onchange="api('/api/profile',{method:'POST',body:JSON.stringify({notifySupportTg:this.checked})}).then(r=>{S.user=r.user;toast(this.checked?'Уведомления о жалобах включены 🔔':'Уведомления о жалобах отключены 🔕')})"`, u.notifySupportTg!==false)}
+          <div class="col" style="gap:1px;flex:1"><b class="row" style="gap:6px">${ic('bell',14,'#22D3EE')}<span>Уведомления о жалобах (Telegram)</span></b><div class="muted" style="font-size:11px">Формат: «новая жалоба | количество»</div></div>
+          ${renderToggleHtml(`onchange="api('/api/profile',{method:'POST',body:JSON.stringify({notifySupportTg:this.checked})}).then(r=>{S.user=r.user;toast(this.checked?'Уведомления о жалобах включены':'Уведомления о жалобах отключены')})"`, u.notifySupportTg!==false)}
         </label>
         <label class="between" style="cursor:pointer">
-          <span class="muted" style="font-size:12px">📱 Уведомления о жалобах в APK</span>
+          <span class="muted row" style="font-size:12px;gap:5px">${ic('telegram',13,'#94A3B8')}<span>Уведомления о жалобах в APK</span></span>
           ${renderToggleHtml(`onchange="api('/api/profile',{method:'POST',body:JSON.stringify({notifySupportApp:this.checked})}).then(r=>{S.user=r.user;toast('Сохранено')})"`, u.notifySupportApp!==false)}
         </label>
       </div>
@@ -14616,7 +15179,7 @@ function renderAdminSupportSection(container){
         const isUrgentPrem = isPrem && (t.status==='PENDING' || t.status==='IN_REVIEW');
         const urgentBadge = isUrgentPrem ? `<span title="Приоритет Premium — ожидает ответа" style="display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;border-radius:50%;background:#EF4444;color:#fff;font-weight:900;font-size:13px;flex-shrink:0;box-shadow:0 0 10px rgba(239,68,68,.55)">!</span>` : '';
         return `<div class="gcard pressable col sup-card-glass" style="gap:6px;cursor:pointer;--st-c1:${sm.c1};--st-c2:${sm.c2};border-color:${isUrgentPrem?'rgba(239,68,68,.78)':(isPrem?'rgba(255,193,7,.65)':sm.border)}" onclick="openSupportTicketFullscreen(${t.id},true)">
-          <div class="between" style="gap:6px"><div class="row" style="gap:6px;min-width:0;flex:1">${urgentBadge}<b style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(t.authorName)} (@${esc(t.authorLogin)})</b></div><div class="row" style="gap:5px;flex-shrink:0">${isPrem?'<span class="badge b-prem">⭐ PREMIUM</span>':''}<span class="badge" style="background:${sm.badge}30;color:#F8FAFC;border:1px solid ${sm.border}">${esc(sm.label)}</span></div></div>
+          <div class="between" style="gap:6px"><div class="row" style="gap:6px;min-width:0;flex:1">${urgentBadge}<b style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(t.authorName)} (@${esc(t.authorLogin)})</b></div><div class="row" style="gap:5px;flex-shrink:0">${isPrem?`<span class="badge b-prem">${ic('star',11,'#FFD54F')} PREMIUM</span>`:''}<span class="badge" style="background:${sm.badge}30;color:#F8FAFC;border:1px solid ${sm.border}">${esc(sm.label)}</span></div></div>
           <div class="muted">${esc(t.category)} • ${esc(t.createdAt)}</div>
           <div style="display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden">${esc(t.message)}</div>
           ${t.adminReply?`<div style="color:var(--emerald);font-size:12.5px">Ответ (${esc(t.reviewerName||'Поддержка GDZgo')}): ${esc(t.adminReply)}</div>`:''}
@@ -14653,14 +15216,14 @@ function openSupportTicketFullscreen(tid, isAdminMode=false){
     <div class="support-aurora"><div class="sup-orb o1"></div><div class="sup-orb o2"></div><div class="sup-shimmer"></div></div>
     <div class="between" style="padding:12px 14px;border-bottom:1px solid rgba(255,255,255,.16);background:rgba(7,10,17,.36);flex-shrink:0">
       <div class="row" style="flex:1;min-width:0">
-        <button class="btn btn-ghost btn-sm" style="min-width:38px;border-color:rgba(255,255,255,.28);color:#fff" onclick="closeSupportFullscreen()">←</button>
+        <button class="btn btn-ghost btn-sm" style="min-width:38px;border-color:rgba(255,255,255,.28);color:#fff" onclick="closeSupportFullscreen()">${ic('arrowL',15)}</button>
         ${isPremUrgent?'<span style="display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:50%;background:#EF4444;color:#fff;font-weight:900;font-size:13.5px;flex-shrink:0">!</span>':''}
         <div style="min-width:0">
           <div style="font-weight:800;font-size:15.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Тикет #${t.id} • ${esc(t.category)}</div>
           <div class="muted" style="font-size:11.5px">${esc(t.createdAt)}</div>
         </div>
       </div>
-      <div class="row" style="gap:5px;flex-shrink:0">${t.authorIsPremium?'<span class="badge b-prem">⭐ PREMIUM</span>':''}<span class="badge" style="background:${sm.badge};color:#fff;border:1px solid rgba(255,255,255,.45);flex-shrink:0">${esc(sm.label)}</span></div>
+      <div class="row" style="gap:5px;flex-shrink:0">${t.authorIsPremium?`<span class="badge b-prem">${ic('star',11,'#FFD54F')} PREMIUM</span>`:''}<span class="badge" style="background:${sm.badge};color:#fff;border:1px solid rgba(255,255,255,.45);flex-shrink:0">${esc(sm.label)}</span></div>
     </div>
     <div style="flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:14px;display:flex;flex-direction:column;gap:12px">
       ${t.authorName ? `<div class="gcard between" style="${isAdminMode && t.authorId?'cursor:pointer':''}" ${isAdminMode && t.authorId?`onclick="closeSupportFullscreen();openUserAuditModal(${t.authorId})"`:''}>
@@ -14668,28 +15231,28 @@ function openSupportTicketFullscreen(tid, isAdminMode=false){
         ${isAdminMode && t.authorId?'<span style="color:var(--cyan);font-size:12px;font-weight:700">Профиль →</span>':''}
       </div>`:''}
       <div class="gcard col" style="gap:8px">
-        <b style="font-size:12.5px;color:#BAE6FD">📝 Сообщение обращения</b>
+        <b class="row" style="font-size:12.5px;color:#BAE6FD;gap:6px">${ic('file',14,'#BAE6FD')}<span>Сообщение обращения</span></b>
         <div style="white-space:pre-wrap;line-height:1.5;font-size:14.5px">${esc(t.message)}</div>
         ${t.hasMedia?`<img src="${esc(blobUrl('/api/support/tickets/'+t.id+'/media'))}" style="max-height:240px;max-width:100%;object-fit:contain;border-radius:12px;cursor:pointer;margin-top:4px" onclick="openLightbox('${esc(blobUrl('/api/support/tickets/'+t.id+'/media'))}','Вложение тикета #${t.id}',false)"/>`:''}
       </div>
       ${t.adminReply ? `<div class="gcard col" style="gap:6px;border-color:rgba(16,185,129,.55)">
-        <div class="between"><b style="color:#6EE7B7">💬 Ответ поддержки</b><span class="muted">${esc(t.reviewerName||'Поддержка GDZgo')}</span></div>
+        <div class="between"><b class="row" style="color:#6EE7B7;gap:6px">${ic('chat',14,'#6EE7B7')}<span>Ответ поддержки</span></b><span class="muted">${esc(t.reviewerName||'Поддержка GDZgo')}</span></div>
         <div style="white-space:pre-wrap;line-height:1.48">${esc(t.adminReply)}</div>
-      </div>` : (t.reviewerName && String(t.status).toUpperCase()==='IN_REVIEW' ? `<div class="gcard muted">👀 Рассматривает: <b>${esc(t.reviewerName)}</b></div>` : '')}
+      </div>` : (t.reviewerName && String(t.status).toUpperCase()==='IN_REVIEW' ? `<div class="gcard muted row" style="gap:6px">${ic('eye',14,'#93C5FD')}<span>Рассматривает: <b>${esc(t.reviewerName)}</b></span></div>` : '')}
       ${canReply ? `<div class="gcard col" style="gap:10px">
-        <b>🛠️ Ответ и смена статуса</b>
+        <b class="row" style="gap:6px">${ic('wrench',14,'#22D3EE')}<span>Ответ и смена статуса</span></b>
         <textarea id="fsSupReplyTxt" class="txtarea" rows="4" placeholder="Введите ответ пользователю...">${esc(t.adminReply||'')}</textarea>
         <label class="between" style="cursor:pointer">
-          <div class="col" style="gap:2px;flex:1"><b>🕶️ Скрыть свой ник при ответе</b><div class="muted" style="font-size:11.5px">Пользователь увидит «Поддержка GDZgo» вместо вашего ника</div></div>
+          <div class="col" style="gap:2px;flex:1"><b class="row" style="gap:6px">${ic('ghost',14,'#A78BFA')}<span>Скрыть свой ник при ответе</span></b><div class="muted" style="font-size:11.5px">Пользователь увидит «Поддержка GDZgo» вместо вашего ника</div></div>
           ${renderToggleHtml(`onchange="S._hideSupportNick=this.checked"`, S._hideSupportNick)}
         </label>
         <div class="row">
-          <button class="btn btn-sm" style="flex:1;background:#3B82F6;color:#fff" onclick="submitSupportFsReply(${t.id},'IN_REVIEW')">🔵 На рассмотрении</button>
-          <button class="btn btn-sm" style="flex:1;background:#10B981;color:#03150B" onclick="submitSupportFsReply(${t.id},'APPROVED')">🟢 Одобрить</button>
+          <button class="btn btn-sm" style="flex:1;background:#3B82F6;color:#fff" onclick="submitSupportFsReply(${t.id},'IN_REVIEW')">${ic('orbBlue',12)}<span>На рассмотрении</span></button>
+          <button class="btn btn-sm" style="flex:1;background:#10B981;color:#03150B" onclick="submitSupportFsReply(${t.id},'APPROVED')">${ic('orbGreen',12)}<span>Одобрить</span></button>
         </div>
         <div class="row">
-          <button class="btn btn-sm" style="flex:1;background:#EF4444;color:#fff" onclick="submitSupportFsReply(${t.id},'REJECTED')">🔴 Отказать</button>
-          <button class="btn btn-sm" style="flex:1;background:#8B5CF6;color:#fff" onclick="submitSupportFsReply(${t.id},'TECH_SECTION')">🟣 В тех. раздел</button>
+          <button class="btn btn-sm" style="flex:1;background:#EF4444;color:#fff" onclick="submitSupportFsReply(${t.id},'REJECTED')">${ic('orbRed',12)}<span>Отказать</span></button>
+          <button class="btn btn-sm" style="flex:1;background:#8B5CF6;color:#fff" onclick="submitSupportFsReply(${t.id},'TECH_SECTION')">${ic('orbPurple',12)}<span>В тех. раздел</span></button>
         </div>
       </div>` : ''}
     </div>
@@ -14712,80 +15275,80 @@ async function renderAdminSpecialSection(container){
   const u = S.user, st = S.settings || {}, p = u.permissions || {};
   let superUser = '';
   if (u.isAdmin){ try{ superUser = (await api('/api/mini-admin/superadmin-info')).username || ''; }catch(_){} }
-  const sw = (k, lbl, sub, allowed) => allowed ? `<label class="gcard between" style="cursor:pointer"><div style="flex:1"><b>${lbl}</b><div class="muted">${sub}</div></div>${renderToggleHtml(`onchange="updSys({${k}:this.checked})"`, st[k])}</label>` : '';
+  const sw = (k, lbl, sub, allowed) => allowed ? `<label class="gcard between" style="cursor:pointer"><div style="flex:1"><b class="row" style="gap:6px">${lbl}</b><div class="muted">${sub}</div></div>${renderToggleHtml(`onchange="updSys({${k}:this.checked})"`, st[k])}</label>` : '';
   const canFloatKill = u.isAdmin || p.toggleMaintenance || p.toggleFloatingMiniApp;
   container.innerHTML = `<div class="admin-subscreen">
-    ${adminSubHdr('⚡ Спец.действия')}
+    ${adminSubHdr(`${ic('bolt',16,'#FACC15')}<span>Спец.действия</span>`)}
     <div class="screen-scroll col" style="gap:10px;padding-top:12px;padding-bottom:28px">
-      ${sw('maintenanceEnabled','🛠️ Технический режим','Закрывает вход обычным ученикам', u.isAdmin||p.toggleMaintenance)}
-      ${sw('maintenanceAllowModerators','Пускать модераторов','При тех.работах', u.isAdmin||p.toggleMaintenance)}
-      ${sw('maintenanceAllowFastConnect','Разрешить FastConnect','Пропуск по праву', u.isAdmin||p.toggleMaintenance)}
-      ${sw('aiGlobalDisabled','🤖 Выключить нейросеть','Закрывает ИИ всем кроме админа', u.isAdmin||p.toggleAiDisabled)}
-      ${sw('aiDetailedDisabled','Выключить Развёрнутый ИИ','', u.isAdmin||p.toggleAiDetailedMode)}
-      ${sw('aiBriefDisabled','Выключить Краткий ИИ','', u.isAdmin||p.toggleAiBriefMode)}
-      ${sw('snowEnabled','❄️ Новогодний снег','', u.isAdmin||p.toggleSnowMode)}
-      ${sw('halloweenEnabled','🎃 Хеллоуин режим','', u.isAdmin||p.toggleHalloweenMode)}
-      ${sw('summerEnabled','🌊 Режим лета','', u.isAdmin||p.toggleSummerMode)}
-      ${sw('springEnabled','🌱 Режим весны','', u.isAdmin||p.toggleSpringMode)}
-      ${sw('autumnEnabled','🍂 Режим осени','', u.isAdmin||p.toggleAutumnMode)}
+      ${sw('maintenanceEnabled',`${ic('wrench',14,'#38BDF8')}<span>Технический режим</span>`,'Закрывает вход обычным ученикам', u.isAdmin||p.toggleMaintenance)}
+      ${sw('maintenanceAllowModerators','<span>Пускать модераторов</span>','При тех.работах', u.isAdmin||p.toggleMaintenance)}
+      ${sw('maintenanceAllowFastConnect','<span>Разрешить FastConnect</span>','Пропуск по праву', u.isAdmin||p.toggleMaintenance)}
+      ${sw('aiGlobalDisabled',`${ic('robot',14,'#22D3EE')}<span>Выключить нейросеть</span>`,'Закрывает ИИ всем кроме админа', u.isAdmin||p.toggleAiDisabled)}
+      ${sw('aiDetailedDisabled','<span>Выключить Развёрнутый ИИ</span>','', u.isAdmin||p.toggleAiDetailedMode)}
+      ${sw('aiBriefDisabled','<span>Выключить Краткий ИИ</span>','', u.isAdmin||p.toggleAiBriefMode)}
+      ${sw('snowEnabled',`${ic('snow',14,'#7DD3FC')}<span>Новогодний снег</span>`,'', u.isAdmin||p.toggleSnowMode)}
+      ${sw('halloweenEnabled',`${ic('pumpkin',14,'#FB923C')}<span>Хеллоуин режим</span>`,'', u.isAdmin||p.toggleHalloweenMode)}
+      ${sw('summerEnabled',`${ic('wave',14,'#38BDF8')}<span>Режим лета</span>`,'', u.isAdmin||p.toggleSummerMode)}
+      ${sw('springEnabled',`${ic('flower',14,'#F472B6')}<span>Режим весны</span>`,'', u.isAdmin||p.toggleSpringMode)}
+      ${sw('autumnEnabled',`${ic('leaf',14,'#F59E0B')}<span>Режим осени</span>`,'', u.isAdmin||p.toggleAutumnMode)}
       ${canFloatKill ? `
         <div class="gcard col" style="border-color:rgba(34,211,238,.5);gap:8px">
-          <b>🧊 Жидкое стекло и плавающие тумблеры (Kill Switch)</b>
+          <b class="row" style="gap:6px">${ic('ice',14,'#38BDF8')}<span>Жидкое стекло и плавающие тумблеры (Kill Switch)</span></b>
           ${u.isAdmin ? `<label class="between" style="cursor:pointer"><span>Отключить Жидкое стекло в Mini App (ТГ)</span>${renderToggleHtml(`onchange="updSys({forceDisableGlassMiniApp:this.checked})"`, st.forceDisableGlassMiniApp)}</label>` : ''}
           ${u.isAdmin ? `<label class="between" style="cursor:pointer"><span>Отключить Жидкое стекло в APK</span>${renderToggleHtml(`onchange="updSys({forceDisableGlassApp:this.checked})"`, st.forceDisableGlassApp)}</label>` : ''}
-          <label class="between" style="cursor:pointer"><div class="col" style="gap:2px;flex:1"><span>🌀 Откл. плавающие тумблеры и слайдеры (ТГ)</span><div class="muted" style="font-size:11px">Принудительно отключает эффект для всех пользователей Mini App</div></div>${renderToggleHtml(`onchange="updSys({forceDisableFloatingMiniApp:this.checked})"`, st.forceDisableFloatingMiniApp)}</label>
+          <label class="between" style="cursor:pointer"><div class="col" style="gap:2px;flex:1"><span class="row" style="gap:6px">${ic('sliders',13,'#22D3EE')}<span>Откл. плавающие тумблеры и слайдеры (ТГ)</span></span><div class="muted" style="font-size:11px">Принудительно отключает эффект для всех пользователей Mini App</div></div>${renderToggleHtml(`onchange="updSys({forceDisableFloatingMiniApp:this.checked})"`, st.forceDisableFloatingMiniApp)}</label>
         </div>
       ` : ''}
       ${u.isAdmin?`
         <div class="gcard col" style="border-color:rgba(255,107,107,.5);gap:8px">
-          <b>📱 Вход и регистрация через Telegram</b>
+          <b class="row" style="gap:6px">${ic('telegram',14,'#38BDF8')}<span>Вход и регистрация через Telegram</span></b>
           <div class="muted" style="font-size:11.5px">Закрепление аккаунта в Настройках для уведомлений остаётся доступным</div>
           <label class="between" style="cursor:pointer"><span>Отключить везде (APK + Telegram)</span>${renderToggleHtml(`onchange="updSys({tgAuthDisabledApk:this.checked,tgAuthDisabledMiniApp:this.checked},true)"`, st.tgAuthDisabledApk&&st.tgAuthDisabledMiniApp)}</label>
           <label class="between" style="cursor:pointer"><span>Отключить для APK</span>${renderToggleHtml(`onchange="updSys({tgAuthDisabledApk:this.checked},true)"`, st.tgAuthDisabledApk)}</label>
           <label class="between" style="cursor:pointer"><span>Отключить для Telegram (Mini App / Web)</span>${renderToggleHtml(`onchange="updSys({tgAuthDisabledMiniApp:this.checked},true)"`, st.tgAuthDisabledMiniApp)}</label>
         </div>
         <div class="gcard col" style="border-color:rgba(255,193,7,.5);gap:8px">
-          <b>💳 Отключение способов оплаты (APK / Telegram)</b>
+          <b class="row" style="gap:6px">${ic('wallet',14,'#FBBF24')}<span>Отключение способов оплаты (APK / Telegram)</span></b>
           <div style="border-top:1px solid rgba(255,255,255,.08);padding-top:6px" class="col">
-            <b>🪙 Монеты</b>
+            <b class="row" style="gap:5px">${ic('coin',13,'#FBBF24')}<span>Монеты</span></b>
             <label class="between" style="cursor:pointer"><span>Отключить везде</span>${renderToggleHtml(`onchange="updSys({payCoinsDisabledApk:this.checked,payCoinsDisabledTg:this.checked},true)"`, st.payCoinsDisabledApk&&st.payCoinsDisabledTg)}</label>
             <label class="between" style="cursor:pointer"><span>Отключить в APK</span>${renderToggleHtml(`onchange="updSys({payCoinsDisabledApk:this.checked},true)"`, st.payCoinsDisabledApk)}</label>
             <label class="between" style="cursor:pointer"><span>Отключить в Telegram</span>${renderToggleHtml(`onchange="updSys({payCoinsDisabledTg:this.checked},true)"`, st.payCoinsDisabledTg)}</label>
           </div>
           <div style="border-top:1px solid rgba(255,255,255,.08);padding-top:6px" class="col">
-            <b>💎 GRAM (TON / Gram Wallet / @wallet)</b>
+            <b class="row" style="gap:5px">${ic('gem',13,'#38BDF8')}<span>GRAM (TON / Gram Wallet / @wallet)</span></b>
             <label class="between" style="cursor:pointer"><span>Отключить везде</span>${renderToggleHtml(`onchange="updSys({payGramDisabledApk:this.checked,payGramDisabledTg:this.checked},true)"`, st.payGramDisabledApk&&st.payGramDisabledTg)}</label>
             <label class="between" style="cursor:pointer"><span>Отключить в APK</span>${renderToggleHtml(`onchange="updSys({payGramDisabledApk:this.checked},true)"`, st.payGramDisabledApk)}</label>
             <label class="between" style="cursor:pointer"><span>Отключить в Telegram</span>${renderToggleHtml(`onchange="updSys({payGramDisabledTg:this.checked},true)"`, st.payGramDisabledTg)}</label>
           </div>
           <div style="border-top:1px solid rgba(255,255,255,.08);padding-top:6px" class="col">
-            <b>⭐ Telegram Stars</b>
+            <b class="row" style="gap:5px">${ic('star',13,'#FFD54F')}<span>Telegram Stars</span></b>
             <label class="between" style="cursor:pointer"><span>Отключить везде</span>${renderToggleHtml(`onchange="updSys({payStarsDisabledApk:this.checked,payStarsDisabledTg:this.checked},true)"`, st.payStarsDisabledApk&&st.payStarsDisabledTg)}</label>
             <label class="between" style="cursor:pointer"><span>Отключить в APK</span>${renderToggleHtml(`onchange="updSys({payStarsDisabledApk:this.checked},true)"`, st.payStarsDisabledApk)}</label>
             <label class="between" style="cursor:pointer"><span>Отключить в Telegram</span>${renderToggleHtml(`onchange="updSys({payStarsDisabledTg:this.checked},true)"`, st.payStarsDisabledTg)}</label>
           </div>
         </div>
         <div class="gcard col">
-          <b>⭐ Настройки Telegram Stars & Оплаты</b>
+          <b class="row" style="gap:6px">${ic('star',14,'#FFD54F')}<span>Настройки Telegram Stars & Оплаты</span></b>
           <input id="spBot" class="inp" placeholder="Username бота (без @)" value="${esc(st.starsBotUsername||'')}"/>
           <div class="row"><input id="sp10" type="number" class="inp" title="10д Stars" value="${st.stars10dPrice||50}"/><input id="sp30" type="number" class="inp" title="30д Stars" value="${st.stars30dPrice||100}"/><input id="spCps" type="number" step="0.5" class="inp" title="Монет за 1 Star" value="${st.coinsPerStar||5}"/></div>
           <div class="row"><input id="spGram" type="number" step="0.1" class="inp" title="Курс Gram ₽" value="${st.gramRubRate||350}"/><input id="spTon" class="inp" placeholder="TON кошелёк" value="${esc(st.tonWalletAddress||'')}"/></div>
-          <label class="between" style="cursor:pointer"><span>🧪 Тестовый режим оплат (Sandbox)</span>${renderToggleHtml('id="spSbx"', st.paymentSandbox)}</label>
+          <label class="between" style="cursor:pointer"><span>Тестовый режим оплат (Sandbox)</span>${renderToggleHtml('id="spSbx"', st.paymentSandbox)}</label>
           <button class="btn btn-cyan btn-sm" onclick="updSys({starsBotUsername:document.getElementById('spBot').value,stars10dPrice:Number(document.getElementById('sp10').value),stars30dPrice:Number(document.getElementById('sp30').value),coinsPerStar:Number(document.getElementById('spCps').value),gramRubRate:Number(document.getElementById('spGram').value),tonWalletAddress:document.getElementById('spTon').value,paymentSandbox:document.getElementById('spSbx').checked})">Сохранить тарифы и кошелёк</button>
         </div>
         <div class="gcard col" style="border-color:rgba(255,193,7,.45)">
-          <b>🔐 Супер-Администратор панели /admin</b>
+          <b class="row" style="gap:6px">${ic('lock',14,'#FBBF24')}<span>Супер-Администратор панели /admin</span></b>
           <div class="muted">Текущий логин: ${esc(superUser||'ещё не создан')}</div>
           <input id="saLogin" class="inp" placeholder="Новый логин Super-Admin" value="${esc(superUser)}"/>
           <input id="saPass" type="password" class="inp" placeholder="Новый пароль"/>
-          <button class="btn btn-gold btn-sm" onclick="api('/api/mini-admin/reset-superadmin',{method:'POST',body:JSON.stringify({username:document.getElementById('saLogin').value,password:document.getElementById('saPass').value})}).then(()=>{toast('Доступ Super-Admin обновлён ✅');renderAdminSpecialSection(document.getElementById('tabStage'));}).catch(e=>toast(e.message,'err'))">Сохранить логин и пароль</button>
+          <button class="btn btn-gold btn-sm" onclick="api('/api/mini-admin/reset-superadmin',{method:'POST',body:JSON.stringify({username:document.getElementById('saLogin').value,password:document.getElementById('saPass').value})}).then(()=>{toast('Доступ Super-Admin обновлён');renderAdminSpecialSection(document.getElementById('tabStage'));}).catch(e=>toast(e.message,'err'))">Сохранить логин и пароль</button>
         </div>
       `:''}
     </div>
   </div>`;
 }
 async function updSys(patch, refreshAdmin=false){
-  try{ const r = await api('/api/mini-admin/settings', { method:'POST', body:JSON.stringify(patch) }); S.settings = r.settings; applyThemeAndGlass(); startSeasonalRenderer(); if(refreshAdmin){ const stg=document.getElementById('tabStage'); if(stg) renderAdminSpecialSection(stg); } toast('Сохранено ✅'); }catch(e){ toast(e.message,'err'); }
+  try{ const r = await api('/api/mini-admin/settings', { method:'POST', body:JSON.stringify(patch) }); S.settings = r.settings; applyThemeAndGlass(); startSeasonalRenderer(); if(refreshAdmin){ const stg=document.getElementById('tabStage'); if(stg) renderAdminSpecialSection(stg); } toast('Сохранено'); }catch(e){ toast(e.message,'err'); }
 }
 
 // ============================================================================
@@ -14860,7 +15423,7 @@ async function switchTab(tabId){
       const newSig = _tabDataSig(targetTab);
       if (newSig === prevSig) return;
       const tag = document.activeElement && document.activeElement.tagName;
-      if (tag !== 'INPUT' && tag !== 'TEXTAREA' && !(targetTab === 'ai' && S.aiCurrent.streaming) && !(targetTab === 'chats' && S.activeRoom)){
+      if (tag !== 'INPUT' && tag !== 'TEXTAREA' && !(targetTab === 'ai' && S.aiCurrent.streaming) && !(targetTab === 'chats' && S.activeRoom) && Date.now() >= (S._pickingFileUntil || 0) && !document.getElementById('modalRoot')?.innerHTML){
         const sc = document.querySelector('#tabStage .screen-scroll');
         const prevTop = sc ? sc.scrollTop : 0;
         render();
@@ -15102,7 +15665,7 @@ async function onUserReady(){
   if (hadCache) render();
   Promise.all([loadMaterials(), loadRooms(), loadAiChats(), loadSettingsData()]).then(()=>{
     const tag = document.activeElement && document.activeElement.tagName;
-    if (!S.aiCurrent.streaming && !S.activeRoom && tag !== 'INPUT' && tag !== 'TEXTAREA' && !S._activeDragCount){
+    if (!S.aiCurrent.streaming && !S.activeRoom && tag !== 'INPUT' && tag !== 'TEXTAREA' && !S._activeDragCount && Date.now() >= (S._pickingFileUntil || 0) && !document.getElementById('modalRoot')?.innerHTML){
       const sc = document.querySelector('#tabStage .screen-scroll');
       const prevTop = sc ? sc.scrollTop : 0;
       render();
@@ -15112,7 +15675,7 @@ async function onUserReady(){
   }).catch(()=>{ if (!hadCache) render(); });
   if (S.activePollTimer) clearInterval(S.activePollTimer);
   S.activePollTimer = setInterval(async ()=>{
-    if (!S.user || S._activeDragCount > 0) return;
+    if (!S.user || S._activeDragCount > 0 || Date.now() < (S._pickingFileUntil || 0)) return;
     try{
       const r = await api('/api/heartbeat', { method:'POST', body:JSON.stringify({ deltaSec:12, device:{ model:navigator.platform, os:'iOS/Web' } }) });
       S.user = r.user; S.settings = r.settings || S.settings;
@@ -15126,7 +15689,10 @@ async function onUserReady(){
         const rm = await api(`/api/chats/${S.activeRoom.id}/messages`);
         api(`/api/chats/${S.activeRoom.id}/read`, { method:'POST' }).catch(()=>{});
         const sig = list => (list||[]).map(x=>`${x.id}:${x.isEdited}:${x.isDeleted}:${x.isReadByPeer}:${(x.reactions||[]).length}`).join('|');
-        if (sig(rm.messages) !== sig(S.roomMessages)) { S.roomMessages = rm.messages; S.roomMembers = rm.members || S.roomMembers; render(); }
+        if (sig(rm.messages) !== sig(S.roomMessages)) {
+          S.roomMessages = rm.messages; S.roomMembers = rm.members || S.roomMembers;
+          if (Date.now() >= (S._pickingFileUntil || 0) && !document.getElementById('modalRoot')?.innerHTML) render();
+        }
       }
     }catch(_){}
   }, 12000);
@@ -15295,7 +15861,7 @@ async function renderDashboard(){
         <textarea id="bcTxt" rows="3" placeholder="Текст рассылки или подпись к фото..."></textarea>
         <div class="row">
           <input id="bcPhotoUrl" placeholder="URL фото (или загрузите файл справа)" style="flex:1"/>
-          <label class="btn-ghost" style="cursor:pointer">📷 Загрузить фото<input type="file" accept="image/*" hidden id="bcFile"/></label>
+          <div class="btn-ghost" style="position:relative;overflow:hidden;display:inline-flex;align-items:center;cursor:pointer;padding:10px 15px;border-radius:11px;font-weight:700"><span>Загрузить фото</span><input type="file" accept="image/*" id="bcFile" style="position:absolute;inset:0;opacity:0;font-size:20px;cursor:pointer;margin:0;width:100%;height:100%"/></div>
           <button class="btn-gold" id="bcSend">Отправить всем</button>
         </div>
       </div>
@@ -15377,7 +15943,7 @@ async function openBotUser(tgUid){
     <h4>📩 Написать сообщение в бота</h4>
     <div style="display:flex;flex-direction:column;gap:8px">
       <textarea id="dmTxt" rows="2" placeholder="Текст сообщения..."></textarea>
-      <div class="row"><label class="btn-ghost" style="cursor:pointer">📷 Фото<input type="file" accept="image/*" hidden id="dmFile"/></label><button class="btn-cyan" id="dmSend">Отправить</button></div>
+      <div class="row"><div class="btn-ghost" style="position:relative;overflow:hidden;display:inline-flex;align-items:center;cursor:pointer;padding:10px 15px;border-radius:11px;font-weight:700"><span>Фото</span><input type="file" accept="image/*" id="dmFile" style="position:absolute;inset:0;opacity:0;font-size:20px;cursor:pointer;margin:0;width:100%;height:100%"/></div><button class="btn-cyan" id="dmSend">Отправить</button></div>
     </div>
   </div></div>`;
   document.getElementById('dmFile').onchange = async e=>{ const f=e.target.files[0]; if(f) dmPhoto=await fileB64(f); };
@@ -15436,7 +16002,7 @@ async def error_middleware(request: web.Request, handler):
 
 
 async def on_startup(app: web.Application) -> None:
-    global HTTP_SESSION, BOT_POLL_TASK, LOGIN_ALERTS_TASK
+    global HTTP_SESSION, BOT_POLL_TASK, LOGIN_ALERTS_TASK, REALTIME_NOTIFY_TASK
     HTTP_SESSION = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=45))
     init_pool()
     await run_db(lambda _: None)
@@ -15445,11 +16011,12 @@ async def on_startup(app: web.Application) -> None:
         BOT_POLL_TASK = asyncio.create_task(bot_polling_loop())
     if BOT_TOKEN:
         LOGIN_ALERTS_TASK = asyncio.create_task(login_alerts_worker())
+        REALTIME_NOTIFY_TASK = asyncio.create_task(bot2_realtime_notifications_worker())
 
 
 async def on_cleanup(app: web.Application) -> None:
-    global HTTP_SESSION, BOT_POLL_TASK, LOGIN_ALERTS_TASK, DB_POOL
-    for tsk in (BOT_POLL_TASK, LOGIN_ALERTS_TASK):
+    global HTTP_SESSION, BOT_POLL_TASK, LOGIN_ALERTS_TASK, REALTIME_NOTIFY_TASK, DB_POOL
+    for tsk in (BOT_POLL_TASK, LOGIN_ALERTS_TASK, REALTIME_NOTIFY_TASK):
         if tsk:
             tsk.cancel()
             try:
