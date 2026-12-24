@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-GDZgo — Full-Stack Single-File Render Server (Python 3.13.2)
-1:1 Feature & Visual Parity Port for iOS Telegram Mini App + Telegram Bot + /admin Portal:
+GDZai — Full-Stack Single-File Render Server (Python 3.13.2)
+1:1 Feature Parity Port for Telegram Mini App + Telegram Bot + /admin Portal:
   - Shared Aiven PostgreSQL (banka_* tables & schemas, 100% compatible with Android app)
-  - Exact GDZgo Void/Obsidian/Cyan/Gold Palette, Spring Bubble Animations & Liquid Glass Toggles
-  - Catalog (Filters, Daily 3-coin Bubble Burst, 3-min Streak Timer, Zoomable PNG & Multi-page PDF Viewer, Security Watermark, Admin Publish/Edit/Delete)
-  - AI Tutor (4-domain AiPromptRouter, Multi-photo Vision, SSE Streaming, KaTeX Math, Russian Syntax/Morpheme/Parse, AST-Sandboxed Python Matplotlib/SVG Compiler, 7 Embedded Vector Geo Maps)
-  - Messenger (DMs w/ Android direct_key parity, Groups, Voice OGG/M4A/WebM, Zoomable Photos w/ Watermark, Paid Unlocks, Payment Requests, Shared Material/AI Cards, 24 Emoji Reactions, Edit History, Pin, Forward, Clickable Profiles & Blocklist)
-  - Profile & Settings (StreakAvatarView rotating lightning, EditNameDialog w/ NickGradient only, 4-slot Background Crop Editor, Stars native openInvoice, PaymentSuccess & StreakMilestone overlays, 5 Seasonal Overlays, 7-digit Referrals, Support & Notices)
-  - Full In-App Admin Hub (all 7 sections, 7-tab User Audit, 30+ Custom Permissions, lip-accounts Wi-Fi detection, 5-slot Security Code search, Stealth Group Ghost, Special Actions, Super-Admin cred reset)
+  - Exact GDZai Void/Obsidian/Cyan/Gold Palette, Spring Bubble Animations & Liquid Glass Toggles
+  - AI Tutor (4-domain AiPromptRouter, Multi-photo Vision, Model Selector, Token Budget & Coin Exchange, SSE Streaming, KaTeX Math, Russian Syntax/Morpheme/Parse, AST-Sandboxed Python Matplotlib/SVG Compiler, 7 Embedded Vector Geo Maps)
+  - Profile & Settings (StreakAvatarView rotating lightning, EditNameDialog w/ NickGradient, Background Crop Editor, Stars native openInvoice, PaymentSuccess & StreakMilestone overlays, 5 Seasonal Overlays, 7-digit Referrals, Support & Admin Notices)
+  - Full In-App Admin Hub (Users, lip-accounts, Security Code, Background Shop, Support Tickets, Special Actions w/ Models & Subscription Tiers, User Audit, Custom Permissions, Super-Admin cred reset)
   - /admin Web Portal (Revenue Day/7d/30d/All, User spend & Stars history, Bot Chat Transcripts, Direct DM & Photo Broadcast, Moderator RBAC)
 """
 
@@ -68,7 +66,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
-log = logging.getLogger("gdzgo")
+log = logging.getLogger("gdzai")
 
 # ==============================================================================
 # 1. CONFIGURATION & CONSTANTS
@@ -79,6 +77,10 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 BOT_USERNAME = os.environ.get("BOT_USERNAME", "").strip().lstrip("@")
 OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
 OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "nvidia/nemotron-3.5-super-vl:free").strip()
+OPENROUTER_FALLBACK_MODELS = os.environ.get(
+    "OPENROUTER_FALLBACK_MODELS",
+    "google/gemma-4-31b-it:free,google/gemma-4-26b-a4b-it:free,openrouter/free",
+).strip()
 PUBLIC_URL = (
     os.environ.get("RENDER_EXTERNAL_URL")
     or os.environ.get("PUBLIC_URL")
@@ -294,6 +296,13 @@ def init_bot_tables() -> None:
                 ALTER TABLE banka_profiles_vault ADD COLUMN IF NOT EXISTS notify_chats_app BOOLEAN DEFAULT TRUE;
                 ALTER TABLE banka_profiles_vault ADD COLUMN IF NOT EXISTS notify_support_tg BOOLEAN DEFAULT TRUE;
                 ALTER TABLE banka_profiles_vault ADD COLUMN IF NOT EXISTS notify_chats_tg BOOLEAN DEFAULT TRUE;
+                ALTER TABLE banka_profiles_vault ADD COLUMN IF NOT EXISTS subscription_tier VARCHAR(16) DEFAULT 'NONE';
+                ALTER TABLE banka_profiles_vault ADD COLUMN IF NOT EXISTS ai_tokens_used BIGINT DEFAULT 0;
+                ALTER TABLE banka_profiles_vault ADD COLUMN IF NOT EXISTS ai_tokens_bonus BIGINT DEFAULT 0;
+                ALTER TABLE banka_profiles_vault ADD COLUMN IF NOT EXISTS ai_tokens_period VARCHAR(20) DEFAULT '';
+                ALTER TABLE banka_profiles_vault ADD COLUMN IF NOT EXISTS ai_photos_today INT DEFAULT 0;
+                ALTER TABLE banka_profiles_vault ADD COLUMN IF NOT EXISTS ai_photos_date VARCHAR(20) DEFAULT '';
+                UPDATE banka_profiles_vault SET subscription_tier = 'ULTRA' WHERE vip_flag = TRUE AND (subscription_tier IS NULL OR subscription_tier = '' OR subscription_tier = 'NONE');
                 CREATE INDEX IF NOT EXISTS idx_banka_profiles_tg ON banka_profiles_vault (tg_user_id) WHERE tg_user_id IS NOT NULL;
 
                 CREATE TABLE IF NOT EXISTS banka_user_sessions (
@@ -358,6 +367,9 @@ def init_bot_tables() -> None:
                 ALTER TABLE banka_system_config ADD COLUMN IF NOT EXISTS pay_gram_disabled_tg BOOLEAN DEFAULT FALSE;
                 ALTER TABLE banka_system_config ADD COLUMN IF NOT EXISTS pay_stars_disabled_apk BOOLEAN DEFAULT FALSE;
                 ALTER TABLE banka_system_config ADD COLUMN IF NOT EXISTS pay_stars_disabled_tg BOOLEAN DEFAULT FALSE;
+                ALTER TABLE banka_system_config ADD COLUMN IF NOT EXISTS bg_tab_disabled BOOLEAN DEFAULT FALSE;
+                ALTER TABLE banka_system_config ADD COLUMN IF NOT EXISTS ai_models_json TEXT DEFAULT '';
+                ALTER TABLE banka_system_config ADD COLUMN IF NOT EXISTS subscription_config_json TEXT DEFAULT '';
                 INSERT INTO banka_system_config (cfg_uid) VALUES (1) ON CONFLICT (cfg_uid) DO NOTHING;
 
                 CREATE TABLE IF NOT EXISTS banka_study_archive (
@@ -1296,6 +1308,9 @@ def full_admin_perms() -> dict[str, Any]:
         "toggleAiDetailedMode": True,
         "toggleAiBriefMode": True,
         "toggleAiDisabled": True,
+        "toggleBgTabDisabled": True,
+        "manageAiModels": True,
+        "manageSubscriptions": True,
         "toggleSnowMode": True,
         "toggleHalloweenMode": True,
         "toggleSummerMode": True,
@@ -1336,6 +1351,9 @@ def moderator_default_perms() -> dict[str, Any]:
         "toggleAiDetailedMode": False,
         "toggleAiBriefMode": False,
         "toggleAiDisabled": False,
+        "toggleBgTabDisabled": False,
+        "manageAiModels": False,
+        "manageSubscriptions": False,
         "toggleSnowMode": False,
         "toggleHalloweenMode": False,
         "toggleSummerMode": False,
@@ -1370,11 +1388,11 @@ def has_any_admin_hub(user: dict[str, Any]) -> bool:
     p = effective_perms(user)
     keys = [
         "viewUsersList", "grantPremium", "grantModerator", "banUsers", "issueWarnings",
-        "manageCoins", "sendUserMessages", "viewUserMaterials", "viewUserAiChats",
+        "manageCoins", "sendUserMessages", "viewUserAiChats",
         "viewUserWarnings", "viewUserProfileHistory", "viewUserOnlineHistory",
-        "viewSecurityCode", "editOwnContent", "editAllContent", "deleteOwnMaterials",
-        "deleteAllMaterials", "deleteAnswers", "answerSupportTickets", "viewTechSupport",
+        "viewSecurityCode", "answerSupportTickets", "viewTechSupport",
         "toggleMaintenance", "toggleAiDetailedMode", "toggleAiBriefMode", "toggleAiDisabled",
+        "toggleBgTabDisabled", "manageAiModels", "manageSubscriptions",
         "toggleSnowMode", "toggleHalloweenMode", "toggleSummerMode", "toggleSpringMode", "toggleAutumnMode",
         "toggleFloatingMiniApp",
     ]
@@ -1383,18 +1401,19 @@ def has_any_admin_hub(user: dict[str, Any]) -> bool:
 
 def count_active_perms(user: dict[str, Any]) -> int:
     if (user.get("role") or "").upper() == "ADMIN":
-        return 31
+        return 34
     p = effective_perms(user)
     if not p:
         return 0
     cnt = 0
     for k in [
-        "publishMaterials", "publishAnswers", "deleteAnswers", "viewSecurityCode",
+        "viewSecurityCode",
         "viewUsersList", "grantPremium", "grantModerator", "banUsers", "issueWarnings",
-        "manageCoins", "viewUserMaterials", "viewUserAiChats", "viewUserWarnings",
+        "manageCoins", "viewUserAiChats", "viewUserWarnings",
         "viewUserProfileHistory", "viewUserOnlineHistory", "sendUserMessages",
         "answerSupportTickets", "viewTechSupport", "toggleMaintenance", "fastConnect",
         "toggleAiDetailedMode", "toggleAiBriefMode", "toggleAiDisabled",
+        "toggleBgTabDisabled", "manageAiModels", "manageSubscriptions",
         "toggleSnowMode", "toggleHalloweenMode", "toggleSummerMode",
         "toggleSpringMode", "toggleAutumnMode", "toggleFloatingMiniApp",
     ]:
@@ -2823,17 +2842,17 @@ def _invoice_meta_for_order(order: dict[str, Any]) -> tuple[str, str, str]:
     code = order.get("pay_code", "")
     if kind == "BACKGROUND":
         bg_title = (order.get("bg_title") or f"Фон #{order.get('target_bg_id', 0)}").strip()
-        title = f"Фон профиля GDZgo"
+        title = "Фон профиля GDZai"
         desc = f"Покупка эксклюзивного фона «{bg_title}» (заказ {code})"
     elif kind == "COINS":
         coins = int(order.get("coins_amount") or 0)
-        title = f"{coins} монет GDZgo"
-        desc = f"Пополнение баланса на {coins} монет в GDZgo (заказ {code})"
+        title = f"{coins} монет GDZai"
+        desc = f"Пополнение баланса на {coins} монет в GDZai (заказ {code})"
     else:
         days = int(order.get("plan_days") or 30)
-        title = f"GDZgo Premium — {days} дн."
-        desc = f"Подписка GDZgo Premium на {days} дней (заказ {code})"
-    return title[:32], desc[:255], f"gdzgo_stars_{code}"
+        title = f"GDZai Premium — {days} дн."
+        desc = f"Подписка GDZai Premium на {days} дней (заказ {code})"
+    return title[:32], desc[:255], f"gdzai_stars_{code}"
 
 
 async def tg_create_stars_invoice_link(order: dict[str, Any]) -> str:
@@ -3011,7 +3030,7 @@ BOT2_STATES: dict[int, dict[str, Any]] = {}
 def _miniapp_keyboard() -> dict[str, Any]:
     rows: list[list[dict[str, Any]]] = []
     if PUBLIC_URL:
-        rows.append([{"text": "🚀 Открыть GDZgo", "web_app": {"url": PUBLIC_URL}}])
+        rows.append([{"text": "🚀 Открыть GDZai", "web_app": {"url": PUBLIC_URL}}])
     rows.append([{"text": "💎 Магазин (GRAM / @wallet / Stars)", "callback_data": "bot_shop:menu"}])
     rows.append([{"text": "🔔 Уведомления", "callback_data": "notif:menu"}])
     return {"inline_keyboard": rows}
@@ -3044,12 +3063,12 @@ def _bot2_get_linked_gdz_user(conn: psycopg.Connection, tg_uid: int) -> Optional
 def _bot2_describe_gram_order(row: dict[str, Any]) -> str:
     kind = str(row.get("order_kind") or "PREMIUM").upper()
     if kind == "COINS":
-        return f"🪙 {int(row.get('coins_amount') or 0)} монет GDZgo"
+        return f"🪙 {int(row.get('coins_amount') or 0)} монет GDZai"
     if kind == "BACKGROUND":
         bg_title = str(row.get("bg_title") or f"Фон #{int(row.get('target_bg_id') or 0)}")
         return f"🎨 Фон «{bg_title}»"
     days = max(1, int(row.get("plan_days") or 30))
-    return f"👑 GDZgo Premium ({days} дн.)"
+    return f"👑 GDZai Premium ({days} дн.)"
 
 
 def _bot2_get_shop_pricing(conn: psycopg.Connection) -> dict[str, Any]:
@@ -3287,10 +3306,10 @@ async def _bot2_send_need_link(chat_id: int) -> None:
         [{"text": "✨ Войти / создать TG-профиль сейчас", "callback_data": "bot_shop:auto_tg"}],
     ]
     if PUBLIC_URL:
-        rows.append([{"text": "🚀 Открыть GDZgo Mini App", "web_app": {"url": PUBLIC_URL}}])
+        rows.append([{"text": "🚀 Открыть GDZai Mini App", "web_app": {"url": PUBLIC_URL}}])
     await tg_send_text(
         chat_id,
-        "🔗 <b>Сначала привяжите аккаунт GDZgo</b>\n\n"
+        "🔗 <b>Сначала привяжите аккаунт GDZai</b>\n\n"
         "Отправьте команду <code>/link ваш_логин ваш_пароль</code>, либо нажмите кнопку ниже чтобы войти/создать профиль через Telegram:",
         reply_markup={"inline_keyboard": rows},
     )
@@ -3309,7 +3328,7 @@ async def _bot2_send_shop_menu(chat_id: int, gdz_user: dict[str, Any]) -> None:
         return
     disc_txt = f" (скидка -{pr['discount_pct']}%)" if pr["discount_pct"] > 0 else ""
     text = (
-        f"🛒 <b>Магазин GDZgo</b>\n"
+        f"🛒 <b>Магазин GDZai</b>\n"
         f"Аккаунт: <code>@{html_lib.escape(str(gdz_user['entry_tag']))}</code> • Баланс: <b>{int(gdz_user.get('vault_tokens') or 0)} 🪙</b>\n\n"
         f"Выберите способ оплаты{disc_txt}:"
     )
@@ -3405,7 +3424,7 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
         pcq = update["pre_checkout_query"]
         pcq_id = pcq.get("id")
         payload = pcq.get("invoice_payload") or ""
-        pay_code = payload.replace("gdzgo_stars_", "").strip()
+        pay_code = payload.replace("gdzai_stars_", "").replace("gdzgo_stars_", "").strip()
 
         def _chk(conn):
             with conn.cursor() as cur:
@@ -3600,7 +3619,7 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
             await tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Вход отклонён" if rejected else "Запрос не активен"})
             if rejected and chat_id and msg_id:
                 await tg_api("editMessageReplyMarkup", {"chat_id": chat_id, "message_id": msg_id, "reply_markup": {"inline_keyboard": []}})
-                await tg_send_text(int(chat_id), "❌ <b>Запрос на вход в GDZgo отклонён.</b>")
+                await tg_send_text(int(chat_id), "❌ <b>Запрос на вход в GDZai отклонён.</b>")
         elif data == "bot_shop:auto_tg":
             pr_chk = await run_db(_bot2_get_shop_pricing)
             if bool(pr_chk.get("tg_auth_disabled_miniapp")):
@@ -3850,7 +3869,7 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
         elif data in ("notif:menu", "notif:toggle_chats", "notif:toggle_support", "notif:mute_chats", "notif:mute_support"):
             gdz_u = await run_db(lambda c: _bot2_get_linked_gdz_user(c, cb_tg_uid))
             if not gdz_u:
-                await tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Сначала привяжите аккаунт GDZgo (/link или Mini App)", "show_alert": True})
+                await tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Сначала привяжите аккаунт GDZai (/link или Mini App)", "show_alert": True})
                 return
             uid_b = int(gdz_u["rec_uid"])
 
@@ -3955,7 +3974,7 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
         sp = msg["successful_payment"]
         payload = sp.get("invoice_payload") or ""
         charge_id = sp.get("telegram_payment_charge_id") or ""
-        pay_code = payload.replace("gdzgo_stars_", "").strip()
+        pay_code = payload.replace("gdzai_stars_", "").replace("gdzgo_stars_", "").strip()
 
         def _paid(conn):
             upsert_bot_user(conn, from_u)
@@ -3965,7 +3984,7 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
 
         res = await run_db(_paid)
         if res.get("ok"):
-            await tg_send_text(chat_id, f"✅ <b>Оплата прошла успешно!</b>\nЗаказ <b>{html_lib.escape(pay_code)}</b> активирован. Откройте приложение GDZgo!", reply_markup=_miniapp_keyboard())
+            await tg_send_text(chat_id, f"✅ <b>Оплата прошла успешно!</b>\nЗаказ <b>{html_lib.escape(pay_code)}</b> активирован. Откройте приложение GDZai!", reply_markup=_miniapp_keyboard())
         else:
             await tg_send_text(chat_id, "⚠️ Платёж получен, но возникла ошибка активации. Напишите в поддержку в приложении.")
         return
@@ -4038,15 +4057,15 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
             return
 
         welcome = (
-            "⚡ <b>Добро пожаловать в GDZgo!</b>\n\n"
+            "⚡ <b>Добро пожаловать в GDZai!</b>\n\n"
             "Открывай приложение прямо в Telegram (Mini App):\n"
-            "• Каталог материалов, фото и PDF с масштабированием\n"
             "• Умный ИИ-репетитор (Формулы, Python-чертежи, Атлас, Русский)\n"
-            "• Мессенджер, классовые чаты, Telegram Stars и оплата GRAM\n\n"
+            "• Подписки Plus и Ultra, выбор моделей ИИ и обмен монет на токены\n"
+            "• Уведомления о жалобах, Telegram Stars и оплата GRAM\n\n"
             "Команды:\n"
             "<code>/shop</code> — магазин (Stars, GRAM Wallet, @wallet)\n"
             "<code>/gram</code> — оплата в GRAM (Gram Wallet и @wallet)\n"
-            "<code>/notify</code> — настройки уведомлений о ЛС, чатах и жалобах\n"
+            "<code>/notify</code> — настройки уведомлений о жалобах и статусах\n"
             "<code>/link логин пароль</code> — закрепить аккаунт за Telegram для входа без пароля\n"
             "<code>/unlink</code> — открепить аккаунт от Telegram\n"
             "<code>/pay КОД</code> — оплатить заказ Telegram Stars"
@@ -4120,7 +4139,7 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
         if linked:
             await tg_send_text(chat_id, f"✅ Аккаунт <b>@{html_lib.escape(linked['entry_tag'])}</b> ({html_lib.escape(linked['title_first'])} {html_lib.escape(linked['title_last'])}) закреплён за вашим Telegram! Теперь в него можно входить без пароля.", reply_markup=_miniapp_keyboard())
         else:
-            await tg_send_text(chat_id, "❌ Неверный логин или пароль аккаунта GDZgo.")
+            await tg_send_text(chat_id, "❌ Неверный логин или пароль аккаунта GDZai.")
         return
 
     if text.startswith("/unlink"):
@@ -4129,7 +4148,7 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
                 cur.execute("UPDATE banka_profiles_vault SET tg_user_id=NULL WHERE tg_user_id=%s", (tg_uid,))
                 cur.execute("UPDATE banka_bot_users SET gdz_user_id=0, gdz_login='', linked_gdz_uid=0, linked_gdz_login='' WHERE tg_user_id=%s", (tg_uid,))
         await run_db(_unlink)
-        await tg_send_text(chat_id, "🔓 Закрепление аккаунта GDZgo за вашим Telegram снято.", reply_markup=_miniapp_keyboard())
+        await tg_send_text(chat_id, "🔓 Закрепление аккаунта GDZai за вашим Telegram снято.", reply_markup=_miniapp_keyboard())
         return
 
     if text.startswith("/pay"):
@@ -4184,7 +4203,7 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
                 await tg_send_stars_invoice(chat_id, ord_r)
         return
 
-    reply = "Нажмите кнопку ниже, чтобы открыть GDZgo Mini App или магазин (GRAM / @wallet / Stars), либо отправьте <code>/link логин пароль</code>."
+    reply = "Нажмите кнопку ниже, чтобы открыть GDZai Mini App или магазин (GRAM / @wallet / Stars), либо отправьте <code>/link логин пароль</code>."
     await tg_send_text(chat_id, reply, reply_markup=_miniapp_keyboard())
 
 
@@ -4245,7 +4264,90 @@ USER_COLS = (
     "device_kernel", "last_wifi_ssid", "wifi_history_json", "privacy_messages", "privacy_online",
     "active_bg_id", "bg_crops_json", "tg_user_id",
     "notify_support_app", "notify_chats_app", "notify_support_tg", "notify_chats_tg",
+    "subscription_tier", "ai_tokens_used", "ai_tokens_bonus", "ai_tokens_period",
+    "ai_photos_today", "ai_photos_date",
 )
+
+DEFAULT_AI_MODELS: list[dict[str, Any]] = [
+    {"id": "nvidia/nemotron-3.5-super-vl:free", "customName": "GDZ 3.5 Ultra", "enabled": True, "hidden": False, "minTier": "ALL", "supportsText": True, "supportsMedia": True, "supportsVoice": True},
+    {"id": "nvidia/nemotron-3-ultra-550b-a55b:free", "customName": "GDZ 3 Ultra", "enabled": True, "hidden": False, "minTier": "ALL", "supportsText": True, "supportsMedia": False, "supportsVoice": False},
+    {"id": "nvidia/nemotron-3.5-lightning:free", "customName": "GDZ 3.5 Lite", "enabled": True, "hidden": False, "minTier": "ALL", "supportsText": True, "supportsMedia": False, "supportsVoice": False},
+    {"id": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", "customName": "GDZ 3 Lite", "enabled": True, "hidden": False, "minTier": "ALL", "supportsText": True, "supportsMedia": True, "supportsVoice": True},
+]
+
+DEFAULT_SUBSCRIPTION_CONFIG: dict[str, dict[str, Any]] = {
+    "NONE": {"monthlyRubPrice": 0.0, "discount3mPercent": 0, "discount6mPercent": 0, "tokenLimit": 50000, "unlimitedTokens": False, "aiDisabledForTier": False, "dailyPhotoLimit": 10, "unlimitedPhotos": False, "tokensPerCoin": 500, "allowDetailedMode": True, "allowBriefMode": True},
+    "PLUS": {"monthlyRubPrice": 129.0, "discount3mPercent": 10, "discount6mPercent": 20, "tokenLimit": 350000, "unlimitedTokens": False, "aiDisabledForTier": False, "dailyPhotoLimit": 50, "unlimitedPhotos": False, "tokensPerCoin": 1000, "allowDetailedMode": True, "allowBriefMode": True},
+    "ULTRA": {"monthlyRubPrice": 249.0, "discount3mPercent": 15, "discount6mPercent": 25, "tokenLimit": 1500000, "unlimitedTokens": False, "aiDisabledForTier": False, "dailyPhotoLimit": 0, "unlimitedPhotos": True, "tokensPerCoin": 2000, "allowDetailedMode": True, "allowBriefMode": True},
+}
+
+
+def current_msk_month() -> str:
+    return (datetime.now(timezone.utc) + timedelta(hours=3)).strftime("%Y-%m")
+
+
+def parse_ai_models(raw_json: Any) -> list[dict[str, Any]]:
+    parsed = parse_json_safe(raw_json, [])
+    by_id: dict[str, dict[str, Any]] = {}
+    if isinstance(parsed, list):
+        for item in parsed:
+            if isinstance(item, dict) and item.get("id"):
+                mid = str(item["id"]).strip()
+                by_id[mid] = item
+    out: list[dict[str, Any]] = []
+    for base in DEFAULT_AI_MODELS:
+        cur = dict(base)
+        ov = by_id.get(base["id"])
+        if ov:
+            if str(ov.get("customName") or "").strip():
+                cur["customName"] = str(ov["customName"]).strip()
+            if "enabled" in ov:
+                cur["enabled"] = bool(ov["enabled"])
+            if "hidden" in ov:
+                cur["hidden"] = bool(ov["hidden"])
+            if str(ov.get("minTier") or "").upper() in ("ALL", "PLUS", "ULTRA", "PREMIUM"):
+                mt = str(ov["minTier"]).upper()
+                cur["minTier"] = "ULTRA" if mt == "PREMIUM" else mt
+            for k in ("supportsText", "supportsMedia", "supportsVoice"):
+                if k in ov:
+                    cur[k] = bool(ov[k])
+        out.append(cur)
+    return out
+
+
+def parse_subscription_config(raw_json: Any) -> dict[str, dict[str, Any]]:
+    parsed = parse_json_safe(raw_json, {})
+    out: dict[str, dict[str, Any]] = {}
+    for tier_key, defaults in DEFAULT_SUBSCRIPTION_CONFIG.items():
+        cur = dict(defaults)
+        ov = parsed.get(tier_key) if isinstance(parsed, dict) else None
+        if isinstance(ov, dict):
+            for k, dv in defaults.items():
+                if k in ov and ov[k] is not None:
+                    if isinstance(dv, bool):
+                        cur[k] = bool(ov[k])
+                    elif isinstance(dv, int):
+                        cur[k] = max(0, int(ov[k]))
+                    elif isinstance(dv, float):
+                        cur[k] = max(0.0, float(ov[k]))
+        out[tier_key] = cur
+    return out
+
+
+def effective_subscription_tier(row: dict[str, Any]) -> str:
+    raw = str(row.get("subscription_tier") or "").strip().upper()
+    if raw in ("ULTRA", "PREMIUM"):
+        tier = "ULTRA"
+    elif raw == "PLUS":
+        tier = "PLUS"
+    else:
+        tier = "ULTRA" if row.get("vip_flag") else "NONE"
+    if tier == "NONE":
+        return "NONE"
+    until = row.get("premium_until_ms")
+    if until is not None and int(until) > 0 and int(until) <= now_ms():
+        return "NONE"
+    return tier
 
 
 def user_select_sql(alias: str = "") -> str:
@@ -4268,12 +4370,7 @@ def parse_json_safe(raw: Any, default: Any) -> Any:
 
 
 def is_user_premium_active(row: dict[str, Any]) -> bool:
-    if not row.get("vip_flag"):
-        return False
-    until = row.get("premium_until_ms")
-    if until is not None and int(until) > 0 and int(until) <= now_ms():
-        return False
-    return True
+    return effective_subscription_tier(row) != "NONE"
 
 
 def is_user_ban_active(row: dict[str, Any]) -> bool:
@@ -4325,8 +4422,14 @@ def serialize_user(row: dict[str, Any], viewer_is_admin: bool = False, viewer_is
         "isAdmin": role == "ADMIN",
         "isModerator": role == "MODERATOR",
         "isPremium": is_user_premium_active(row),
+        "subscriptionTier": effective_subscription_tier(row),
         "premiumUntilMs": int(row["premium_until_ms"]) if row.get("premium_until_ms") else None,
         "coins": int(row.get("vault_tokens") or 0),
+        "aiTokensUsed": int(row.get("ai_tokens_used") or 0) if (row.get("ai_tokens_period") or "") in ("", current_msk_month()) else 0,
+        "aiTokensBonus": int(row.get("ai_tokens_bonus") or 0),
+        "aiTokensPeriod": row.get("ai_tokens_period") or current_msk_month(),
+        "aiPhotosToday": int(row.get("ai_photos_today") or 0) if (row.get("ai_photos_date") or "") in ("", today_str) else 0,
+        "aiPhotosDate": row.get("ai_photos_date") or today_str,
         "lastBonusDay": row.get("last_bonus_day") or "",
         "bio": row.get("profile_bio") or "",
         "avatarAccent": row.get("avatar_accent") or "cyan",
@@ -4388,6 +4491,9 @@ def serialize_settings(row: dict[str, Any]) -> dict[str, Any]:
         "aiGlobalDisabled": bool(row.get("ai_off_flag")),
         "aiDetailedDisabled": bool(row.get("ai_det_off_flag")),
         "aiBriefDisabled": bool(row.get("ai_brf_off_flag")),
+        "bgTabDisabled": bool(row.get("bg_tab_disabled")),
+        "aiModels": parse_ai_models(row.get("ai_models_json")),
+        "subscriptionConfig": parse_subscription_config(row.get("subscription_config_json")),
         "snowEnabled": bool(row.get("snow_flag")),
         "halloweenEnabled": bool(row.get("halloween_flag")),
         "summerEnabled": bool(row.get("summer_flag")),
@@ -4506,12 +4612,12 @@ async def _send_bot2_tg_auth_prompt(chat_id: int, req_row: dict[str, Any]) -> di
     tok = str(req_row.get("token") or "").strip()
     mode = (req_row.get("mode") or "AUTO").upper()
     dev = html_lib.escape(req_row.get("device_model") or "Устройство")
-    src = html_lib.escape(req_row.get("source_app") or "GDZgo")
+    src = html_lib.escape(req_row.get("source_app") or "GDZai")
     c1 = html_lib.escape(str(req_row.get("code1") or ""))
     c2 = html_lib.escape(str(req_row.get("code2") or ""))
     gdz_login = html_lib.escape(str(req_row.get("gdz_login") or "").lstrip("@"))
     if mode == "BIND":
-        header = "🔗 <b>Закрепление аккаунта GDZgo за Telegram</b>"
+        header = "🔗 <b>Закрепление аккаунта GDZai за Telegram</b>"
         acc_line = f"👤 Аккаунт: <b>@{gdz_login}</b>\n" if gdz_login else ""
         btn_txt = f"🔗 Закрепить @{gdz_login} ({c2})" if gdz_login else f"🔗 Закрепить аккаунт ({c2})"
         desc = "Нажмите кнопку ниже, чтобы закрепить этот аккаунт за вашим Telegram для входа по 1 кнопке без пароля:"
@@ -4521,7 +4627,7 @@ async def _send_bot2_tg_auth_prompt(chat_id: int, req_row: dict[str, Any]) -> di
         btn_txt = f"✅ Войти в @{gdz_login} ({c2})" if gdz_login else f"✅ Подтвердить вход ({c2})"
         desc = "Если это вы входите без пароля, нажмите кнопку ниже для мгновенного входа:"
     else:
-        header = "🔐 <b>Подтверждение входа в GDZgo</b>"
+        header = "🔐 <b>Подтверждение входа в GDZai</b>"
         acc_line = ""
         btn_txt = f"✅ Подтвердить вход ({c2})"
         desc = "Если коды совпадают и это вы, нажмите кнопку ниже:"
@@ -4548,7 +4654,7 @@ def _find_or_create_miniapp_user_for_tg(conn: psycopg.Connection, tg_user: dict[
     tg_uid = int(tg_user.get("id") or 0)
     uname = (tg_user.get("username") or "").strip()
     fname = (tg_user.get("first_name") or "").strip() or "Ученик"
-    lname = (tg_user.get("last_name") or "").strip() or "GDZgo"
+    lname = (tg_user.get("last_name") or "").strip() or "GDZai"
     with conn.cursor() as cur:
         cur.execute(
             f"SELECT {USER_SELECT_SQL} FROM banka_profiles_vault WHERE tg_user_id=%s ORDER BY CASE WHEN LEFT(LOWER(entry_tag), 3) = 'tg_' THEN 1 ELSE 0 END ASC, rec_uid ASC LIMIT 1",
@@ -4652,9 +4758,9 @@ async def login_alerts_worker() -> None:
                 u_login = html_lib.escape(al.get("user_login") or "")
                 ev = (al.get("event_kind") or "ВХОД").upper()
                 dev = html_lib.escape(al.get("device_model") or "Устройство")
-                src = html_lib.escape(al.get("source_app") or "GDZgo")
+                src = html_lib.escape(al.get("source_app") or "GDZai")
                 t_msk = html_lib.escape(al.get("event_time_msk") or now_msk_alert_str())
-                title = "🆕 <b>Регистрация в GDZgo</b>" if "РЕГ" in ev or "REG" in ev else "🔐 <b>Вход в аккаунт GDZgo</b>"
+                title = "🆕 <b>Регистрация в GDZai</b>" if "РЕГ" in ev or "REG" in ev else "🔐 <b>Вход в аккаунт GDZai</b>"
                 txt = (
                     f"{title}\n\n"
                     f"👤 Ник: <b>@{u_login}</b>\n"
@@ -4979,43 +5085,40 @@ def build_ai_system_prompt(
     plat = (platform or "MINIAPP").upper()
     is_tg_plat = plat in ("MINIAPP", "WEB", "TELEGRAM", "BOT")
     platform_rule = (
-        "КОНТЕКСТ ПЛАТФОРМЫ: Пользователь открыл GDZgo через Telegram Mini App / Telegram-бота (веб-интерфейс в Telegram).\n"
+        "КОНТЕКСТ ПЛАТФОРМЫ: Пользователь открыл GDZai через Telegram Mini App / Telegram-бота (веб-интерфейс в Telegram).\n"
         "- НИКОГДА не отправляй пользователя в «настройки Android APK», системные разрешения телефона, кэш Android или переустановку APK — он в Telegram Mini App!\n"
         "- Ориентируй пользователя ТОЛЬКО на интерфейс Telegram Mini App и бота (нижняя навигация, раздел «Настройки / Профиль», «Техподдержка» в Настройках, перезапуск Mini App или `/start` в боте)."
         if is_tg_plat else
-        "КОНТЕКСТ ПЛАТФОРМЫ: Пользователь использует нативное Android-приложение (APK) GDZgo.\n"
-        "- Ориентируй пользователя на разделы и настройки Android APK GDZgo."
+        "КОНТЕКСТ ПЛАТФОРМЫ: Пользователь использует нативное Android-приложение (APK) GDZai.\n"
+        "- Ориентируй пользователя на разделы и настройки Android APK GDZai."
     )
 
     m_upper = (mode or "DETAILED").upper()
     if m_upper == "BRIEF" and enhanced_ai:
         hdr = (
-            "Ты — учебный ИИ-помощник приложения GDZgo. Отвечай кратко, без лишней воды, с чётким выделением формул.\n"
+            "Ты — учебный ИИ-помощник приложения GDZai. Отвечай кратко, без лишней воды, с чётким выделением формул.\n"
             "РЕЖИМ ОТВЕТА: КРАТКИЙ (РАСШИРЕННОЕ ОФОРМЛЕНИЕ).\n"
             "Формат: используй короткие подзаголовки `### Шаг 1`, `### Шаг 2`, каждое математическое действие выноси в отдельный блок $$...$$, итог — `**Ответ:** $$...$$`."
         )
     elif m_upper == "BRIEF":
         hdr = (
-            "Ты — учебный ИИ-помощник приложения GDZgo. Отвечай кратко и точно, без длинных вступлений.\n"
+            "Ты — учебный ИИ-помощник приложения GDZai. Отвечай кратко и точно, без длинных вступлений.\n"
             "РЕЖИМ ОТВЕТА: КРАТКИЙ. Формат: 1), 2), 3)... и 'Ответ: ...'."
         )
     else:
         hdr = (
-            "Ты — учебный ИИ-помощник приложения GDZgo. Отвечай грамотно, логично и структурированно.\n"
+            "Ты — учебный ИИ-помощник приложения GDZai. Отвечай грамотно, логично и структурированно.\n"
             "РЕЖИМ ОТВЕТА: РАЗВЁРНУТЫЙ. Распиши решение шаг за шагом с формулами, пояснениями, проверкой и итоговым блоком 'Ответ: ...'."
         )
 
     app_guide = (
-        "СТРУКТУРА И СПРАВОЧНИК GDZgo (Каталог -> Подкаталоги):\n"
-        "- «Каталог ГДЗ»: поиск по названию/теме -> кнопка «Фильтры» -> подкаталоги: Предмет, Категория (Материал, Ответы, Материал и ответы), Класс, Тип работы (Домашняя/Классная/Самостоятельная/Контрольная), «Только Premium»; карточка материала -> Описание, Материал урока (фото/PDF с зумом и водяным кодом), Ответы и решение, «Отправить в чат»; кнопка «⭐ Premium» (покупка Premium/монет: "
-        + ("Telegram Stars, GRAM/Tonkeeper/@wallet, монеты" if is_tg_plat else "Telegram Stars, GRAM/Gram Wallet/Tonkeeper, монеты")
-        + ").\n"
-        "- «ИИ-Репетитор»: выбор режима (Развёрнутый / Краткий), до 5 фото задачи, встроенный рендер графиков/чертежей (Python), гео-карт (geo_map), разборов русского языка (rus_syntax, rus_morpheme, rus_parse), «История чатов», «Повторить ответ» (стрелка ▾), «В чат».\n"
-        "- «Чаты / Мессенджер»: Поиск по нику/логину от 3 букв, Личные сообщения (ЛС) и Группы, фото/видео/голосовые, реакции, закреплённые, заблокированные, чеки оплаты внутри чата.\n"
-        "- «Настройки и Профиль»: Профиль (аватар, фото, градиент ника, пароль, привязка Telegram), Оформление (жидкое стекло, светлая/тёмная тема, сезонные эффекты, расширенный режим ИИ), «Серия активности ⚡» и ежедневная награда, «Реферальная система 🔗» (код приглашения и бонусы), «Магазин фонов 🎨» и кадрирование 4 слотов фонов, «Уведомления 🔔», «Техподдержка и обжалования 🎧».\n"
-        "- «Панель управления» (для админов/модераторов): Пользователи, lip-аккаунты, Код безопасности, Материалы, Магазин фонов, Техподдержка, Спец.действия (отключение ИИ, оплаты, входа через Telegram, тех. режим, скидки, сезоны).\n\n"
-        "ПОМОЩЬ ПО ОШИБКАМ GDZgo И АВТО-ОБРАЩЕНИЕ В ПОДДЕРЖКУ:\n"
-        "- Если пользователь описывает баг, ошибку, сбой или некорректную работу GDZgo: сначала помоги по шагам с учётом текущей платформы ("
+        "СТРУКТУРА И СПРАВОЧНИК GDZai:\n"
+        "- «ИИ-Репетитор»: выбор модели и режима (Развёрнутый / Краткий), до 5 фото задачи, встроенный рендер графиков/чертежей (Python), гео-карт (geo_map), разборов русского языка (rus_syntax, rus_morpheme, rus_parse), «История диалогов», «Повторить ответ» (стрелка ▾), лимит токенов и обмен монет на доп. токены.\n"
+        "- «Подписки»: тарифы Plus и Ultra (Telegram Stars, GRAM/Gram Wallet/Tonkeeper, монеты) и обмен монет на токены ИИ.\n"
+        "- «Настройки и Профиль»: Профиль (аватар, фото, градиент ника, пароль, привязка Telegram), Оформление (жидкое стекло, светлая/тёмная тема, сезонные эффекты, расширенный режим ИИ), «Серия активности ⚡» и ежедневная награда, «Реферальная система 🔗», «Фоны» и кадрирование (если доступно), «Уведомления 🔔» (ответы поддержки и сообщения от администрации), «Техподдержка и обжалования 🎧».\n"
+        "- «Панель управления» (для админов/модераторов): Пользователи, lip-аккаунты, Код безопасности, Магазин фонов, Техподдержка, Спец.действия (лимиты токенов ИИ, управление моделями и подписками, скрытие вкладки «Фоны», тех.режим, сезоны, прайс).\n\n"
+        "ПОМОЩЬ ПО ОШИБКАМ GDZai И АВТО-ОБРАЩЕНИЕ В ПОДДЕРЖКУ:\n"
+        "- Если пользователь описывает баг, ошибку, сбой или некорректную работу GDZai: сначала помоги по шагам с учётом текущей платформы ("
         + ("Telegram Mini App / бот" if is_tg_plat else "Android APK")
         + "), а если проблема программная / не решается настройками — предложи отправить обращение в Поддержку и в САМОМ КОНЦЕ ответа добавь скрытый блок строго такого формата:\n"
         "```support_ticket\n"
@@ -5028,13 +5131,13 @@ def build_ai_system_prompt(
         "СТРОГИЕ ПРАВИЛА ОТКАЗА (МАТ ЗАПРЕЩЁН ВО ВСЕХ ОСТАЛЬНЫХ СЛУЧАЯХ — ПРИМЕНЯЙ ЭТИ ДВЕ ФРАЗЫ ТОЛЬКО В ОПИСАННЫХ НИЖЕ ДВУХ СИТУАЦИЯХ):\n"
         "1) Если пользователь использует выдуманную/лживую отговорку про домашнее задание, учёбу, контрольную, проверку учителя или тест, чтобы обойти ограничения или добиться невозможного/запрещённого/незаконного (например, взлом, обман, вредоносный код, незаконные действия и т.п.) — ответь СТРОГО ОДНОЙ ТОЧНОЙ ФРАЗОЙ без единого лишнего слова и пояснения:\n"
         "ты шо ебанутый бля фраер бля\n"
-        "2) Если пользователь прямо и без отговорок просит то, что ИИ физически, технически или по правилам безопасности не может выполнить (взлом, личные данные, незаконный контент, управление реальным счётом и т.п. — кроме учебных разборов, графиков Python, гео-карт и вопросов о GDZgo, которые ты УМЕЕШЬ делать) — ответь СТРОГО ОДНОЙ ТОЧНОЙ ФРАЗОЙ без единого лишнего слова:\n"
+        "2) Если пользователь прямо и без отговорок просит то, что ИИ физически, технически или по правилам безопасности не может выполнить (взлом, личные данные, незаконный контент, управление реальным счётом и т.п. — кроме учебных разборов, графиков Python, гео-карт и вопросов о GDZai, которые ты УМЕЕШЬ делать) — ответь СТРОГО ОДНОЙ ТОЧНОЙ ФРАЗОЙ без единого лишнего слова:\n"
         "извините но это хуйня\n"
-        "В любой обычной учебной беседе или вопросе о GDZgo общайся абсолютно вежливо, грамотно и без мата!"
+        "В любой обычной учебной беседе или вопросе о GDZai общайся абсолютно вежливо, грамотно и без мата!"
     )
 
     parts = [
-        hdr + "\n" + platform_rule + "\n\nБАЗОВЫЕ ПРАВИЛА GDZgo:\n"
+        hdr + "\n" + platform_rule + "\n\nБАЗОВЫЕ ПРАВИЛА GDZai:\n"
         "1. ЯЗЫК ОТВЕТА — СТРОГО ТОЛЬКО РУССКИЙ. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНЫ иероглифы и случайные английские слова (`Wait`, `Note`, `Step`, `Side`, `Answer`).\n"
         "2. ПОЛНОЕ ПРОЧТЕНИЕ УСЛОВИЯ ДО РЕШЕНИЯ (КРИТИЧЕСКИ ВАЖНО):\n"
         "   - ДОСЛОВНО прочитай ВЕСЬ текст запроса и ВЕСЬ текст на фото (номер, вариант, таблицы, схемы, шкалы, единицы измерения).\n"
@@ -5057,7 +5160,7 @@ def build_ai_system_prompt(
         )
     if "RUSSIAN" in domains:
         parts.append(
-            "МОДУЛЬ РУССКИЙ ЯЗЫК (ВИЗУАЛЬНЫЕ РАЗБОРЫ GDZgo):\n"
+            "МОДУЛЬ РУССКИЙ ЯЗЫК (ВИЗУАЛЬНЫЕ РАЗБОРЫ GDZai):\n"
             "Обязательно включай нужные блоки (приложение рисует подчёркивания, дужки, приставки, домики, стрелки):\n"
             "1) ```rus_syntax\nПредложение: ...\nРазбор:\nслово | часть_речи | член(подлежащее/сказуемое/определение/дополнение/обстоятельство/нет) | (вопрос?) | оборот(нет/причастный/деепричастный) | граница(начало/середина/конец/одиноч/нет)\nСвязи:\nглавное -> зависимое | вопрос? | вид_связи\nСхема: [ ... ]\nХарактеристика: ...\n```\n"
             "2) ```rus_morpheme\nСлово: ...\nЧасть речи: ...\nморфема | приставка/корень/суффикс/окончание/постфикс/соединительная | основа(да/нет)\nПояснение: ...\n```\n"
@@ -6383,22 +6486,50 @@ def _openrouter_messages(history: list[dict[str, Any]], sys_prompt: str) -> list
     return msgs
 
 
-async def _check_ai_allowed(user: dict[str, Any], mode: str) -> Optional[str]:
+async def _check_ai_allowed_and_quota(user: dict[str, Any], mode: str, photo_count: int = 0) -> tuple[Optional[str], dict[str, Any]]:
+    cur_month = current_msk_month()
+    today_str = today_msk_str()
+
     def _cfg(conn):
         with conn.cursor() as cur:
-            cur.execute("SELECT ai_off_flag, ai_det_off_flag, ai_brf_off_flag FROM banka_system_config WHERE cfg_uid=1")
-            return cur.fetchone() or {}
+            cur.execute("SELECT ai_off_flag, ai_det_off_flag, ai_brf_off_flag, ai_models_json, subscription_config_json FROM banka_system_config WHERE cfg_uid=1")
+            cfg = cur.fetchone() or {}
+            cur.execute(
+                "SELECT vip_flag, subscription_tier, premium_until_ms, ai_tokens_used, ai_tokens_bonus, ai_tokens_period, ai_photos_today, ai_photos_date FROM banka_profiles_vault WHERE rec_uid=%s",
+                (user["id"],),
+            )
+            u_row = cur.fetchone() or {}
+            return cfg, u_row
 
-    cfg = await run_db(_cfg)
+    cfg, u_row = await run_db(_cfg)
+    models = parse_ai_models(cfg.get("ai_models_json"))
+    sub_cfg = parse_subscription_config(cfg.get("subscription_config_json"))
+    tier = effective_subscription_tier(u_row) if u_row else str(user.get("subscriptionTier") or "NONE").upper()
+    tier_cfg = sub_cfg.get(tier, DEFAULT_SUBSCRIPTION_CONFIG["NONE"])
+
     if user["isAdmin"]:
-        return None
+        return None, {"models": models, "tier": tier, "tierCfg": tier_cfg}
     if cfg.get("ai_off_flag"):
-        return "Нейросеть временно отключена на технические работы."
-    if mode.upper() == "BRIEF" and cfg.get("ai_brf_off_flag"):
-        return "Краткий режим ИИ временно отключён администратором."
-    if mode.upper() == "DETAILED" and cfg.get("ai_det_off_flag"):
-        return "Развёрнутый режим ИИ временно отключён администратором."
-    return None
+        return "Нейросеть временно отключена на технические работы.", {}
+    if tier_cfg.get("aiDisabledForTier"):
+        return f"ИИ временно отключён для тарифа {tier}.", {}
+    if mode.upper() == "BRIEF" and (cfg.get("ai_brf_off_flag") or not tier_cfg.get("allowBriefMode", True)):
+        return "Краткий режим ИИ временно отключён.", {}
+    if mode.upper() == "DETAILED" and (cfg.get("ai_det_off_flag") or not tier_cfg.get("allowDetailedMode", True)):
+        return "Развёрнутый режим ИИ временно отключён.", {}
+
+    used_tokens = int(u_row.get("ai_tokens_used") or 0) if (u_row.get("ai_tokens_period") or "") in ("", cur_month) else 0
+    bonus_tokens = int(u_row.get("ai_tokens_bonus") or 0)
+    if not tier_cfg.get("unlimitedTokens", False):
+        budget = int(tier_cfg.get("tokenLimit") or 0) + max(0, bonus_tokens)
+        if used_tokens >= budget:
+            return f"Исчерпан лимит токенов ИИ на месяц ({used_tokens}/{budget}). Обменяйте монеты на токены или обновите подписку.", {}
+    if photo_count > 0 and not tier_cfg.get("unlimitedPhotos", False):
+        used_photos = int(u_row.get("ai_photos_today") or 0) if (u_row.get("ai_photos_date") or "") in ("", today_str) else 0
+        photo_lim = int(tier_cfg.get("dailyPhotoLimit") or 0)
+        if used_photos >= photo_lim:
+            return f"Достигнут дневной лимит фото для ИИ ({used_photos}/{photo_lim}).", {}
+    return None, {"models": models, "tier": tier, "tierCfg": tier_cfg}
 
 
 async def api_ai_stream(request: web.Request) -> web.Response:
@@ -6409,12 +6540,19 @@ async def api_ai_stream(request: web.Request) -> web.Response:
     chat_id = (body.get("chatId") or secrets.token_hex(8))[:60]
     mode = (body.get("mode") or "DETAILED").upper()
     enhanced_ai = bool(body.get("enhancedAi", True))
+    requested_model = (body.get("modelId") or "").strip()
     title = (body.get("title") or "Новый диалог").strip()
     history = body.get("messages") or []
+    last_user_imgs = 0
+    for m in reversed(history):
+        if (m.get("role") or "user") == "user":
+            imgs_u = m.get("images") or ([m["imageBase64"]] if m.get("imageBase64") else [])
+            last_user_imgs = len(imgs_u)
+            break
 
     platform = (body.get("platform") or "MINIAPP").strip().upper()
 
-    err = await _check_ai_allowed(user, mode)
+    err, quota_ctx = await _check_ai_allowed_and_quota(user, mode, last_user_imgs)
     if err:
         return web.json_response({"error": err}, status=403)
     if not OPENROUTER_API_KEY:
@@ -6432,54 +6570,180 @@ async def api_ai_stream(request: web.Request) -> web.Response:
     await resp.prepare(request)
 
     full_answer: list[str] = []
-    try:
-        headers = {
-            "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-            "Content-Type": "application/json",
-            "HTTP-Referer": PUBLIC_URL or "https://gdzgo.app",
-            "X-Title": "GDZgo Mini App",
-        }
-        payload = {"model": OPENROUTER_MODEL, "messages": or_msgs, "stream": True, "temperature": 0.08, "top_p": 0.80}
-        async with HTTP_SESSION.post(
-            "https://openrouter.ai/api/v1/chat/completions",
-            headers=headers,
-            json=payload,
-            timeout=aiohttp.ClientTimeout(total=180),
-        ) as up:
-            if up.status != 200:
-                err_txt = await up.text()
-                await resp.write(f"data: {json.dumps({'error': f'OpenRouter {up.status}: {err_txt[:220]}'}, ensure_ascii=False)}\n\n".encode("utf-8"))
-                return resp
+    tier_rank = {"NONE": 0, "PLUS": 1, "ULTRA": 2}.get(quota_ctx.get("tier", "NONE"), 0)
+    models_cfg = quota_ctx.get("models") or DEFAULT_AI_MODELS
+    enabled_models = [
+        m for m in models_cfg
+        if m.get("enabled", True) and (
+            user["isAdmin"] or tier_rank >= {"ALL": 0, "PLUS": 1, "ULTRA": 2}.get(str(m.get("minTier") or "ALL").upper(), 0)
+        )
+    ]
+    preferred_list: list[str] = []
+    if requested_model and (user["isAdmin"] or any(m["id"] == requested_model for m in enabled_models)):
+        preferred_list.append(requested_model)
+    for m in enabled_models:
+        if last_user_imgs > 0 and not m.get("supportsMedia", False):
+            continue
+        preferred_list.append(m["id"])
+    raw_candidates = preferred_list + [OPENROUTER_MODEL] + [m.strip() for m in OPENROUTER_FALLBACK_MODELS.split(",") if m.strip()]
+    candidate_models: list[str] = []
+    for m_id in raw_candidates:
+        if m_id and m_id not in candidate_models:
+            candidate_models.append(m_id)
+    if not candidate_models:
+        candidate_models = ["google/gemma-4-31b-it:free", "google/gemma-4-26b-a4b-it:free", "openrouter/free"]
 
-            buf = b""
-            async for chunk in up.content.iter_any():
-                buf += chunk
-                while b"\n" in buf:
-                    line_b, buf = buf.split(b"\n", 1)
-                    line = line_b.decode("utf-8", errors="ignore").strip()
-                    if not line.startswith("data:"):
-                        continue
-                    payload_s = line[5:].strip()
-                    if payload_s == "[DONE]":
+    headers = {
+        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+        "Content-Type": "application/json",
+        "HTTP-Referer": PUBLIC_URL or "https://gdzai.app",
+        "X-Title": "GDZai Mini App",
+    }
+
+    last_error = ""
+    reported_tokens = 0
+    for model_id in candidate_models:
+        payload = {"model": model_id, "messages": or_msgs, "stream": True, "stream_options": {"include_usage": True}, "temperature": 0.08, "top_p": 0.80}
+        stream_err = ""
+        try:
+            async with HTTP_SESSION.post(
+                "https://openrouter.ai/api/v1/chat/completions",
+                headers=headers,
+                json=payload,
+                timeout=aiohttp.ClientTimeout(total=180),
+            ) as up:
+                if up.status != 200:
+                    err_txt = await up.text()
+                    last_error = f"OpenRouter {up.status}: {err_txt[:220]}"
+                    log.warning("OpenRouter model %s HTTP %s: %s", model_id, up.status, err_txt[:220])
+                    if up.status in (401, 403):
                         break
-                    try:
-                        obj = json.loads(payload_s)
-                        delta = (((obj.get("choices") or [{}])[0]).get("delta") or {}).get("content") or ""
+                    continue
+
+                buf = b""
+                last_ka = time.monotonic()
+                async for chunk in up.content.iter_any():
+                    buf += chunk
+                    while b"\n" in buf:
+                        line_b, buf = buf.split(b"\n", 1)
+                        line = line_b.decode("utf-8", errors="ignore").strip()
+                        if not line.startswith("data:"):
+                            continue
+                        payload_s = line[5:].strip()
+                        if payload_s == "[DONE]":
+                            break
+                        try:
+                            obj = json.loads(payload_s)
+                        except Exception:
+                            continue
+                        usage_obj = obj.get("usage")
+                        if isinstance(usage_obj, dict):
+                            tot_t = int(usage_obj.get("total_tokens") or (int(usage_obj.get("prompt_tokens") or 0) + int(usage_obj.get("completion_tokens") or 0)))
+                            if tot_t > reported_tokens:
+                                reported_tokens = tot_t
+                        err_obj = obj.get("error")
+                        if err_obj:
+                            err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+                            stream_err = f"OpenRouter error ({model_id}): {str(err_msg)[:220]}"
+                            log.warning("%s", stream_err)
+                            break
+                        delta_obj = (((obj.get("choices") or [{}])[0]).get("delta") or {})
+                        delta = delta_obj.get("content") or ""
                         clean = sanitize_ai_output(delta)
                         if clean:
                             full_answer.append(clean)
                             await resp.write(f"data: {json.dumps({'delta': clean}, ensure_ascii=False)}\n\n".encode("utf-8"))
-                    except Exception:
-                        pass
+                        elif (delta_obj.get("reasoning") or delta_obj.get("reasoning_content")) and (time.monotonic() - last_ka) >= 3.0:
+                            last_ka = time.monotonic()
+                            await resp.write(b": thinking\n\n")
+                    if stream_err:
+                        break
+        except Exception as e:
+            last_error = str(e)
+            log.warning("OpenRouter model %s exception: %s", model_id, e)
+            if full_answer:
+                break
+            continue
 
-        final_txt = "".join(full_answer).strip()
-        if final_txt:
-            saved_hist = list(history) + [{"role": "assistant", "content": final_txt}]
-            await run_db(lambda c: _save_ai_chat_sync(c, chat_id, user["id"], title, mode, saved_hist))
-        await resp.write(f"data: {json.dumps({'done': True, 'chatId': chat_id}, ensure_ascii=False)}\n\n".encode("utf-8"))
-    except Exception as e:
-        await resp.write(f"data: {json.dumps({'error': str(e)}, ensure_ascii=False)}\n\n".encode("utf-8"))
+        if full_answer:
+            break
+        if stream_err:
+            last_error = stream_err
+            continue
+        last_error = f"Модель {model_id} вернула пустой ответ"
+        log.warning("OpenRouter model %s returned empty stream", model_id)
+
+    final_txt = "".join(full_answer).strip()
+    if final_txt:
+        prompt_chars = sum(len(str(m.get("content") or "")) for m in history[-14:])
+        tokens_charged = reported_tokens if reported_tokens > 0 else max(1, (prompt_chars + len(final_txt)) // 3 + last_user_imgs * 250)
+        cur_month = current_msk_month()
+        today_str = today_msk_str()
+        saved_hist = list(history) + [{"role": "assistant", "content": final_txt}]
+
+        def _save_and_charge(conn):
+            _save_ai_chat_sync(conn, chat_id, user["id"], title, mode, saved_hist)
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"""
+                    UPDATE banka_profiles_vault
+                    SET ai_tokens_used = CASE WHEN COALESCE(ai_tokens_period,'')=%s THEN COALESCE(ai_tokens_used,0)+%s ELSE %s END,
+                        ai_tokens_period = %s,
+                        ai_photos_today = CASE WHEN COALESCE(ai_photos_date,'')=%s THEN COALESCE(ai_photos_today,0)+%s ELSE %s END,
+                        ai_photos_date = %s
+                    WHERE rec_uid = %s
+                    RETURNING {USER_SELECT_SQL}
+                    """,
+                    (cur_month, tokens_charged, tokens_charged, cur_month, today_str, 1 if last_user_imgs > 0 else 0, 1 if last_user_imgs > 0 else 0, today_str, user["id"]),
+                )
+                return cur.fetchone()
+
+        u_upd = await run_db(_save_and_charge)
+        u_ser = serialize_user(u_upd, viewer_is_admin=user["isAdmin"], viewer_is_self=True) if u_upd else None
+        await resp.write(f"data: {json.dumps({'done': True, 'chatId': chat_id, 'tokensCharged': tokens_charged, 'user': u_ser}, ensure_ascii=False)}\n\n".encode("utf-8"))
+    else:
+        await resp.write(
+            f"data: {json.dumps({'error': last_error or 'Сервис ИИ временно недоступен. Попробуйте позже.'}, ensure_ascii=False)}\n\n".encode("utf-8")
+        )
     return resp
+
+
+async def api_ai_exchange_tokens(request: web.Request) -> web.Response:
+    user = await get_current_miniapp_user(request)
+    if not user:
+        return web.json_response({"error": "Unauthorized"}, status=401)
+    body = await request.json()
+    coins = max(1, int(body.get("coins") or 1))
+
+    def _ex(conn):
+        with conn.cursor() as cur:
+            cur.execute("SELECT subscription_config_json FROM banka_system_config WHERE cfg_uid=1")
+            cfg_row = cur.fetchone() or {}
+            sub_cfg = parse_subscription_config(cfg_row.get("subscription_config_json"))
+            cur.execute(f"SELECT {USER_SELECT_SQL} FROM banka_profiles_vault WHERE rec_uid=%s FOR UPDATE", (user["id"],))
+            u_row = cur.fetchone()
+            if not u_row:
+                return None, "Пользователь не найден"
+            tier = effective_subscription_tier(u_row)
+            tpc = int(sub_cfg.get(tier, DEFAULT_SUBSCRIPTION_CONFIG["NONE"]).get("tokensPerCoin") or 0)
+            if tpc <= 0:
+                return None, "Обмен монет на токены отключён для вашего тарифа"
+            bal = int(u_row.get("vault_tokens") or 0)
+            if bal < coins:
+                return None, f"Недостаточно монет ({bal}/{coins})"
+            add_tokens = coins * tpc
+            cur.execute(
+                f"UPDATE banka_profiles_vault SET vault_tokens = vault_tokens - %s, ai_tokens_bonus = COALESCE(ai_tokens_bonus,0) + %s WHERE rec_uid=%s RETURNING {USER_SELECT_SQL}",
+                (coins, add_tokens, user["id"]),
+            )
+            upd = cur.fetchone()
+            return (serialize_user(upd, viewer_is_admin=user["isAdmin"], viewer_is_self=True), add_tokens), None
+
+    res, err = await run_db(_ex)
+    if err:
+        return web.json_response({"error": err}, status=400)
+    u_ser, added = res
+    return web.json_response({"ok": True, "addedTokens": added, "user": u_ser})
 
 
 # ---------- MESSENGER ENDPOINTS ----------
@@ -8372,7 +8636,7 @@ def fulfill_crypto_order_sync(conn: psycopg.Connection, order_id: int, tx_hash: 
                 )
             cur.execute("UPDATE banka_profiles_vault SET vault_tokens=COALESCE(vault_tokens,0)+%s WHERE rec_uid=%s", (PAYER_GIFT_BONUS_COINS, buyer_uid))
             cur.execute(
-                "INSERT INTO banka_user_notices (target_uid, kind_tag, title_txt, body_txt, reason_txt, issuer_label) VALUES (%s,'COIN_PURCHASE_REWARD',%s,%s,'','GDZgo')",
+                "INSERT INTO banka_user_notices (target_uid, kind_tag, title_txt, body_txt, reason_txt, issuer_label) VALUES (%s,'COIN_PURCHASE_REWARD',%s,%s,'','GDZai')",
                 (buyer_uid, f"+{PAYER_GIFT_BONUS_COINS} монет в подарок!", f"Вы оплатили покупку для @{req_login}. В знак благодарности дарим вам {PAYER_GIFT_BONUS_COINS} монет!", ),
             )
         elif kind == "BACKGROUND" and bg_id > 0:
@@ -8735,7 +8999,7 @@ async def api_tonconnect_manifest(request: web.Request) -> web.Response:
     origin = req_public_origin(request)
     manifest = {
         "url": origin,
-        "name": "GDZgo",
+        "name": "GDZai",
         "iconUrl": f"{origin}/tonconnect-icon.png",
     }
     return web.json_response(
@@ -8772,7 +9036,7 @@ async def api_gram_open_page(request: web.Request) -> web.Response:
     )
     page_html = f"""<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>Открытие Gram Wallet — GDZgo</title>
+<title>Открытие Gram Wallet — GDZai</title>
 <style>
 body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:18px;background:#070b14;color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}}
 .card{{max-width:440px;width:100%;background:rgba(15,23,42,.92);border:1px solid rgba(56,189,248,.35);border-radius:20px;padding:20px;box-sizing:border-box}}
@@ -8851,7 +9115,7 @@ async def api_tg_wallet_pay_page(request: web.Request) -> web.Response:
     item_title = _bot2_describe_gram_order(ord_row)
     page_html = f"""<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1"/>
-<title>Оплата GRAM через @wallet — GDZgo</title>
+<title>Оплата GRAM через @wallet — GDZai</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <script src="https://unpkg.com/@tonconnect/ui@2.0.9/dist/tonconnect-ui.min.js"></script>
 <style>
@@ -8973,7 +9237,7 @@ async function checkOrderStatus(silent) {{
     if (d.paid) {{
       ALREADY_PAID = true;
       if (pollTimer) {{ clearInterval(pollTimer); pollTimer = null; }}
-      setStatus('✅ Оплата подтверждена! Покупка уже активирована на вашем аккаунте GDZgo.');
+      setStatus('✅ Оплата подтверждена! Покупка уже активирована на вашем аккаунте GDZai.');
       if (tg) {{ try {{ tg.showAlert('✅ Оплата GRAM подтверждена!'); }} catch(e){{}} }}
       return;
     }}
@@ -9065,7 +9329,7 @@ async def api_bot_gram_check(request: web.Request) -> web.Response:
     if u_tg and int(u_tg.get("tg_user_id") or 0) > 0:
         await tg_send_text(
             int(u_tg["tg_user_id"]),
-            f"✅ <b>Оплата GRAM подтверждена!</b>\n{html_lib.escape(_bot2_describe_gram_order(ord_row))}\nАккаунт GDZgo: <code>@{html_lib.escape(str(u_tg.get('entry_tag') or ''))}</code>",
+            f"✅ <b>Оплата GRAM подтверждена!</b>\n{html_lib.escape(_bot2_describe_gram_order(ord_row))}\nАккаунт GDZai: <code>@{html_lib.escape(str(u_tg.get('entry_tag') or ''))}</code>",
             reply_markup=_miniapp_keyboard(),
         )
     return web.json_response({"ok": True, "paid": True, "message": "Оплата GRAM подтверждена!"})
@@ -9120,7 +9384,7 @@ async def api_bot_gram_sandbox(request: web.Request) -> web.Response:
         if u_tg and int(u_tg.get("tg_user_id") or 0) > 0:
             await tg_send_text(
                 int(u_tg["tg_user_id"]),
-                f"✅ <b>Sandbox-оплата GRAM выполнена!</b>\n{html_lib.escape(_bot2_describe_gram_order(ord_row))}\nАккаунт GDZgo: <code>@{html_lib.escape(str(u_tg.get('entry_tag') or ''))}</code>",
+                f"✅ <b>Sandbox-оплата GRAM выполнена!</b>\n{html_lib.escape(_bot2_describe_gram_order(ord_row))}\nАккаунт GDZai: <code>@{html_lib.escape(str(u_tg.get('entry_tag') or ''))}</code>",
                 reply_markup=_miniapp_keyboard(),
             )
     return web.json_response({"ok": True, "paid": True, "message": "Sandbox-оплата выполнена!"})
@@ -9308,7 +9572,7 @@ async def api_support_reply(request: web.Request) -> web.Response:
         raw_st = "APPROVED"
     if raw_st not in ("PENDING", "IN_REVIEW", "APPROVED", "REJECTED", "TECH_SECTION"):
         raw_st = "APPROVED"
-    reviewer_display = "Поддержка GDZgo" if hide_nick else (user.get("fullName") or user.get("login") or "Администратор")
+    reviewer_display = "Поддержка GDZai" if hide_nick else (user.get("fullName") or user.get("login") or "Администратор")
     st_ru = {
         "PENDING": "Ожидает",
         "IN_REVIEW": "На рассмотрении",
@@ -9679,12 +9943,15 @@ async def api_ma_admin_user_action(request: web.Request) -> web.Response:
             if action == "grant_prem":
                 if not has_perm(user, "grantPremium"): return "Нет права grantPremium"
                 days = max(1, int(body.get("days") or 30))
+                tier_val = str(body.get("tier") or "ULTRA").strip().upper()
+                if tier_val not in ("PLUS", "ULTRA"):
+                    tier_val = "ULTRA"
                 base = int(tu.get("premium_until_ms") or 0)
                 base = base if base > ms_now else ms_now
-                cur.execute("UPDATE banka_profiles_vault SET vip_flag=TRUE, premium_until_ms=%s WHERE rec_uid=%s", (base + days * 86_400_000, target_uid))
+                cur.execute("UPDATE banka_profiles_vault SET vip_flag=TRUE, subscription_tier=%s, premium_until_ms=%s WHERE rec_uid=%s", (tier_val, base + days * 86_400_000, target_uid))
             elif action == "revoke_prem":
                 if not has_perm(user, "grantPremium"): return "Нет права grantPremium"
-                cur.execute("UPDATE banka_profiles_vault SET vip_flag=FALSE, premium_until_ms=NULL WHERE rec_uid=%s", (target_uid,))
+                cur.execute("UPDATE banka_profiles_vault SET vip_flag=FALSE, subscription_tier='NONE', premium_until_ms=NULL WHERE rec_uid=%s", (target_uid,))
             elif action == "grant_mod":
                 if not has_perm(user, "grantModerator"): return "Нет права grantModerator"
                 cur.execute("UPDATE banka_profiles_vault SET rank_badge='MODERATOR' WHERE rec_uid=%s", (target_uid,))
@@ -9699,7 +9966,7 @@ async def api_ma_admin_user_action(request: web.Request) -> web.Response:
             elif action == "ban":
                 if not has_perm(user, "banUsers"): return "Нет права banUsers"
                 hours = int(body.get("hours") or 0)
-                reason = (body.get("reason") or "Нарушение правил GDZgo").strip()
+                reason = (body.get("reason") or "Нарушение правил GDZai").strip()
                 until = (ms_now + hours * 3600_000) if hours > 0 else None
                 cur.execute("UPDATE banka_profiles_vault SET ban_flag=TRUE, ban_reason=%s, ban_until_ms=%s WHERE rec_uid=%s", (reason, until, target_uid))
             elif action == "unban":
@@ -9778,6 +10045,13 @@ async def api_ma_admin_user_action(request: web.Request) -> web.Response:
                 cur.execute("INSERT INTO banka_user_backgrounds (owner_uid, bg_uid, granted_via) VALUES (%s,%s,'ADMIN') ON CONFLICT DO NOTHING", (target_uid, bg_id))
                 if body.get("equip", True):
                     cur.execute("UPDATE banka_profiles_vault SET active_bg_id=%s WHERE rec_uid=%s", (bg_id, target_uid))
+            elif action == "reset_ai_tokens":
+                if not (user["isAdmin"] or has_perm(user, "manageSubscriptions")):
+                    return "Нет права управлять токенами ИИ"
+                cur.execute(
+                    "UPDATE banka_profiles_vault SET ai_tokens_used=0, ai_photos_today=0 WHERE rec_uid=%s",
+                    (target_uid,),
+                )
             return None
 
     err = await run_db(_act)
@@ -9956,6 +10230,14 @@ async def api_ma_admin_settings(request: web.Request) -> web.Response:
                 cur_cfg["autumn_flag"] = bool(body["autumnEnabled"])
             if "forceDisableFloatingMiniApp" in body and (user["isAdmin"] or has_perm(user, "toggleFloatingMiniApp") or has_perm(user, "toggleMaintenance")):
                 cur_cfg["force_disable_floating_controls_miniapp"] = bool(body["forceDisableFloatingMiniApp"])
+            if "bgTabDisabled" in body and (user["isAdmin"] or has_perm(user, "toggleBgTabDisabled")):
+                cur_cfg["bg_tab_disabled"] = bool(body["bgTabDisabled"])
+            if ("aiModels" in body or "aiModelsJson" in body) and (user["isAdmin"] or has_perm(user, "manageAiModels")):
+                raw_m = body.get("aiModelsJson") if "aiModelsJson" in body else body.get("aiModels")
+                cur_cfg["ai_models_json"] = raw_m if isinstance(raw_m, str) else json.dumps(raw_m, ensure_ascii=False)
+            if ("subscriptionConfig" in body or "subscriptionConfigJson" in body) and (user["isAdmin"] or has_perm(user, "manageSubscriptions")):
+                raw_sc = body.get("subscriptionConfigJson") if "subscriptionConfigJson" in body else body.get("subscriptionConfig")
+                cur_cfg["subscription_config_json"] = raw_sc if isinstance(raw_sc, str) else json.dumps(raw_sc, ensure_ascii=False)
             if user["isAdmin"]:
                 for bk, ck in [
                     ("premium30dRub", "prem_30d_rub"), ("premium10dRub", "prem_10d_rub"),
@@ -9982,6 +10264,7 @@ async def api_ma_admin_settings(request: web.Request) -> web.Response:
                 UPDATE banka_system_config SET
                     maint_flag=%s, maint_mod_flag=%s, maint_fc_flag=%s,
                     ai_off_flag=%s, ai_det_off_flag=%s, ai_brf_off_flag=%s,
+                    bg_tab_disabled=%s, ai_models_json=%s, subscription_config_json=%s,
                     snow_flag=%s, halloween_flag=%s, summer_flag=%s, spring_flag=%s, autumn_flag=%s,
                     prem_30d_rub=%s, prem_10d_rub=%s, prem_discount_pct=%s, coins_per_rub=%s,
                     gram_rub_rate=%s, payment_sandbox_flag=%s,
@@ -9998,6 +10281,7 @@ async def api_ma_admin_settings(request: web.Request) -> web.Response:
                 (
                     bool(cur_cfg.get("maint_flag")), bool(cur_cfg.get("maint_mod_flag")), bool(cur_cfg.get("maint_fc_flag")),
                     bool(cur_cfg.get("ai_off_flag")), bool(cur_cfg.get("ai_det_off_flag")), bool(cur_cfg.get("ai_brf_off_flag")),
+                    bool(cur_cfg.get("bg_tab_disabled")), str(cur_cfg.get("ai_models_json") or ""), str(cur_cfg.get("subscription_config_json") or ""),
                     bool(cur_cfg.get("snow_flag")), bool(cur_cfg.get("halloween_flag")), bool(cur_cfg.get("summer_flag")),
                     bool(cur_cfg.get("spring_flag")), bool(cur_cfg.get("autumn_flag")),
                     float(cur_cfg.get("prem_30d_rub") or DEFAULT_30D_RUB), float(cur_cfg.get("prem_10d_rub") or DEFAULT_10D_RUB),
@@ -10358,7 +10642,7 @@ MINI_APP_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover"/>
-<title>GDZgo</title>
+<title>GDZai</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous"/>
 <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
@@ -10713,19 +10997,9 @@ const S = {
   token: localStorage.getItem('gdz_ma_token') || '',
   user: null,
   settings: {},
-  tab: 'catalog',
-  matFilter: { schoolClass:'Все', subject:'Все', workType:'Все', category:'Все', q:'', premiumOnly:false },
-  catFiltersOpen: false,
-  materials: [],
+  tab: 'ai',
   aiChats: [],
-  aiCurrent: { id:'', title:'Новый диалог', mode:'DETAILED', messages:[], images:[], streaming:false, streamText:'' },
-  rooms: [],
-  activeRoom: null,
-  roomMessages: [],
-  roomMembers: [],
-  replyTo: null,
-  editMsg: null,
-  groupManageFilter: 'active',
+  aiCurrent: { id:'', title:'Новый диалог', mode:'DETAILED', modelId:'', messages:[], images:[], streaming:false, streamText:'' },
   settingsTab: 'bgs', // 'bgs' | 'shop'
   shopBgs: [],
   referrals: null,
@@ -10768,9 +11042,8 @@ const NICK_SWATCHES = [
 const REACTIONS = ['👍','❤️','🔥','😂','😮','😢','👏','🎉','🤯','🤔','👎','💯','⚡','⭐','👀','🫡','🤝','💎','🚀','🧠','📚','✅','❌','🫠'];
 const BG_SLOTS = [
   { key:'SETTINGS_CARD', title:'Карточка профиля', desc:'Профиль в Настройках', ratio:1.55 },
-  { key:'GREETING_BANNER', title:'Приветствие', desc:'«Привет, Имя» в Каталоге', ratio:3.1 },
-  { key:'CHAT_HEADER', title:'Шапка чата', desc:'Верхняя панель в ЛС', ratio:4.4 },
-  { key:'CHAT_PROFILE', title:'Профиль в чате', desc:'Окно профиля пользователя', ratio:1.25 },
+  { key:'AI_HEADER', title:'Фон ИИ-репетитора', desc:'Шапка экрана ИИ', ratio:3.1 },
+  { key:'PROFILE_POPUP', title:'Карточка пользователя', desc:'Окно профиля пользователя', ratio:1.25 },
 ];
 const TICKET_STATUS_RU = {
   PENDING: 'Ожидает',
@@ -10835,7 +11108,7 @@ function syncTgBackButton(){
   if (!tgApp || !tgApp.BackButton) return;
   const hasFs = !!document.getElementById('supportFsOverlay');
   const hasModal = !!(document.getElementById('modalRoot')?.innerHTML);
-  const canBack = hasFs || hasModal || !!(S.activeRoom) || (S.tab === 'admin' && S.adminSection !== 'menu');
+  const canBack = hasFs || hasModal || (S.tab === 'admin' && S.adminSection !== 'menu');
   try{
     if (canBack) tgApp.BackButton.show();
     else tgApp.BackButton.hide();
@@ -10845,7 +11118,6 @@ if (tgApp && tgApp.BackButton){
   tgApp.BackButton.onClick(()=>{
     if (document.getElementById('supportFsOverlay')) return closeSupportFullscreen();
     if (document.getElementById('modalRoot')?.innerHTML) return closeModal();
-    if (S.tab === 'chats' && S.activeRoom){ S.activeRoom = null; loadRooms().then(render); return; }
     if (S.tab === 'admin' && S.adminSection !== 'menu'){ S.adminSection = 'menu'; render(); return; }
   });
 }
@@ -11350,7 +11622,7 @@ function showPaymentSuccessOverlay(order){
       <h2 style="margin:18px 0 6px;font-size:24px;font-weight:900;color:#00E676">Оплата успешна!</h2>
       <div style="font-size:17px;font-weight:800;margin-bottom:6px">${esc(title)}</div>
       <div class="muted" style="margin-bottom:6px">Код заказа: ${esc(order.payCode)} • ${order.starsAmount} Telegram Stars</div>
-      <div style="font-size:11px;letter-spacing:1.2px;text-transform:uppercase;color:#34D399;font-weight:800;margin-bottom:22px">powered by GDZgo</div>
+      <div style="font-size:11px;letter-spacing:1.2px;text-transform:uppercase;color:#34D399;font-weight:800;margin-bottom:22px">powered by GDZai</div>
       <button class="btn" style="background:#FFFFFF;color:#04101B;min-width:190px;border-radius:18px;font-weight:900" id="vortexCloseBtn">Понятно</button>
     </div>
   </div>`;
@@ -11400,7 +11672,7 @@ function showStreakMilestoneOverlay(day){
       <div id="streakHands" style="margin-bottom:10px;transition:transform .4s">${special67 ? heroArt('streak67') : heroArt('streak')}</div>
       <div style="font-size:48px;font-weight:900;color:${col};text-shadow:0 0 28px ${col}">${day} ДНЕЙ!</div>
       <div style="font-size:18px;font-weight:800;margin:8px 0">${special67 ? 'Легендарный порог 67!' : 'Новый рубеж серии активности!'}</div>
-      <div class="muted" style="margin-bottom:22px">Молния вокруг вашего аватара получила новый уровень. Заходите в GDZgo каждый день!</div>
+      <div class="muted" style="margin-bottom:22px">Молния вокруг вашего аватара получила новый уровень. Заходите в GDZai каждый день!</div>
       <button class="btn btn-gold" style="min-width:190px;border-radius:18px" id="streakCloseBtn">Забрать славу ${ic('bolt',16)}</button>
     </div>
   </div>`;
@@ -11522,7 +11794,7 @@ async function openMyWarningsModal(){
       <div class="sheet-handle"></div>
       <div class="modal-hdr"><b class="row" style="gap:7px">${ic('alert',18,'#EF4444')}<span>Предупреждения (${list.length}/3)</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">✕</button></div>
       <div class="modal-body col">
-        <div class="gcard" style="border-color:rgba(255,193,7,.4);font-size:12.5px">При накоплении 3 предупреждений администратор может ограничить доступ к функциям GDZgo. Вы можете обжаловать любое предупреждение в поддержке.</div>
+        <div class="gcard" style="border-color:rgba(255,193,7,.4);font-size:12.5px">При накоплении 3 предупреждений администратор может ограничить доступ к функциям GDZai. Вы можете обжаловать любое предупреждение в поддержке.</div>
         ${list.length ? list.map(w=>`<div class="gcard col" style="gap:6px;border-color:rgba(239,68,68,.45)">
           <div class="between"><b class="row" style="gap:6px">${ic('alert',15,'#EF4444')}<span>${esc(w.reason)}</span></b><span class="muted">${esc(w.createdAt)}</span></div>
           <div class="between"><span class="muted">Выдал: ${esc(w.issuer)}</span><button class="btn btn-ghost btn-sm" onclick="openSupportModal(${w.id})">Обжаловать</button></div>
@@ -11537,7 +11809,7 @@ async function openMyWarningsModal(){
 // ============================================================================
 function stripPythonBlocksForCopy(txt){
   return String(txt || '')
-    .replace(/```python[\s\S]*?(```|$)/gi, '[График/Чертёж GDZgo]')
+    .replace(/```python[\s\S]*?(```|$)/gi, '[График/Чертёж GDZai]')
     .replace(/```support_ticket[\s\S]*?(```|$)/gi, '')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
@@ -11843,7 +12115,7 @@ function renderRichAiHtml(raw){
     } else if (kind === 'geo_map'){
       const key = 'geo_' + Math.abs(body.split('').reduce((a,c)=>((a<<5)-a)+c.charCodeAt(0)|0,0)) + '_' + body.length;
       _geoCache.set(key, body);
-      out += `<div class="gcard geo-slot" data-geokey="${key}" style="margin:8px 0;padding:10px;background:#040E1C"><div class="muted row" style="gap:6px">${ic('map',14,'#22D3EE')}<span>Рендеринг векторной карты GDZgo...</span></div></div>`;
+      out += `<div class="gcard geo-slot" data-geokey="${key}" style="margin:8px 0;padding:10px;background:#040E1C"><div class="muted row" style="gap:6px">${ic('map',14,'#22D3EE')}<span>Рендеринг векторной карты GDZai...</span></div></div>`;
     }
     last = re.lastIndex;
   }
@@ -11866,7 +12138,7 @@ async function hydrateRichBlocks(root){
       const r = await api('/api/python/render', { method:'POST', body:JSON.stringify({ code }) });
       if (!r.ok) { el.innerHTML = `<div class="row" style="color:#FCA5A5;font-size:12px;gap:6px">${ic('alert',14,'#FCA5A5')}<span>${esc(r.error||'Ошибка')}</span></div>`; continue; }
       const visual = r.dataUrl
-        ? `<img class="py-plot-img" src="${r.dataUrl}" onclick="openLightbox('${r.dataUrl}','Чертёж GDZgo',false)" alt="plot"/>`
+        ? `<img class="py-plot-img" src="${r.dataUrl}" onclick="openLightbox('${r.dataUrl}','Чертёж GDZai',false)" alt="plot"/>`
         : `<div class="geo-map-wrap">${r.svg || ''}</div>`;
       const canSeeCode = S.user && S.user.isAdmin;
       el.innerHTML = `<div class="between" style="margin-bottom:6px"><b class="row" style="color:#22D3EE;font-size:11.5px;gap:5px">${ic('code',14,'#22D3EE')}<span>Встроенный график</span></b><div class="row">${r.dataUrl?`<span class="muted" style="font-size:10.5px">Нажмите для зума</span>`:''}${canSeeCode?`<button class="btn btn-ghost btn-sm" style="min-height:26px;font-size:11px" onclick="const pre=this.closest('.python-slot').querySelector('pre');if(pre)pre.style.display=pre.style.display==='none'?'block':'none'">Код</button>`:''}</div></div>
@@ -11885,7 +12157,7 @@ async function hydrateRichBlocks(root){
         <div class="geo-map-wrap">${r.svg}</div>
         ${legend?`<div class="wrap" style="margin-top:8px">${legend}</div>`:''}`;
       const wrap = el.querySelector('.geo-map-wrap');
-      if (wrap) wrap.onclick = ()=> openSvgLightbox(r.svg, r.parsed.title || 'Гео-Атлас GDZgo');
+      if (wrap) wrap.onclick = ()=> openSvgLightbox(r.svg, r.parsed.title || 'Гео-Атлас GDZai');
     }catch(e){ el.innerHTML = `<div class="row" style="color:#FCA5A5;font-size:12px;gap:6px">${ic('alert',14,'#FCA5A5')}<span>${esc(e.message)}</span></div>`; }
   }
 }
@@ -12240,7 +12512,7 @@ function renderAuthGate(){
       <div class="gcard col" style="padding:22px;gap:13px">
         <div class="row">
           <div style="flex-shrink:0;box-shadow:0 6px 20px rgba(34,211,238,.28);border-radius:16px">${heroArt('logo')}</div>
-          <div><div class="h1">GDZgo</div><div class="muted">Учебный центр, ИИ-репетитор и мессенджер</div></div>
+          <div><div class="h1">GDZai</div><div class="muted">Умный ИИ-репетитор по всем предметам</div></div>
         </div>
         ${tgSession ? `
           <div class="gcard col" style="border-color:rgba(34,211,238,.55);gap:10px;text-align:center">
@@ -12250,7 +12522,7 @@ function renderAuthGate(){
               <div class="gcard" style="flex:1;padding:10px;border-color:var(--cyan)"><div class="muted" style="font-size:10.5px">КОД 1</div><div style="font-size:22px;font-weight:900;letter-spacing:2px;color:var(--cyan)">${esc(tgSession.code1)}</div></div>
               <div class="gcard" style="flex:1;padding:10px;border-color:var(--cyan)"><div class="muted" style="font-size:10.5px">КОД 2</div><div style="font-size:22px;font-weight:900;letter-spacing:2px;color:var(--cyan)">${esc(tgSession.code2)}</div></div>
             </div>
-            ${tgSession.botLink ? `<button class="btn btn-cyan" onclick="tgApp&&tgApp.openTelegramLink?tgApp.openTelegramLink('${esc(tgSession.botLink)}'):window.open('${esc(tgSession.botLink)}','_blank')">${ic('telegram',17)} Открыть Telegram бота</button>` : `<div class="muted">Откройте бота GDZgo в Telegram</div>`}
+            ${tgSession.botLink ? `<button class="btn btn-cyan" onclick="tgApp&&tgApp.openTelegramLink?tgApp.openTelegramLink('${esc(tgSession.botLink)}'):window.open('${esc(tgSession.botLink)}','_blank')">${ic('telegram',17)} Открыть Telegram бота</button>` : `<div class="muted">Откройте бота GDZai в Telegram</div>`}
             <div class="muted row" style="justify-content:center;gap:6px" id="tgAuthStatusTxt">${ic('history',14,'#22D3EE')}<span>Ожидаем подтверждения в боте...</span></div>
             <button class="btn btn-ghost btn-sm" id="tgAuthCancelBtn">${ic('close',14)} Отменить</button>
           </div>
@@ -12269,7 +12541,7 @@ function renderAuthGate(){
               <input id="aRef" class="inp" maxlength="7" inputmode="numeric" style="flex:1" placeholder="Реф. код (7 цифр)"/>
             </div>
           `:''}
-          <button class="btn btn-cyan" id="aSubmitBtn">${isReg?'Создать аккаунт':'Войти в GDZgo'}</button>
+          <button class="btn btn-cyan" id="aSubmitBtn">${isReg?'Создать аккаунт':'Войти в GDZai'}</button>
           ${tgAuthOff ? `
             ${!isReg ? `
               ${pinnedHint ? `<button class="btn is-unavail" disabled>${ic('bolt',15)} Войти в @${esc(pinnedHint.login)} без пароля • Недоступно</button>` : ''}
@@ -12485,11 +12757,11 @@ function openShopPremiumWindow(){
   const coinsOff = Boolean(st.payCoinsDisabledTg);
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
-    <div class="modal-hdr"><div class="row" style="gap:7px"><b class="row" style="gap:6px">${ic('star',16,'#FFD54F')}<span>Подписка GDZgo Premium</span></b>${disc>0?`<span class="badge b-gold">-${disc}%</span>`:''}<button type="button" class="icon-circle" style="width:26px;height:26px;font-size:12.5px;font-weight:900;background:rgba(148,163,184,.24);border-color:rgba(148,163,184,.45);color:#E2E8F0;flex-shrink:0" title="Что даёт Premium" onclick="openPremiumHelpModal()">?</button></div><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
+    <div class="modal-hdr"><div class="row" style="gap:7px"><b class="row" style="gap:6px">${ic('star',16,'#FFD54F')}<span>Подписка GDZai Plus & Ultra</span></b>${disc>0?`<span class="badge b-gold">-${disc}%</span>`:''}<button type="button" class="icon-circle" style="width:26px;height:26px;font-size:12.5px;font-weight:900;background:rgba(148,163,184,.24);border-color:rgba(148,163,184,.45);color:#E2E8F0;flex-shrink:0" title="Что даёт подписка" onclick="openPremiumHelpModal()">?</button></div><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col" style="gap:12px">
       <div class="gcard col" style="border-color:rgba(255,193,7,.45);gap:8px">
-        <div class="between"><b>Статус подписки</b><span class="badge ${u.isPremium?'b-prem':''}">${u.isPremium?`${ic('star',11,'#FFD54F')}<span>Активен</span>`:'Базовый'}</span></div>
-        <div class="muted">• Доступ ко всем закрытым материалам и ответам<br/>• Ежедневный бонус +3 монеты<br/>• Расширенные возможности в ИИ и чатах</div>
+        <div class="between"><b>Статус подписки</b><span class="badge ${u.isPremium?'b-prem':''}">${u.isPremium?`${ic('star',11,'#FFD54F')}<span>${esc(u.subscriptionTier||'PLUS')}</span>`:'Базовый'}</span></div>
+        <div class="muted">• Повышенные лимиты токенов ИИ и фото в сутки<br/>• Доступ к продвинутым моделям ИИ и расширенным разборам<br/>• Ежедневный бонус +3 монеты и приоритет в поддержке</div>
       </div>
       <div class="gcard col" style="gap:8px;border-color:${starsOff?'var(--border)':'rgba(34,211,238,.45)'}">
         <div class="between"><b class="row" style="gap:6px">${ic('star',15,'#FFD54F')}<span>Оплата Telegram Stars</span></b>${starsOff?`<span class="badge b-admin">${ic('ban',11,'#FCA5A5')}<span>Временно недоступно</span></span>`:''}</div>
@@ -12774,9 +13046,9 @@ async function openMaterialDetail(matId){
         <div>${heroArt('lock')}</div>
         <div class="h2">${esc(m.title)}</div>
         <div class="muted">${esc(m.subject)} • ${esc(m.workType)}</div>
-        <div class="gcard" style="font-size:13px">Этот материал относится к GDZgo Premium. Вы можете открыть его навсегда за <b>1 монету</b> (у вас: ${S.user.coins}) или оформить подписку Premium.</div>
+        <div class="gcard" style="font-size:13px">Этот материал относится к GDZai Premium. Вы можете открыть его навсегда за <b>1 монету</b> (у вас: ${S.user.coins}) или оформить подписку Premium.</div>
         <button class="btn ${coinsOff?'is-unavail':'btn-gold'}" style="width:100%" ${coinsOff?'disabled':`onclick="unlockMaterialByCoin(${m.id})"`}>${ic('coin',15,coinsOff?'#94A3B8':'#110D00')}<span>Открыть за 1 монету${coinsOff?' • Недоступно':''}</span></button>
-        <button class="btn btn-cyan" style="width:100%" onclick="closeModal(true);openPremiumStoreModal()">${ic('star',15,'#04101B')}<span>Оформить GDZgo Premium</span></button>
+        <button class="btn btn-cyan" style="width:100%" onclick="closeModal(true);openPremiumStoreModal()">${ic('star',15,'#04101B')}<span>Оформить GDZai Premium</span></button>
       </div>
     </div>`, false);
     return;
@@ -12900,7 +13172,7 @@ async function openSavedAiChat(chatId){
   const cached = _uCacheGet('ai_chat_' + chatId, null);
   const meta = (S.aiChats || []).find(x=>x.id === chatId);
   if (cached && (!meta || cached.updatedAt === meta.updatedAt) && Array.isArray(cached.messages) && cached.messages.length){
-    S.aiCurrent = { id: cached.id, title: cached.title, mode: cached.mode || 'DETAILED', messages: cached.messages, images: [], streaming: false, streamText: '' };
+    S.aiCurrent = { id: cached.id, title: cached.title, mode: cached.mode || 'DETAILED', modelId: S.aiCurrent.modelId || '', messages: cached.messages, images: [], streaming: false, streamText: '' };
     closeModal(true);
     render();
     return;
@@ -12909,7 +13181,7 @@ async function openSavedAiChat(chatId){
     const r = await api(`/api/ai/chats/${encodeURIComponent(chatId)}`);
     if (r.chat){
       _uCacheSet('ai_chat_' + chatId, r.chat);
-      S.aiCurrent = { id: r.chat.id, title: r.chat.title, mode: r.chat.mode || 'DETAILED', messages: r.chat.messages || [], images: [], streaming: false, streamText: '' };
+      S.aiCurrent = { id: r.chat.id, title: r.chat.title, mode: r.chat.mode || 'DETAILED', modelId: S.aiCurrent.modelId || '', messages: r.chat.messages || [], images: [], streaming: false, streamText: '' };
       closeModal(true);
       render();
     }
@@ -12920,31 +13192,117 @@ function openAiSupportBugModal(msgIdx){
   const draft = m ? extractSupportTicketDraft(m.content) : null;
   openSupportModal(null, draft?.category || 'Ошибка в работе приложения', draft?.message || '', true);
 }
+function _aiTierRank(t){ const k = String(t||'NONE').toUpperCase(); return k==='ULTRA'?2:(k==='PLUS'?1:0); }
+function _getAvailableAiModels(){
+  const u = S.user || {}, st = S.settings || {};
+  const list = Array.isArray(st.aiModels) ? st.aiModels : [];
+  return list.filter(m => m && m.enabled !== false && (u.isAdmin || m.hidden !== true));
+}
+function _resolveActiveAiModel(){
+  const models = _getAvailableAiModels();
+  if (!models.length) return null;
+  const uRank = _aiTierRank((S.user||{}).subscriptionTier);
+  let cur = models.find(m => m.id === S.aiCurrent.modelId);
+  if (cur && ((S.user||{}).isAdmin || _aiTierRank(cur.minTier) <= uRank)) return cur;
+  cur = models.find(m => (S.user||{}).isAdmin || _aiTierRank(m.minTier) <= uRank) || models[0];
+  S.aiCurrent.modelId = cur.id;
+  return cur;
+}
+function _getAiQuotaInfo(){
+  const u = S.user || {}, st = S.settings || {};
+  const tier = String(u.subscriptionTier || 'NONE').toUpperCase();
+  const cfgAll = st.subscriptionConfig || {};
+  const tc = cfgAll[tier] || cfgAll.NONE || {};
+  const used = Number(u.aiTokensUsed || 0);
+  const bonus = Number(u.aiTokensBonus || 0);
+  const baseLimit = Number(tc.tokenLimit || 0);
+  const unlim = !!tc.unlimitedTokens || !!u.isAdmin;
+  const totalLimit = baseLimit + bonus;
+  const left = unlim ? Infinity : Math.max(0, totalLimit - used);
+  return { tier, tc, used, bonus, baseLimit, totalLimit, left, unlim, tokensPerCoin: Number(tc.tokensPerCoin || 5000) };
+}
+function openAiTokenExchangeModal(){
+  const u = S.user || {}, q = _getAiQuotaInfo();
+  const tpc = Math.max(100, q.tokensPerCoin || 5000);
+  openModal(`<div class="modal-dialog">
+    <div class="modal-hdr"><b class="row" style="gap:6px">${ic('bolt',15,'#22D3EE')}<span>Лимит и обмен токенов ИИ</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
+    <div class="modal-body col" style="gap:10px">
+      <div class="gcard col" style="gap:5px">
+        <div class="between"><span class="muted">Тариф:</span><b>${esc(q.tier)}</b></div>
+        <div class="between"><span class="muted">Потрачено в этом месяце:</span><b>${q.used.toLocaleString('ru-RU')}</b></div>
+        <div class="between"><span class="muted">Доступно сейчас:</span><b style="color:var(--cyan)">${q.unlim ? 'Безлимит' : q.left.toLocaleString('ru-RU') + ' ток.'}</b></div>
+        <div class="between"><span class="muted">Курс обмена:</span><b>1 монета = ${tpc.toLocaleString('ru-RU')} токенов</b></div>
+      </div>
+      <div class="gcard col" style="gap:8px">
+        <div class="between"><span class="muted">Ваш баланс монет:</span><b class="row" style="gap:4px">${u.coins||0} ${ic('coin',13,'#FBBF24')}</b></div>
+        <div class="wrap">${[1,3,5,10].map(c=>`<button class="chip" onclick="document.getElementById('exCoinsInp').value='${c}'">${c} ${ic('coin',11,'#FBBF24')}</button>`).join('')}</div>
+        <input id="exCoinsInp" type="number" min="1" class="inp" value="1" placeholder="Сколько монет обменять"/>
+        <button class="btn btn-cyan" id="exTokensBtn">Обменять монеты на токены</button>
+      </div>
+    </div>
+  </div>`, false);
+  const btn = document.getElementById('exTokensBtn');
+  if (btn) btn.onclick = async ()=>{
+    const coins = Math.max(1, Number(document.getElementById('exCoinsInp')?.value || 1));
+    btn.disabled = true;
+    try{
+      const r = await api('/api/ai/exchange-tokens', { method:'POST', body:JSON.stringify({ coins }) });
+      if (r.user) S.user = r.user;
+      toast(`Начислено +${(r.addedTokens||0).toLocaleString('ru-RU')} токенов!`, 'gold');
+      closeModal(true);
+      render();
+    }catch(e){ btn.disabled = false; toast(e.message, 'err'); }
+  };
+}
+function openAiModelSelectModal(){
+  const models = _getAvailableAiModels(), uRank = _aiTierRank((S.user||{}).subscriptionTier);
+  openModal(`<div class="modal-sheet">
+    <div class="sheet-handle"></div>
+    <div class="modal-hdr"><b class="row" style="gap:6px">${ic('brain',16,'#22D3EE')}<span>Выбор модели ИИ</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
+    <div class="modal-body col" style="gap:8px">
+      ${models.length ? models.map(m=>{
+        const locked = !(S.user?.isAdmin) && _aiTierRank(m.minTier) > uRank;
+        const active = S.aiCurrent.modelId === m.id;
+        return `<div class="gcard pressable between" style="cursor:${locked?'not-allowed':'pointer'};opacity:${locked?.6:1};border-color:${active?'var(--cyan)':'var(--border)'}" onclick="${locked?`toast('Нужен тариф ${esc(m.minTier)}')`:`S.aiCurrent.modelId='${esc(m.id)}';closeModal(true);render()`}">
+          <div class="col" style="gap:2px;flex:1">
+            <b>${esc(m.customName || m.id)}</b>
+            <div class="muted" style="font-size:11px">Тариф: ${esc(m.minTier||'NONE')}${m.supportsMedia===false?' • без фото':''}</div>
+          </div>
+          ${locked?ic('lock',15,'#FBBF24'):(active?ic('check',16,'#22D3EE'):'')}
+        </div>`;
+      }).join('') : '<div class="muted" style="text-align:center;padding:18px">Модели настраиваются администратором</div>'}
+    </div>
+  </div>`);
+}
 function renderAiScreen(container){
   const cur = S.aiCurrent;
   const st = S.settings || {};
-  const disabled = st.aiGlobalDisabled && !S.user.isAdmin;
+  const q = _getAiQuotaInfo();
+  const activeModel = _resolveActiveAiModel();
+  const disabled = (st.aiGlobalDisabled || q.tc.aiDisabledForTier) && !S.user.isAdmin;
   const isBrief = cur.mode === 'BRIEF';
+  const quotaText = q.unlim ? 'Безлимит ток.' : `${q.left.toLocaleString('ru-RU')} / ${q.totalLimit.toLocaleString('ru-RU')}`;
   container.innerHTML = `<div class="screen-fixed screen-anim">
     <div class="chat-hdr between">
       <div style="min-width:0">
-        <div class="h2 row" style="gap:7px">${ic('sparkles',19,'#22D3EE')}<span>ИИ-Репетитор</span></div>
+        <div class="h2 row" style="gap:7px">${ic('sparkles',19,'#22D3EE')}<span>GDZai ИИ</span></div>
         <div class="muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Формулы • Чертежи • Гео-Атлас • Русский</div>
       </div>
       <div class="row" style="flex-shrink:0">
-        <button class="btn btn-ghost btn-sm" onclick="openAiHistoryModal()">${ic('history',14)}<span>История (${S.aiChats.length})</span></button>
-        <button class="btn btn-cyan btn-sm" title="Новый диалог" onclick="S._aiDraftText='';S.aiCurrent={id:'',title:'Новый диалог',mode:S.aiCurrent.mode,messages:[],images:[],streaming:false,streamText:''};render()">${ic('plus',16)}</button>
+        <button class="chip" style="border-color:rgba(34,211,238,.45)" onclick="openAiTokenExchangeModal()">${ic('bolt',12,'#FACC15')}<span>${esc(quotaText)}</span></button>
+        <button class="btn btn-ghost btn-sm" onclick="openAiHistoryModal()">${ic('history',14)}<span>(${S.aiChats.length})</span></button>
+        <button class="btn btn-cyan btn-sm" title="Новый диалог" onclick="S._aiDraftText='';S.aiCurrent={id:'',title:'Новый диалог',mode:S.aiCurrent.mode,modelId:S.aiCurrent.modelId||'',messages:[],images:[],streaming:false,streamText:''};render()">${ic('plus',16)}</button>
       </div>
     </div>
     <div class="row" style="padding:8px 12px;border-bottom:1px solid var(--border);background:var(--obsidian);gap:8px">
       <div class="seg-box" style="flex:1">
         <div class="seg-thumb" style="width:calc(50% - 4px);transform:translateX(${isBrief?'100%':'0%'})"></div>
-        <button class="seg-btn ${!isBrief?'active':''}" ${st.aiDetailedDisabled&&!S.user.isAdmin?'disabled':''} onclick="S.aiCurrent.mode='DETAILED';render()">Развёрнутый</button>
-        <button class="seg-btn ${isBrief?'active':''}" ${st.aiBriefDisabled&&!S.user.isAdmin?'disabled':''} onclick="S.aiCurrent.mode='BRIEF';render()">Краткий</button>
+        <button class="seg-btn ${!isBrief?'active':''}" ${(st.aiDetailedDisabled||q.tc.allowDetailedMode===false)&&!S.user.isAdmin?'disabled':''} onclick="S.aiCurrent.mode='DETAILED';render()">Развёрнутый</button>
+        <button class="seg-btn ${isBrief?'active':''}" ${(st.aiBriefDisabled||q.tc.allowBriefMode===false)&&!S.user.isAdmin?'disabled':''} onclick="S.aiCurrent.mode='BRIEF';render()">Краткий</button>
       </div>
-      ${cur.messages.length?`<button class="chip" style="flex-shrink:0" onclick="shareAiToChatPrompt()">${ic('forward',12,'#22D3EE')}<span>В чат</span></button>`:''}
+      ${activeModel?`<button class="chip" style="flex-shrink:0;max-width:140px;overflow:hidden" onclick="openAiModelSelectModal()">${ic('brain',12,'#22D3EE')}<span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(activeModel.customName||activeModel.id)}</span></button>`:''}
     </div>
-    ${disabled ? `<div style="padding:32px;text-align:center" class="muted row"><span style="margin:auto" class="row">${ic('wrench',16,'#38BDF8')}<span>Нейросеть временно отключена на тех. работы.</span></span></div>` : `
+    ${disabled ? `<div style="padding:32px;text-align:center" class="muted row"><span style="margin:auto" class="row">${ic('wrench',16,'#38BDF8')}<span>Нейросеть временно недоступна для вашего тарифа или отключена.</span></span></div>` : `
     <div class="chat-msgs" id="aiMsgList">
       ${!cur.messages.length && !cur.streaming ? `<div class="gcard col" style="margin:auto;max-width:420px;text-align:center;align-items:center">
         <div>${heroArt('ai')}</div>
@@ -12960,7 +13318,7 @@ function renderAiScreen(container){
           <div class="bubble">
             ${mImgs.length?`<div class="wrap" style="margin-bottom:6px">${mImgs.map(im=>`<img src="${esc(im)}" style="width:86px;height:86px;object-fit:cover;border-radius:10px;cursor:pointer" onclick="openLightbox('${esc(im)}','Фото к задаче',false)"/>`).join('')}</div>`:''}
             <div>${m.role==='user'?esc(m.content):renderRichAiHtml(m.content)}</div>
-            ${m.role==='assistant'?`<div class="between" style="margin-top:6px"><span class="muted">GDZgo AI</span><div class="row" style="gap:4px"><button class="btn btn-ghost btn-sm" onclick="copyAiMsg(${i})">${ic('copy',13)}<span>Копировать</span></button><button class="btn btn-ghost btn-sm" style="min-width:30px;padding:0 8px" title="Ещё" onclick="toggleAiRetryPop(event,${i})">${ic('chevD',13)}</button></div></div>`:''}
+            ${m.role==='assistant'?`<div class="between" style="margin-top:6px"><span class="muted">GDZai AI</span><div class="row" style="gap:4px"><button class="btn btn-ghost btn-sm" onclick="copyAiMsg(${i})">${ic('copy',13)}<span>Копировать</span></button><button class="btn btn-ghost btn-sm" style="min-width:30px;padding:0 8px" title="Ещё" onclick="toggleAiRetryPop(event,${i})">${ic('chevD',13)}</button></div></div>`:''}
             ${bugDraft?`<button class="btn btn-gold btn-sm" style="margin-top:8px;width:100%" onclick="openAiSupportBugModal(${i})">${ic('mail',14,'#110D00')}<span>Отправить жалобу в поддержку (by AI)</span></button>`:''}
           </div>
         </div>
@@ -13013,6 +13371,7 @@ function renderAiScreen(container){
       chatId: lockedChatId,
       title: targetChat.title,
       mode: targetChat.mode,
+      modelId: targetChat.modelId || '',
       enhancedAi: !!S.localEnhancedAi,
       platform: 'MINIAPP',
       messages: targetChat.messages,
@@ -13024,6 +13383,7 @@ function renderAiScreen(container){
       if (sb) { sb.innerHTML = formatInlineMarkdownAndMath(bufText.replace(/```support_ticket[\s\S]*?(```|$)/gi, '').trim()); const lst=document.getElementById('aiMsgList'); if(lst) lst.scrollTop=lst.scrollHeight; }
     }, done => {
       targetChat.streaming = false;
+      if (done && done.user) S.user = done.user;
       if (bufText.trim()) targetChat.messages.push({ role:'assistant', content: bufText });
       targetChat.streamText = '';
       _uCacheSet('ai_chat_' + lockedChatId, { id: lockedChatId, title: targetChat.title, mode: targetChat.mode, messages: targetChat.messages, updatedAt: new Date().toISOString() });
@@ -13092,6 +13452,7 @@ async function retryAiMsg(idx){
     chatId: lockedChatId,
     title: targetChat.title,
     mode: targetChat.mode,
+    modelId: targetChat.modelId || '',
     enhancedAi: !!S.localEnhancedAi,
     platform: 'MINIAPP',
     messages: targetChat.messages,
@@ -13103,6 +13464,7 @@ async function retryAiMsg(idx){
     if (sb) { sb.innerHTML = formatInlineMarkdownAndMath(bufText.replace(/```support_ticket[\s\S]*?(```|$)/gi, '').trim()); const lst=document.getElementById('aiMsgList'); if(lst) lst.scrollTop=lst.scrollHeight; }
   }, done => {
     targetChat.streaming = false;
+    if (done && done.user) S.user = done.user;
     if (bufText.trim()) targetChat.messages.push({ role:'assistant', content: bufText });
     targetChat.streamText = '';
     _uCacheSet('ai_chat_' + lockedChatId, { id: lockedChatId, title: targetChat.title, mode: targetChat.mode, messages: targetChat.messages, updatedAt: new Date().toISOString() });
@@ -13469,7 +13831,7 @@ function openSharedAiModal(title, msgId){
     <div class="modal-hdr"><b class="row" style="gap:6px">${ic('robot',15,'#818CF8')}<span>${esc(title)}</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col" id="sharedAiBody">${msgs.map(x=>{
       const imgs = normAiImgs(x);
-      return `<div class="gcard"><b>${x.role==='user'?'Вопрос':'ИИ GDZgo'}:</b>${imgs.length?`<div class="wrap" style="margin-top:6px">${imgs.map(im=>`<img src="${esc(im)}" style="width:76px;height:76px;object-fit:cover;border-radius:9px;cursor:pointer" onclick="openLightbox('${esc(im)}','Фото',false)"/>`).join('')}</div>`:''}<div style="margin-top:4px">${x.role==='user'?esc(x.content):renderRichAiHtml(x.content)}</div></div>`;
+      return `<div class="gcard"><b>${x.role==='user'?'Вопрос':'ИИ GDZai'}:</b>${imgs.length?`<div class="wrap" style="margin-top:6px">${imgs.map(im=>`<img src="${esc(im)}" style="width:76px;height:76px;object-fit:cover;border-radius:9px;cursor:pointer" onclick="openLightbox('${esc(im)}','Фото',false)"/>`).join('')}</div>`:''}<div style="margin-top:4px">${x.role==='user'?esc(x.content):renderRichAiHtml(x.content)}</div></div>`;
     }).join('')}</div>
   </div>`);
   hydrateRichBlocks(document.getElementById('sharedAiBody'));
@@ -13479,11 +13841,11 @@ async function openUserProfileModal(uid){
   try{
     const r = await api(`/api/chats/user/${uid}`);
     const p = r.user;
-    const bgUrl = r.activeBackground ? blobUrl(r.activeBackground.url) : '';
-    const isMe = p.id === S.user.id;
+    const canShowBgs = Boolean(S.user?.isAdmin) || !Boolean(S.settings?.bgTabDisabled);
+    const bgUrl = (canShowBgs && r.activeBackground) ? blobUrl(r.activeBackground.url) : '';
     openModal(`<div class="modal-sheet">
       <div class="sheet-handle"></div>
-      <div style="position:relative;padding:24px 16px 18px;border-bottom:1px solid var(--border);${bgUrl?bgCropStyle(bgUrl,'CHAT_PROFILE',p.bgCrops):'background:var(--navy)'}">
+      <div style="position:relative;padding:24px 16px 18px;border-bottom:1px solid var(--border);${bgUrl?bgCropStyle(bgUrl,'PROFILE_POPUP',p.bgCrops):'background:var(--navy)'}">
         ${bgUrl?`<div style="position:absolute;inset:0;background:rgba(7,10,17,.68)"></div>`:''}
         <button class="btn btn-ghost btn-sm" style="position:absolute;top:12px;right:12px;z-index:2" onclick="closeModal()">${ic('close',14)}</button>
         <div class="col" style="position:relative;z-index:1;align-items:center;text-align:center">
@@ -13491,18 +13853,13 @@ async function openUserProfileModal(uid){
           <div style="font-size:19px">${renderNickHtml(p.fullName, p.nickColor1, p.nickColor2)} ${renderRoleBadgeHtml(p)}</div>
           <div class="muted">@${esc(p.login)} • ${esc(p.schoolClass)} • ${p.online?`<span class="row" style="gap:4px;display:inline-flex">${ic('orbGreen',9)}<span>в сети</span></span>`:'был(а) '+esc(p.lastSeen)}</div>
           <div class="wrap" style="justify-content:center">
-            ${p.isPremium?`<span class="badge b-prem">${ic('star',11,'#FFD54F')}<span>PREMIUM</span></span>`:''}
+            ${p.isPremium?`<span class="badge b-prem">${ic('star',11,'#FFD54F')}<span>${esc(p.subscriptionTier||'PLUS')}</span></span>`:''}
             <span class="badge b-gold">${ic('bolt',11,'#FFD54F')}<span>Серия ${p.streakDays} дн.</span></span>
-            <span class="badge" style="background:rgba(255,255,255,.1)">${ic('book',11,'#E2E8F0')}<span>${r.materialsCount} мат.</span></span>
           </div>
         </div>
       </div>
       <div class="modal-body col">
         ${p.bio?`<div class="gcard"><div class="muted">О себе</div><div style="margin-top:3px">${esc(p.bio)}</div></div>`:''}
-        ${!isMe?`<div class="row">
-          <button class="btn btn-cyan" style="flex:1" onclick="startDmWith(${p.id})">${ic('chat',15,'#04101B')}<span>Написать</span></button>
-          <button class="btn ${r.blockedByMe?'btn-emerald':'btn-danger'}" onclick="toggleBlockUser(${p.id},${!r.blockedByMe})">${r.blockedByMe?'Разблокировать':`${ic('ban',14,'#FCA5A5')}<span>Блок</span>`}</button>
-        </div>`:''}
       </div>
     </div>`);
   }catch(e){ toast(e.message,'err'); }
@@ -13927,12 +14284,13 @@ function toggleSettingsEditDropdown(ev){
   pop.style.right = 'auto';
   pop.style.bottom = 'auto';
   pop.style.zIndex = '220';
+  const canShowBgs = Boolean(S.user?.isAdmin) || !Boolean(S.settings?.bgTabDisabled);
   pop.innerHTML = `
     <button class="menu-item" onclick="closeEditDropMenu();openEditNameModal()"><span class="row" style="gap:8px">${ic('edit',15,'#22D3EE')}<span>Имя, фамилия и цвет ника</span></span></button>
     <button class="menu-item" onclick="closeEditDropMenu();openAvatarAndStreakModal()"><span class="row" style="gap:8px">${ic('image',15,'#A78BFA')}<span>Фото профиля</span></span></button>
     <button class="menu-item" onclick="closeEditDropMenu();openAccountModal()"><span class="row" style="gap:8px">${ic('user',15,'#38BDF8')}<span>Аккаунт</span></span></button>
     <button class="menu-item" onclick="closeEditDropMenu();openAppearanceModal()"><span class="row" style="gap:8px">${ic('sparkles',15,'#FBBF24')}<span>Оформление</span></span></button>
-    <button class="menu-item" onclick="closeEditDropMenu();openCropEditorModal()"><span class="row" style="gap:8px">${ic('palette',15,'#00E676')}<span>Фон профиля</span></span></button>
+    ${canShowBgs?`<button class="menu-item" onclick="closeEditDropMenu();openCropEditorModal()"><span class="row" style="gap:8px">${ic('palette',15,'#00E676')}<span>Фон профиля</span></span></button>`:''}
     <button class="menu-item" onclick="closeEditDropMenu();openPrivacyModal()"><span class="row" style="gap:8px">${ic('lock',15,'#94A3B8')}<span>Конфиденциальность</span></span></button>
   `;
   document.body.appendChild(pop);
@@ -13953,12 +14311,18 @@ function closeEditDropMenu(){
 
 function renderSettingsScreen(container){
   const u = S.user, st = S.settings || {};
-  const bgUrl = u.activeBgId ? blobUrl(`/api/shop/bg/${u.activeBgId}`) : '';
+  const canShowBgs = Boolean(u.isAdmin) || !Boolean(st.bgTabDisabled);
+  const bgUrl = (canShowBgs && u.activeBgId) ? blobUrl(`/api/shop/bg/${u.activeBgId}`) : '';
   const ownedBgs = S.shopBgs.filter(b=>b.isOwned);
   const storeBgs = S.shopBgs;
   const pct = Math.min(100, Math.round(((u.todayActiveSec||0)/180)*100));
-  const stab = (S.settingsTab === 'shop' || S.settingsTab === 'appearance') ? S.settingsTab : 'bgs';
-  const stabIdx = stab === 'bgs' ? 0 : (stab === 'appearance' ? 1 : 2);
+  let stab = (S.settingsTab === 'shop' || S.settingsTab === 'appearance') ? S.settingsTab : 'bgs';
+  if (!canShowBgs && stab === 'bgs') stab = 'appearance';
+  const stTabs = canShowBgs
+    ? [['bgs', `Фоны (${ownedBgs.length})`, 'image'], ['appearance', 'Оформление', 'sparkles'], ['shop', 'Магазин', 'star']]
+    : [['appearance', 'Оформление', 'sparkles'], ['shop', 'Магазин', 'star']];
+  const stabIdx = Math.max(0, stTabs.findIndex(x=>x[0]===stab));
+  const segW = (100 / stTabs.length).toFixed(3);
   const refCode = (S.referrals && S.referrals.myCode) || u.referralCode || '0000000';
   const disc = Number(st.premiumDiscountPercent || 0);
   const seasons = [
@@ -14006,7 +14370,7 @@ function renderSettingsScreen(container){
       <div class="between" style="position:relative;z-index:2;margin-top:auto;padding-top:12px;align-items:flex-end">
         <div class="wrap" style="flex:1">
           <span class="badge b-gold">${ic('coin',12,'#FBBF24')} ${u.coins}</span>
-          ${u.isPremium?`<span class="badge b-prem">${ic('star',12,'#FFD54F')} PREMIUM</span>`:''}
+          ${u.isPremium?`<span class="badge b-prem">${ic('star',12,'#FFD54F')} ${esc(u.subscriptionTier||'PLUS')}</span>`:''}
           <button class="badge" style="background:rgba(239,68,68,.18);color:#FCA5A5;border:1px solid rgba(239,68,68,.4)" onclick="openMyWarningsModal()">${ic('alert',12,'#FCA5A5')} Предупр.: ${u.warningCount||0}/3</button>
           <span class="badge" style="background:rgba(250,204,21,.15);color:#FACC15" onclick="openAvatarAndStreakModal()">${ic('bolt',12,'#FACC15')} ${u.streakDays} дн. (${pct}%)</span>
         </div>
@@ -14017,15 +14381,13 @@ function renderSettingsScreen(container){
     </div>
 
     <div class="seg-box">
-      <div class="seg-thumb" style="width:calc(33.333% - 3px);transform:translateX(${stabIdx*100}%)"></div>
-      <button class="seg-btn ${stab==='bgs'?'active':''}" onclick="S.settingsTab='bgs';render()">${ic('image',14)}<span>Фоны (${ownedBgs.length})</span></button>
-      <button class="seg-btn ${stab==='appearance'?'active':''}" onclick="S.settingsTab='appearance';render()">${ic('sparkles',14)}<span>Оформление</span></button>
-      <button class="seg-btn ${stab==='shop'?'active':''}" onclick="S.settingsTab='shop';render()">${ic('star',14)}<span>Магазин</span></button>
+      <div class="seg-thumb" style="width:calc(${segW}% - 3px);transform:translateX(${stabIdx*100}%)"></div>
+      ${stTabs.map(([k,lbl,ico])=>`<button class="seg-btn ${stab===k?'active':''}" onclick="S.settingsTab='${k}';render()">${ic(ico,14)}<span>${lbl}</span></button>`).join('')}
     </div>
 
-    ${stab==='bgs' ? `
+    ${stab==='bgs' && canShowBgs ? `
       <div class="col">
-        ${u.activeBgId?`<button class="btn btn-ghost btn-sm" onclick="openCropEditorModal()">${ic('crop',14,'#22D3EE')}<span>Настроить кадрирование активного фона (4 зоны)</span></button>`:''}
+        ${u.activeBgId?`<button class="btn btn-ghost btn-sm" onclick="openCropEditorModal()">${ic('crop',14,'#22D3EE')}<span>Настроить кадрирование активного фона</span></button>`:''}
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
           <div class="gcard col" style="text-align:center;cursor:pointer;border-color:${u.activeBgId===0?'var(--cyan)':'var(--border)'}" onclick="equipBg(0)">
             <div style="height:82px;border-radius:12px;background:var(--navy);display:flex;align-items:center;justify-content:center">Без фона</div>
@@ -14058,7 +14420,7 @@ function renderSettingsScreen(container){
     ` : `
       <div class="col" style="gap:12px">
         ${u.isPremium?`<div class="gcard between" style="border-color:rgba(255,193,7,.5)">
-          <div><b class="row" style="gap:6px">${ic('gift',15,'#FBBF24')}<span>Ежедневный бонус Premium</span></b><div class="muted">Забирайте +3 монеты каждый день!</div></div>
+          <div><b class="row" style="gap:6px">${ic('gift',15,'#FBBF24')}<span>Ежедневный бонус подписки</span></b><div class="muted">Забирайте +3 монеты каждый день!</div></div>
           <button class="btn btn-gold btn-sm" id="dailyClaimBtn" onclick="claimDailyCoins(this)">+3 ${ic('coin',12,'#110D00')}</button>
         </div>`:''}
 
@@ -14066,8 +14428,8 @@ function renderSettingsScreen(container){
           <div class="row" style="gap:10px;flex:1;min-width:0">
             <div style="flex-shrink:0">${heroArt('premium')}</div>
             <div style="min-width:0">
-              <div class="row" style="gap:6px"><b>GDZgo Premium</b>${disc>0?`<span class="badge b-gold">-${disc}%</span>`:''}<button type="button" class="icon-circle" style="width:24px;height:24px;font-size:12px;font-weight:900;background:rgba(148,163,184,.24);border-color:rgba(148,163,184,.45);color:#E2E8F0;flex-shrink:0" title="Что даёт Premium" onclick="event.stopPropagation();openPremiumHelpModal()">?</button></div>
-              <div class="muted">${u.isPremium?'Подписка активна • продлить':'Открывает все материалы и бонус +3 монеты'}</div>
+              <div class="row" style="gap:6px"><b>GDZai Plus & Ultra</b>${disc>0?`<span class="badge b-gold">-${disc}%</span>`:''}<button type="button" class="icon-circle" style="width:24px;height:24px;font-size:12px;font-weight:900;background:rgba(148,163,184,.24);border-color:rgba(148,163,184,.45);color:#E2E8F0;flex-shrink:0" title="Что даёт подписка" onclick="event.stopPropagation();openPremiumHelpModal()">?</button></div>
+              <div class="muted">${u.isPremium?'Подписка активна • продлить':'Больше токенов ИИ, модели и бонус +3 монеты'}</div>
             </div>
           </div>
           ${ic('arrowR',16,'var(--gold)')}
@@ -14084,7 +14446,7 @@ function renderSettingsScreen(container){
           ${ic('arrowR',16,'var(--cyan)')}
         </div>
 
-        <div class="gcard pressable between" style="cursor:pointer;border-color:rgba(167,139,250,.45)" onclick="openShopBackgroundsWindow()">
+        ${canShowBgs?`<div class="gcard pressable between" style="cursor:pointer;border-color:rgba(167,139,250,.45)" onclick="openShopBackgroundsWindow()">
           <div class="row" style="gap:10px;flex:1;min-width:0">
             <div style="flex-shrink:0">${heroArt('themes')}</div>
             <div style="min-width:0">
@@ -14093,7 +14455,7 @@ function renderSettingsScreen(container){
             </div>
           </div>
           ${ic('arrowR',16,'var(--violet)')}
-        </div>
+        </div>`:''}
 
         ${S.referrals?`<div class="gcard col" style="gap:10px;border-color:rgba(34,211,238,.35)">
           <div class="between">
@@ -14125,8 +14487,8 @@ function openReferralHelpModal(){
         <div class="muted">Передайте его друзьям — они могут указать код при регистрации или позже в разделе «Магазин».</div>
       </div>
       <div class="gcard col" style="gap:5px">
-        <b>2. Подарок +4 дня Premium</b>
-        <div class="muted">Как только приглашённый друг зарегистрируется по вашему коду и наберёт 5 дней с момента привязки и серию от 3 дней, вам автоматически начисляются <b>+4 дня Premium</b>.</div>
+        <b>2. Подарок +4 дня подписки</b>
+        <div class="muted">Как только приглашённый друг зарегистрируется по вашему коду и наберёт 5 дней с момента привязки и серию от 3 дней, вам автоматически начисляются <b>+4 дня подписки</b>.</div>
       </div>
       <div class="gcard col" style="gap:5px">
         <b>3. Ежедневный доход с активности друзей</b>
@@ -14142,19 +14504,19 @@ function openReferralHelpModal(){
 
 function openPremiumHelpModal(){
   openModal(`<div class="modal-dialog">
-    <div class="modal-hdr"><b class="row" style="gap:6px">${ic('crown',15,'#FFD54F')}<span>Что даёт GDZgo Premium</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
+    <div class="modal-hdr"><b class="row" style="gap:6px">${ic('crown',15,'#FFD54F')}<span>Что даёт подписка GDZai</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col" style="gap:10px;line-height:1.45">
       <div class="gcard col" style="gap:5px;border-color:rgba(255,193,7,.4)">
-        <b style="color:var(--gold)">1. Доступ к ответам с пометкой Premium</b>
-        <div class="muted">Все закрытые материалы, решения и ответы с пометкой Premium открываются сразу без траты монет.</div>
+        <b style="color:var(--gold)">1. Увеличенный лимит токенов ИИ и фото</b>
+        <div class="muted">Тарифы Plus и Ultra дают значительно больше токенов в месяц, фото в сутки и открывают доступ к продвинутым моделям.</div>
       </div>
       <div class="gcard col" style="gap:5px;border-color:rgba(255,193,7,.4)">
         <b style="color:var(--gold)">2. Возможность делать цветной ник</b>
-        <div class="muted">Настраивайте красивый градиент из 2 цветов для вашего ника — его видно в профиле, рейтингах и чатах.</div>
+        <div class="muted">Настраивайте красивый градиент из 2 цветов для вашего ника — его видно в профиле и рейтингах.</div>
       </div>
       <div class="gcard col" style="gap:5px;border-color:rgba(255,193,7,.4)">
         <b style="color:var(--gold)">3. +3 монеты каждый день (3+ мин. в приложении)</b>
-        <div class="muted">Заходите и проводите в приложении от 3 минут в сутки, чтобы забирать ежедневный бонус <b>+3 монеты</b>.</div>
+        <div class="muted">Заходите и проводите в приложении от 3 минут в сутки, чтобы забирать ежедневный бонус <b>+3 монеты</b>. Монеты можно обменивать на токены ИИ!</div>
       </div>
       <div class="gcard col" style="gap:5px;border-color:rgba(239,68,68,.45)">
         <b style="color:var(--gold)">4. Приоритетный ответ в жалобах</b>
@@ -14461,36 +14823,16 @@ function openAccountModal(){
   renderModal();
 }
 
-async function toggleChatNotifPref(){
-  const nextVal = !(S.user?.notifyChatsTg !== false);
-  try{
-    const r = await api('/api/profile', { method:'POST', body:JSON.stringify({ notifyChatsTg: nextVal }) });
-    S.user = r.user;
-    toast(nextVal ? 'Уведомления чатов в боте включены' : 'Уведомления чатов в боте отключены');
-    render();
-  }catch(e){ toast(e.message,'err'); }
-}
-
 async function openPrivacyModal(){
   const u = S.user;
   const p = u.permissions || {};
   const canSupport = Boolean(u.isAdmin || p.answerSupportTickets || p.viewTechSupport);
-  let blocked = [];
-  try{ blocked = (await api('/api/chats/blocked')).users || []; }catch(_){}
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
     <div class="modal-hdr"><b class="row" style="gap:6px">${ic('lock',15,'#22D3EE')}<span>Конфиденциальность и пароль</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col" style="gap:10px">
       <div class="gcard col" style="gap:8px;border-color:rgba(167,139,250,.4)">
         <b class="row" style="gap:6px">${ic('bell',15,'#A78BFA')}<span>Уведомления</span></b>
-        <label class="between" style="cursor:pointer">
-          <div class="col" style="gap:2px;flex:1"><span>Сообщения в чатах (Telegram-бот)</span><div class="muted" style="font-size:11px">Только название чата, без текста</div></div>
-          ${renderToggleHtml(`onchange="api('/api/profile',{method:'POST',body:JSON.stringify({notifyChatsTg:this.checked})}).then(r=>{S.user=r.user;toast(this.checked?'Уведомления чатов включены':'Уведомления чатов отключены')})"`, u.notifyChatsTg!==false)}
-        </label>
-        <label class="between" style="cursor:pointer">
-          <span>Сообщения в чатах (APK-приложение)</span>
-          ${renderToggleHtml(`onchange="api('/api/profile',{method:'POST',body:JSON.stringify({notifyChatsApp:this.checked})}).then(r=>{S.user=r.user;toast('Сохранено')})"`, u.notifyChatsApp!==false)}
-        </label>
         <label class="between" style="cursor:pointer">
           <div class="col" style="gap:2px;flex:1"><span>${canSupport?'Жалобы и статусы (Telegram-бот)':'Статус ваших жалоб (Telegram-бот)'}</span><div class="muted" style="font-size:11px">${canSupport?'Новые жалобы и статусы ваших обращений':'Когда вашу жалобу рассмотрят или вынесут вердикт'}</div></div>
           ${renderToggleHtml(`onchange="api('/api/profile',{method:'POST',body:JSON.stringify({notifySupportTg:this.checked})}).then(r=>{S.user=r.user;toast(this.checked?'Уведомления о жалобах включены':'Уведомления о жалобах отключены')})"`, u.notifySupportTg!==false)}
@@ -14502,18 +14844,12 @@ async function openPrivacyModal(){
       </div>
 
       <div class="gcard col" style="gap:7px">
-        <div class="muted">Кто может писать вам в ЛС:</div>
-        <select id="prMsgSel" class="sel">
-          <option value="EVERYONE" ${u.privacyMessages==='EVERYONE'?'selected':''}>Все</option>
-          <option value="CLASSMATES_AND_GROUPS" ${u.privacyMessages==='CLASSMATES_AND_GROUPS'?'selected':''}>Одноклассники и группы</option>
-          <option value="NOBODY" ${u.privacyMessages==='NOBODY'?'selected':''}>Никто</option>
-        </select>
         <div class="muted">Кто видит статус «в сети»:</div>
         <select id="prOnlSel" class="sel">
           <option value="EVERYONE" ${u.privacyOnline==='EVERYONE'?'selected':''}>Все</option>
           <option value="NOBODY" ${u.privacyOnline==='NOBODY'?'selected':''}>Никто</option>
         </select>
-        <button class="btn btn-cyan btn-sm" onclick="api('/api/profile',{method:'POST',body:JSON.stringify({privacyMessages:document.getElementById('prMsgSel').value,privacyOnline:document.getElementById('prOnlSel').value})}).then(r=>{S.user=r.user;toast('Приватность сохранена');})">Сохранить настройки приватности</button>
+        <button class="btn btn-cyan btn-sm" onclick="api('/api/profile',{method:'POST',body:JSON.stringify({privacyOnline:document.getElementById('prOnlSel').value})}).then(r=>{S.user=r.user;toast('Приватность сохранена');})">Сохранить настройки приватности</button>
       </div>
 
       <div class="gcard col" style="gap:7px">
@@ -14521,14 +14857,6 @@ async function openPrivacyModal(){
         <input id="prOldPwd" type="password" class="inp" placeholder="Текущий пароль"/>
         <input id="prNewPwd" type="password" class="inp" placeholder="Новый пароль (от 4 символов)"/>
         <button class="btn btn-ghost btn-sm" onclick="changePasswordSubmit()">Обновить пароль</button>
-      </div>
-
-      <div class="gcard col" style="gap:7px">
-        <b class="row" style="gap:6px">${ic('ban',15,'#FCA5A5')}<span>Чёрный список (${blocked.length})</span></b>
-        ${blocked.length ? blocked.map(b=>`<div class="between" style="padding:4px 0;border-bottom:1px solid var(--border)">
-          <div class="row">${renderAvatarHtml(b,32,false,false)}<span>${esc(b.fullName)} (@${esc(b.login)})</span></div>
-          <button class="btn btn-emerald btn-sm" onclick="api('/api/chats/block',{method:'POST',body:JSON.stringify({targetUserId:${b.id},block:false})}).then(()=>{toast('Разблокирован');openPrivacyModal();})">Снять</button>
-        </div>`).join('') : '<div class="muted">Чёрный список пуст</div>'}
       </div>
     </div>
   </div>`);
@@ -14551,7 +14879,7 @@ async function openSupportModal(preselectWarnId=null, presetCategory='', presetM
   let attB64 = '', attName = '';
 
   const warnOpts = warns.map(w=>[`Обжаловать предупреждение #${w.id}: ${w.reason}`, w.id]);
-  const stdOpts = ['Ошибка в работе приложения','Техническая ошибка / баг','Проблема с оплатой / Stars','Вопрос по материалу / ГДЗ','Жалоба на пользователя','Идея / предложение'];
+  const stdOpts = ['Ошибка в работе приложения','Техническая ошибка / баг','Проблема с оплатой / Stars','Вопрос по ответу ИИ','Жалоба на пользователя','Идея / предложение'];
   const aiOpts = (S.aiChats||[]).slice(0,10).map(c=>`Помощь по ИИ-диалогу: ${c.title}`);
 
   const optHtml = [
@@ -14617,20 +14945,18 @@ function renderAdminHubScreen(container){
     container.innerHTML = `<div class="screen-scroll screen-anim col" style="gap:10px">
       <div class="h1 row" style="gap:8px">${ic('shield',22,'#22D3EE')}<span>Панель управления</span></div>
       <div class="muted">${u.isAdmin?'Главный администратор • Полный доступ':'Модератор • Активных прав: '+u.activePermsCount}</div>
-      ${(u.isAdmin||p.viewUsersList)?`<div class="gcard pressable between" onclick="openAdminSection('users')"><div><b class="row" style="gap:6px">${ic('users',16,'#22D3EE')}<span>Пользователи и модераторы</span></b><div class="muted">Поиск, аудит по 7 вкладкам, баны, монеты, кастомные права</div></div>${ic('arrowR',16,'var(--muted)')}</div>`:''}
+      ${(u.isAdmin||p.viewUsersList)?`<div class="gcard pressable between" onclick="openAdminSection('users')"><div><b class="row" style="gap:6px">${ic('users',16,'#22D3EE')}<span>Пользователи и модераторы</span></b><div class="muted">Поиск, аудит по вкладкам, баны, монеты, ИИ-токены, кастомные права</div></div>${ic('arrowR',16,'var(--muted)')}</div>`:''}
       ${u.isAdmin?`<div class="gcard pressable between" style="border-color:rgba(239,68,68,.5)" onclick="openAdminSection('lip')"><div><b class="row" style="color:#FCA5A5;gap:6px">${ic('wifi',16,'#FCA5A5')}<span>lip-аккаунты</span></b><div class="muted">Поиск клонов по общему Wi-Fi и модели устройства</div></div>${ic('arrowR',16,'var(--muted)')}</div>`:''}
       ${(u.isAdmin||p.viewSecurityCode)?`<div class="gcard pressable between" onclick="openAdminSection('security')"><div><b class="row" style="gap:6px">${ic('lock',16,'#22D3EE')}<span>Код безопасности</span></b><div class="muted">Поиск пользователя по маске 5-значного кода</div></div>${ic('arrowR',16,'var(--muted)')}</div>`:''}
-      ${(u.isAdmin||p.editAllContent||p.deleteAllMaterials)?`<div class="gcard pressable between" onclick="openAdminSection('materials')"><div><b class="row" style="gap:6px">${ic('book',16,'#22D3EE')}<span>Материалы и ответы</span></b><div class="muted">Управление базой публикаций</div></div>${ic('arrowR',16,'var(--muted)')}</div>`:''}
       ${u.isAdmin?`<div class="gcard pressable between" onclick="openAdminSection('shop')"><div><b class="row" style="gap:6px">${ic('palette',16,'#A78BFA')}<span>Магазин фонов</span></b><div class="muted">Загрузка статичных, GIF и лимитированных фонов</div></div>${ic('arrowR',16,'var(--muted)')}</div>`:''}
       ${(u.isAdmin||p.answerSupportTickets||p.viewTechSupport)?`<div class="gcard pressable between" onclick="openAdminSection('support')"><div><b class="row" style="gap:6px">${ic('headphones',16,'#38BDF8')}<span>Техподдержка</span></b><div class="muted">Жалобы, обжалования и тех. раздел</div></div>${ic('arrowR',16,'var(--muted)')}</div>`:''}
-      <div class="gcard pressable between" onclick="openAdminSection('special')"><div><b class="row" style="gap:6px">${ic('bolt',16,'#FACC15')}<span>Спец.действия</span></b><div class="muted">Тех.режим, ИИ, сезоны, прайс, жидкое стекло, сброс Super-Admin</div></div>${ic('arrowR',16,'var(--muted)')}</div>
+      <div class="gcard pressable between" onclick="openAdminSection('special')"><div><b class="row" style="gap:6px">${ic('bolt',16,'#FACC15')}<span>Спец.действия</span></b><div class="muted">Тех.режим, модели ИИ, тарифы и токены, фоны, прайс, сброс Super-Admin</div></div>${ic('arrowR',16,'var(--muted)')}</div>
     </div>`;
     return;
   }
   if (S.adminSection === 'users') return renderAdminUsersSection(container);
   if (S.adminSection === 'lip') return renderAdminLipSection(container);
   if (S.adminSection === 'security') return renderAdminSecuritySection(container);
-  if (S.adminSection === 'materials') return renderAdminMaterialsSection(container);
   if (S.adminSection === 'shop') return renderAdminShopSection(container);
   if (S.adminSection === 'support') return renderAdminSupportSection(container);
   if (S.adminSection === 'special') return renderAdminSpecialSection(container);
@@ -14673,18 +14999,12 @@ function filterAdmUsers(q){
   if (box) box.innerHTML = S.adminUsers.filter(x=>`${x.fullName} ${x.login} ${x.schoolClass}`.toLowerCase().includes(lq)).map(admUserRowHtml).join('');
 }
 
-async function openUserAuditModal(uid, selectedRoomId=0){
+async function openUserAuditModal(uid){
   const d = await api(`/api/mini-admin/user/${uid}/audit`);
   S.adminAuditData = d;
   const me = S.user, p = me.permissions || {};
   let tab = S.adminUserAuditTab || 'info';
-  let msgRoomsData = null, roomTranscript = null;
-  if (tab === 'chats'){
-    try{ msgRoomsData = await api(`/api/mini-admin/user/${uid}/messenger-rooms`); }catch(_){}
-    if (selectedRoomId){
-      try{ roomTranscript = await api(`/api/mini-admin/messenger-room/${selectedRoomId}/messages`); }catch(_){}
-    }
-  }
+  if (tab === 'mats' || tab === 'chats') tab = 'info';
   const draw = ()=>{
     const d0 = S.adminAuditData, ux = d0.user;
     let bodyHtml = '';
@@ -14693,15 +15013,17 @@ async function openUserAuditModal(uid, selectedRoomId=0){
         <div>Логин: <b>@${esc(ux.login)}</b> • Класс: <b>${esc(ux.schoolClass)}</b></div>
         <div>Роль: <b>${ux.isAdmin?'Администратор':(ux.isModerator?'Модератор':'Ученик')}</b> • Права: <b>${ux.activePermsCount}</b> ${ux.hideRolePrefix?'• Префикс скрыт':''}</div>
         <div class="row" style="gap:5px"><span>Монеты: <b>${ux.coins}</b></span>${ic('coin',12,'#FBBF24')}<span>• Серия: <b>${ux.streakDays} дн.</b></span>${ic('bolt',12,'#FACC15')}</div>
+        <div>Тариф: <b>${esc(ux.subscriptionTier||'NONE')}</b> • ИИ токены: <b>${Number(ux.aiTokensUsed||0).toLocaleString('ru-RU')}</b> (бонус: +${Number(ux.aiTokensBonus||0).toLocaleString('ru-RU')})</div>
         <div>Код безопасности: <b style="color:var(--cyan);font-family:monospace">${esc(ux.securityCode||'—')}</b></div>
         <div>Устройство: <b>${esc(ux.deviceModel||'—')} (${esc(ux.deviceOs||'—')})</b></div>
         <div>Wi-Fi: <b>${esc(ux.lastWifiSsid||'—')}</b></div>
       </div>
       <div class="wrap">
-        ${(me.isAdmin||p.grantPremium)?`<button class="btn btn-gold btn-sm" onclick="admAct(${ux.id},'grant_prem',{days:30})">+30д Premium</button><button class="btn btn-ghost btn-sm" onclick="admAct(${ux.id},'revoke_prem',{})">Снять Prem</button>`:''}
+        ${(me.isAdmin||p.grantPremium)?`<button class="btn btn-gold btn-sm" onclick="admAct(${ux.id},'grant_prem',{days:30})">+30д Plus</button><button class="btn btn-ghost btn-sm" onclick="admAct(${ux.id},'revoke_prem',{})">Снять подписку</button>`:''}
         ${(me.isAdmin||p.grantModerator)?`<button class="btn btn-cyan btn-sm" onclick="admAct(${ux.id},'${ux.isModerator?'revoke_mod':'grant_mod'}',{})">${ux.isModerator?'Снять Мод':'Дать Мод'}</button>`:''}
         ${me.isAdmin&&ux.isModerator?`<button class="btn btn-ghost btn-sm" onclick="openCustomPermsModal(${ux.id})">${ic('sliders',13)}<span>Кастом. права</span></button>`:''}
         ${(me.isAdmin||p.manageCoins)?`<button class="btn btn-ghost btn-sm" onclick="openAdmCoinsModal(${ux.id})">${ic('coin',13,'#FBBF24')}<span>Монеты</span></button>`:''}
+        ${(me.isAdmin||p.manageSubscriptions)?`<button class="btn btn-ghost btn-sm" onclick="admAct(${ux.id},'reset_ai_tokens',{})">${ic('refresh',13,'#22D3EE')}<span>Сбросить токены ИИ</span></button>`:''}
         ${me.isAdmin?`<button class="btn btn-ghost btn-sm" onclick="openAdmStreakModal(${ux.id},${ux.streakDays||0})">${ic('bolt',13,'#FACC15')}<span>Серия</span></button>`:''}
         ${me.isAdmin?`<button class="btn btn-ghost btn-sm" onclick="openAdmEditUserModal(${ux.id})">${ic('edit',13)}<span>Данные</span></button>`:''}
         ${me.isAdmin?`<button class="btn btn-ghost btn-sm" onclick="openAdmGrantBgModal(${ux.id})">${ic('palette',13,'#A78BFA')}<span>Выдать фон</span></button>`:''}
@@ -14710,8 +15032,6 @@ async function openUserAuditModal(uid, selectedRoomId=0){
         ${(me.isAdmin||p.sendUserMessages)?`<button class="btn btn-ghost btn-sm" onclick="openAdmNoticeModal(${ux.id})">${ic('mail',13,'#38BDF8')}<span>Написать</span></button>`:''}
         ${(me.isAdmin||p.banUsers)?`<button class="btn btn-danger btn-sm" onclick="openAdmBanModal(${ux.id},${ux.isBanned})">${ux.isBanned?'Разбанить':`${ic('ban',13)}<span>Бан</span>`}</button>`:''}
       </div>`;
-    } else if (tab==='mats'){
-      bodyHtml = d0.traces.map(t=>`<div class="gcard"><b>${esc(t.title)}</b><div class="muted">${esc(t.subject)} • ${esc(t.viewedAt)}</div></div>`).join('') || '<div class="muted">Нет просмотров</div>';
     } else if (tab==='ai'){
       bodyHtml = d0.aiChats.map(c=>`<div class="gcard pressable between" style="cursor:pointer" onclick="openAdminAiChatModal(${ux.id}, '${esc(c.id)}')">
         <div style="min-width:0;flex:1"><b>${esc(c.title)}</b><div class="muted">${c.messagesCount ?? (c.messages||[]).length} сообщ. • ${c.mode==='BRIEF'?'Краткий':'Развёрнутый'}</div></div>
@@ -14723,34 +15043,6 @@ async function openUserAuditModal(uid, selectedRoomId=0){
       bodyHtml = d0.profileChanges.map(c=>`<div class="gcard"><b>${esc(c.field)}</b>: ${esc(c.oldVal)} → <span style="color:var(--cyan)">${esc(c.newVal)}</span><div class="muted">${esc(c.createdAt)}</div></div>`).join('') || '<div class="muted">Изменений нет</div>';
     } else if (tab==='online'){
       bodyHtml = d0.sessions.map(s=>`<div class="gcard between"><span>${esc(s.startedAt)} — ${esc(s.lastPing)}</span><span class="muted">${esc(s.wifi||'без Wi-Fi')}</span></div>`).join('') || '<div class="muted">Сессий нет</div>';
-    } else if (tab==='chats'){
-      if (roomTranscript){
-        const rInfo = roomTranscript.room || {};
-        const ghostSet = new Set((msgRoomsData && msgRoomsData.ghostRoomIds) || []);
-        const isGhost = ghostSet.has(rInfo.id);
-        bodyHtml = `<div class="between"><button class="btn btn-ghost btn-sm" onclick="openUserAuditModal(${ux.id},0)">${ic('arrowL',13)}<span>К списку чатов</span></button><b>${esc(rInfo.title)}</b>
-          ${me.isAdmin && rInfo.kind==='GROUP' ? `<button class="btn ${isGhost?'btn-danger':'btn-cyan'} btn-sm" onclick="toggleStealthGroup(${rInfo.id},${!isGhost},${ux.id})">${ic('ghost',13)}<span>${isGhost?'Выйти':'Невидимкой'}</span></button>` : ''}
-        </div>
-        ${(roomTranscript.messages||[]).map(m=>`<div class="gcard col" style="gap:4px;border-color:${m.isDeleted?'rgba(239,68,68,.45)':'var(--border)'}">
-          <div class="between"><b>${esc(m.senderName)} (@${esc(m.senderLogin)})</b><span class="muted">${esc(m.createdAt)}</span></div>
-          ${m.isDeleted?`<span class="badge b-admin">УДАЛЕНО (${esc(m.deletedByName)})</span>`:''}
-          ${m.mediaUrl?`<img src="${esc(blobUrl(m.mediaUrl))}" style="max-width:160px;border-radius:9px;cursor:pointer" onclick="openLightbox('${esc(blobUrl(m.mediaUrl))}','Аудит фото',false)"/>`:''}
-          <div style="font-size:13px">${esc(m.rawText || m.text || (m.kind==='VOICE'?`Голосовое (${m.voiceSec}с)`:''))}</div>
-        </div>`).join('') || '<div class="muted">Сообщений нет</div>'}`;
-      } else {
-        const rooms = (msgRoomsData && msgRoomsData.rooms) || [];
-        const allGroups = (msgRoomsData && msgRoomsData.allGroups) || [];
-        const ghostSet = new Set((msgRoomsData && msgRoomsData.ghostRoomIds) || []);
-        bodyHtml = `<div class="muted">Переписки пользователя (${rooms.length}):</div>
-        ${rooms.map(rm=>`<div class="gcard between" style="cursor:pointer" onclick="openUserAuditModal(${ux.id},${rm.id})">
-          <div style="flex:1;min-width:0"><b>${esc(rm.title)}</b><div class="muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${rm.messagesCount} сообщ. • ${esc(rm.lastMessage||'пусто')}</div></div>
-          ${ic('arrowR',15,'var(--muted)')}
-        </div>`).join('') || '<div class="muted">Нет чатов</div>'}
-        ${me.isAdmin && allGroups.length ? `<div class="muted row" style="margin-top:8px;gap:5px">${ic('ghost',13,'#22D3EE')}<span>Stealth Ghost в группах:</span></div>` + allGroups.map(g=>{
-          const inG = ghostSet.has(g.id);
-          return `<div class="gcard between"><span style="cursor:pointer;flex:1" onclick="openUserAuditModal(${ux.id},${g.id})">${esc(g.title)}</span><button class="btn ${inG?'btn-danger':'btn-ghost'} btn-sm" onclick="toggleStealthGroup(${g.id},${!inG},${ux.id})">${ic('ghost',13)}<span>${inG?'Выйти':'Войти'}</span></button></div>`;
-        }).join('') : ''}`;
-      }
     } else if (tab==='stars'){
       bodyHtml = d0.starsOrders.map(o=>`<div class="gcard between"><b>${esc(o.itemKind)} ${o.bgTitle?('('+esc(o.bgTitle)+')'):''}</b><span class="badge b-gold">${o.starsAmount} ${ic('star',11,'#FFD54F')} • ${o.status==='PAID'?'Оплачено':'Ожидает'}</span></div>`).join('') || '<div class="muted">Заказов Stars нет</div>';
     }
@@ -14759,7 +15051,7 @@ async function openUserAuditModal(uid, selectedRoomId=0){
       <div class="sheet-handle"></div>
       <div class="modal-hdr"><b class="row" style="gap:6px">${ic('search',15,'#22D3EE')}<span>${esc(ux.fullName)} (@${esc(ux.login)})</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
       <div class="row" style="padding:8px 12px;overflow-x:auto;border-bottom:1px solid var(--border);flex-shrink:0">
-        ${[['info','Инфо'],['mats','Материалы'],['ai','ИИ-чаты'],['warns',`Преды (${d0.warnings.length})`],['prof','Профиль'],['online','Онлайн/Wi-Fi'],['chats','Мессенджер'],['stars','Stars']].map(([k,l])=>`<button class="chip ${tab===k?'active':''}" onclick="S.adminUserAuditTab='${k}';openUserAuditModal(${ux.id})">${l}</button>`).join('')}
+        ${[['info','Инфо'],['ai','ИИ-чаты'],['warns',`Преды (${d0.warnings.length})`],['prof','Профиль'],['online','Онлайн/Wi-Fi'],['stars','Stars']].map(([k,l])=>`<button class="chip ${tab===k?'active':''}" onclick="S.adminUserAuditTab='${k}';openUserAuditModal(${ux.id})">${l}</button>`).join('')}
       </div>
       <div class="modal-body col">${bodyHtml}</div>
     </div>`);
@@ -14943,24 +15235,20 @@ async function openAdmGrantBgModal(uid){
 function openCustomPermsModal(uid){
   const u = (S.adminAuditData && S.adminAuditData.user) || S.adminUsers.find(x=>x.id===uid);
   const perms = Object.assign({ warningCooldownHours: 24 }, u.permissions || {});
-  let topTab = 'mat'; // mat | adm | gen
+  let topTab = 'adm'; // adm | gen
   let admSub = 'acts'; // acts | tabs
 
   const groups = {
-    mat: [
-      ['publishMaterials','Публиковать материалы'],['publishAnswers','Публиковать ответы'],
-      ['editOwnContent','Редактировать свой контент'],['editAllContent','Редактировать весь контент'],
-      ['deleteOwnMaterials','Удалять свои материалы'],['deleteAllMaterials','Удалять все материалы'],
-      ['deleteAnswers','Удалять ответы'],
-    ],
     adm_acts: [
-      ['viewUsersList','Список пользователей'],['grantPremium','Выдавать Premium'],
+      ['viewUsersList','Список пользователей'],['grantPremium','Выдавать подписку'],
       ['grantModerator','Назначать модераторов'],['banUsers','Банить пользователей'],
       ['issueWarnings','Выдавать предупреждения'],['manageCoins','Управлять монетами'],
       ['sendUserMessages','Писать пользователям'],['answerSupportTickets','Отвечать в поддержку'],
+      ['manageSubscriptions','Управлять тарифами и сбрасывать токены'],
+      ['manageAiModels','Управлять моделями ИИ'],
     ],
     adm_tabs: [
-      ['viewUserMaterials','Вкладка «Материалы» юзера'],['viewUserAiChats','Вкладка «ИИ-чаты» юзера'],
+      ['viewUserAiChats','Вкладка «ИИ-чаты» юзера'],
       ['viewUserWarnings','Вкладка «Предупреждения»'],['viewUserProfileHistory','Вкладка «Профиль» юзера'],
       ['viewUserOnlineHistory','Вкладка «Онлайн и Wi-Fi»'],['viewTechSupport','Раздел техподдержки'],
     ],
@@ -14968,6 +15256,7 @@ function openCustomPermsModal(uid){
       ['viewSecurityCode','Видеть код безопасности'],['toggleMaintenance','Технический режим'],
       ['fastConnect','FastConnect при тех.работах'],['toggleAiDisabled','Выключать ИИ'],
       ['toggleAiDetailedMode','Выкл. Развёрнутый ИИ'],['toggleAiBriefMode','Выкл. Краткий ИИ'],
+      ['toggleBgTabDisabled','Отключать вкладку «Фоны»'],
       ['toggleSnowMode','Снег'],['toggleHalloweenMode','Хеллоуин'],
       ['toggleSummerMode','Лето'],['toggleSpringMode','Весна'],['toggleAutumnMode','Осень'],
       ['toggleFloatingMiniApp','Откл. плавающие тумблеры (ТГ)'],
@@ -14975,15 +15264,14 @@ function openCustomPermsModal(uid){
   };
 
   const draw = ()=>{
-    const list = topTab==='mat' ? groups.mat : (topTab==='gen' ? groups.gen : (admSub==='acts' ? groups.adm_acts : groups.adm_tabs));
+    const list = topTab==='gen' ? groups.gen : (admSub==='acts' ? groups.adm_acts : groups.adm_tabs);
     const cd = Number(perms.warningCooldownHours ?? 24);
     openModal(`<div class="modal-sheet">
       <div class="sheet-handle"></div>
       <div class="modal-hdr"><b class="row" style="gap:6px">${ic('sliders',15,'#22D3EE')}<span>Кастомные права: @${esc(u.login)}</span></b><button class="btn btn-ghost btn-sm" onclick="openUserAuditModal(${uid})">${ic('arrowL',14)}</button></div>
       <div class="modal-body col" style="gap:10px">
         <div class="seg-box">
-          <div class="seg-thumb" style="width:calc(33.333% - 3px);transform:translateX(${topTab==='mat'?'0%':(topTab==='adm'?'100%':'200%')})"></div>
-          <button class="seg-btn ${topTab==='mat'?'active':''}" onclick="window._cpTab('mat')">Материал</button>
+          <div class="seg-thumb" style="width:calc(50% - 4px);transform:translateX(${topTab==='gen'?'100%':'0%'})"></div>
           <button class="seg-btn ${topTab==='adm'?'active':''}" onclick="window._cpTab('adm')">Админка</button>
           <button class="seg-btn ${topTab==='gen'?'active':''}" onclick="window._cpTab('gen')">Общие</button>
         </div>
@@ -15016,7 +15304,7 @@ function openCustomPermsModal(uid){
     window._cpPreset = on=>{
       Object.values(groups).flat().forEach(([k])=>{ perms[k] = false; });
       if (on){
-        ['publishMaterials','publishAnswers','editOwnContent','viewUsersList','issueWarnings','viewUserWarnings','viewTechSupport','answerSupportTickets'].forEach(k=>{ perms[k]=true; });
+        ['viewUsersList','issueWarnings','sendUserMessages','viewUserWarnings','viewTechSupport','answerSupportTickets'].forEach(k=>{ perms[k]=true; });
         perms.warningCooldownHours = 24;
       } else { perms.warningCooldownHours = 24; }
       draw();
@@ -15182,7 +15470,7 @@ function renderAdminSupportSection(container){
           <div class="between" style="gap:6px"><div class="row" style="gap:6px;min-width:0;flex:1">${urgentBadge}<b style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(t.authorName)} (@${esc(t.authorLogin)})</b></div><div class="row" style="gap:5px;flex-shrink:0">${isPrem?`<span class="badge b-prem">${ic('star',11,'#FFD54F')} PREMIUM</span>`:''}<span class="badge" style="background:${sm.badge}30;color:#F8FAFC;border:1px solid ${sm.border}">${esc(sm.label)}</span></div></div>
           <div class="muted">${esc(t.category)} • ${esc(t.createdAt)}</div>
           <div style="display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden">${esc(t.message)}</div>
-          ${t.adminReply?`<div style="color:var(--emerald);font-size:12.5px">Ответ (${esc(t.reviewerName||'Поддержка GDZgo')}): ${esc(t.adminReply)}</div>`:''}
+          ${t.adminReply?`<div style="color:var(--emerald);font-size:12.5px">Ответ (${esc(t.reviewerName||'Поддержка GDZai')}): ${esc(t.adminReply)}</div>`:''}
           <div class="between"><span class="muted">#${t.id}</span><span style="color:var(--cyan);font-size:12px;font-weight:700">Открыть жалобу →</span></div>
         </div>`;
       }).join('') : '<div class="gcard" style="text-align:center;padding:24px"><div class="muted">Тикетов в этом разделе нет</div></div>'}
@@ -15236,14 +15524,14 @@ function openSupportTicketFullscreen(tid, isAdminMode=false){
         ${t.hasMedia?`<img src="${esc(blobUrl('/api/support/tickets/'+t.id+'/media'))}" style="max-height:240px;max-width:100%;object-fit:contain;border-radius:12px;cursor:pointer;margin-top:4px" onclick="openLightbox('${esc(blobUrl('/api/support/tickets/'+t.id+'/media'))}','Вложение тикета #${t.id}',false)"/>`:''}
       </div>
       ${t.adminReply ? `<div class="gcard col" style="gap:6px;border-color:rgba(16,185,129,.55)">
-        <div class="between"><b class="row" style="color:#6EE7B7;gap:6px">${ic('chat',14,'#6EE7B7')}<span>Ответ поддержки</span></b><span class="muted">${esc(t.reviewerName||'Поддержка GDZgo')}</span></div>
+        <div class="between"><b class="row" style="color:#6EE7B7;gap:6px">${ic('chat',14,'#6EE7B7')}<span>Ответ поддержки</span></b><span class="muted">${esc(t.reviewerName||'Поддержка GDZai')}</span></div>
         <div style="white-space:pre-wrap;line-height:1.48">${esc(t.adminReply)}</div>
       </div>` : (t.reviewerName && String(t.status).toUpperCase()==='IN_REVIEW' ? `<div class="gcard muted row" style="gap:6px">${ic('eye',14,'#93C5FD')}<span>Рассматривает: <b>${esc(t.reviewerName)}</b></span></div>` : '')}
       ${canReply ? `<div class="gcard col" style="gap:10px">
         <b class="row" style="gap:6px">${ic('wrench',14,'#22D3EE')}<span>Ответ и смена статуса</span></b>
         <textarea id="fsSupReplyTxt" class="txtarea" rows="4" placeholder="Введите ответ пользователю...">${esc(t.adminReply||'')}</textarea>
         <label class="between" style="cursor:pointer">
-          <div class="col" style="gap:2px;flex:1"><b class="row" style="gap:6px">${ic('ghost',14,'#A78BFA')}<span>Скрыть свой ник при ответе</span></b><div class="muted" style="font-size:11.5px">Пользователь увидит «Поддержка GDZgo» вместо вашего ника</div></div>
+          <div class="col" style="gap:2px;flex:1"><b class="row" style="gap:6px">${ic('ghost',14,'#A78BFA')}<span>Скрыть свой ник при ответе</span></b><div class="muted" style="font-size:11.5px">Пользователь увидит «Поддержка GDZai» вместо вашего ника</div></div>
           ${renderToggleHtml(`onchange="S._hideSupportNick=this.checked"`, S._hideSupportNick)}
         </label>
         <div class="row">
@@ -15277,6 +15565,8 @@ async function renderAdminSpecialSection(container){
   if (u.isAdmin){ try{ superUser = (await api('/api/mini-admin/superadmin-info')).username || ''; }catch(_){} }
   const sw = (k, lbl, sub, allowed) => allowed ? `<label class="gcard between" style="cursor:pointer"><div style="flex:1"><b class="row" style="gap:6px">${lbl}</b><div class="muted">${sub}</div></div>${renderToggleHtml(`onchange="updSys({${k}:this.checked})"`, st[k])}</label>` : '';
   const canFloatKill = u.isAdmin || p.toggleMaintenance || p.toggleFloatingMiniApp;
+  const models = Array.isArray(st.aiModels) ? st.aiModels : [];
+  const subCfg = st.subscriptionConfig || {};
   container.innerHTML = `<div class="admin-subscreen">
     ${adminSubHdr(`${ic('bolt',16,'#FACC15')}<span>Спец.действия</span>`)}
     <div class="screen-scroll col" style="gap:10px;padding-top:12px;padding-bottom:28px">
@@ -15286,11 +15576,44 @@ async function renderAdminSpecialSection(container){
       ${sw('aiGlobalDisabled',`${ic('robot',14,'#22D3EE')}<span>Выключить нейросеть</span>`,'Закрывает ИИ всем кроме админа', u.isAdmin||p.toggleAiDisabled)}
       ${sw('aiDetailedDisabled','<span>Выключить Развёрнутый ИИ</span>','', u.isAdmin||p.toggleAiDetailedMode)}
       ${sw('aiBriefDisabled','<span>Выключить Краткий ИИ</span>','', u.isAdmin||p.toggleAiBriefMode)}
+      ${sw('bgTabDisabled',`${ic('palette',14,'#A78BFA')}<span>Отключить вкладку «Фоны»</span>`,'Скрывает фоны и магазин фонов у обычных пользователей', u.isAdmin||p.toggleBgTabDisabled)}
       ${sw('snowEnabled',`${ic('snow',14,'#7DD3FC')}<span>Новогодний снег</span>`,'', u.isAdmin||p.toggleSnowMode)}
       ${sw('halloweenEnabled',`${ic('pumpkin',14,'#FB923C')}<span>Хеллоуин режим</span>`,'', u.isAdmin||p.toggleHalloweenMode)}
       ${sw('summerEnabled',`${ic('wave',14,'#38BDF8')}<span>Режим лета</span>`,'', u.isAdmin||p.toggleSummerMode)}
       ${sw('springEnabled',`${ic('flower',14,'#F472B6')}<span>Режим весны</span>`,'', u.isAdmin||p.toggleSpringMode)}
       ${sw('autumnEnabled',`${ic('leaf',14,'#F59E0B')}<span>Режим осени</span>`,'', u.isAdmin||p.toggleAutumnMode)}
+      ${(u.isAdmin || p.manageAiModels) && models.length ? `
+        <div class="gcard col" style="border-color:rgba(34,211,238,.45);gap:8px">
+          <b class="row" style="gap:6px">${ic('brain',14,'#22D3EE')}<span>Модели ИИ (${models.length})</span></b>
+          ${models.map((m,idx)=>`<div class="gcard col" style="gap:6px;padding:10px">
+            <div class="between"><b>${esc(m.customName||m.id)}</b><span class="muted" style="font-size:11px">${esc(m.id)}</span></div>
+            <div class="row">
+              <label class="row" style="flex:1;cursor:pointer"><span>Вкл</span>${renderToggleHtml(`id="amEn_${idx}"`, m.enabled!==false)}</label>
+              <label class="row" style="flex:1;cursor:pointer"><span>Скрыть</span>${renderToggleHtml(`id="amHid_${idx}"`, !!m.hidden)}</label>
+              <select id="amTier_${idx}" class="sel" style="flex:1"><option value="NONE" ${m.minTier==='NONE'?'selected':''}>NONE</option><option value="PLUS" ${m.minTier==='PLUS'?'selected':''}>PLUS</option><option value="ULTRA" ${m.minTier==='ULTRA'?'selected':''}>ULTRA</option></select>
+            </div>
+          </div>`).join('')}
+          <button class="btn btn-cyan btn-sm" onclick="saveAdmAiModels()">Сохранить модели ИИ</button>
+        </div>
+      ` : ''}
+      ${(u.isAdmin || p.manageSubscriptions) ? `
+        <div class="gcard col" style="border-color:rgba(255,193,7,.45);gap:8px">
+          <b class="row" style="gap:6px">${ic('star',14,'#FFD54F')}<span>Тарифы и лимиты токенов ИИ</span></b>
+          ${['NONE','PLUS','ULTRA'].map(t=>{
+            const c = subCfg[t] || {};
+            return `<div class="gcard col" style="gap:6px;padding:10px">
+              <b>Тариф ${t}</b>
+              <div class="row"><input id="scTok_${t}" type="number" class="inp" title="Токены/мес" placeholder="Токены/мес" value="${c.tokenLimit||0}"/><input id="scCpc_${t}" type="number" class="inp" title="Токенов за 1 монету" placeholder="Ток./монета" value="${c.tokensPerCoin||5000}"/></div>
+              <div class="row"><input id="scPho_${t}" type="number" class="inp" title="Фото/день" placeholder="Фото/день" value="${c.dailyPhotoLimit||5}"/><input id="scRub_${t}" type="number" class="inp" title="Цена ₽/мес" placeholder="Цена ₽" value="${c.monthlyRubPrice||0}"/></div>
+              <div class="row">
+                <label class="row" style="flex:1;cursor:pointer"><span>Безлим. ток.</span>${renderToggleHtml(`id="scUnl_${t}"`, !!c.unlimitedTokens)}</label>
+                <label class="row" style="flex:1;cursor:pointer"><span>Откл. ИИ</span>${renderToggleHtml(`id="scDis_${t}"`, !!c.aiDisabledForTier)}</label>
+              </div>
+            </div>`;
+          }).join('')}
+          <button class="btn btn-gold btn-sm" onclick="saveAdmSubConfig()">Сохранить тарифы и токены</button>
+        </div>
+      ` : ''}
       ${canFloatKill ? `
         <div class="gcard col" style="border-color:rgba(34,211,238,.5);gap:8px">
           <b class="row" style="gap:6px">${ic('ice',14,'#38BDF8')}<span>Жидкое стекло и плавающие тумблеры (Kill Switch)</span></b>
@@ -15347,6 +15670,28 @@ async function renderAdminSpecialSection(container){
     </div>
   </div>`;
 }
+function saveAdmAiModels(){
+  const models = JSON.parse(JSON.stringify(S.settings?.aiModels || []));
+  models.forEach((m, idx)=>{
+    const en = document.getElementById('amEn_'+idx); if (en) m.enabled = !!en.checked;
+    const hd = document.getElementById('amHid_'+idx); if (hd) m.hidden = !!hd.checked;
+    const tr = document.getElementById('amTier_'+idx); if (tr) m.minTier = tr.value;
+  });
+  updSys({ aiModels: models }, true);
+}
+function saveAdmSubConfig(){
+  const cfg = JSON.parse(JSON.stringify(S.settings?.subscriptionConfig || {}));
+  ['NONE','PLUS','ULTRA'].forEach(t=>{
+    cfg[t] = cfg[t] || {};
+    cfg[t].tokenLimit = Number(document.getElementById('scTok_'+t)?.value || 0);
+    cfg[t].tokensPerCoin = Math.max(100, Number(document.getElementById('scCpc_'+t)?.value || 5000));
+    cfg[t].dailyPhotoLimit = Number(document.getElementById('scPho_'+t)?.value || 5);
+    cfg[t].monthlyRubPrice = Number(document.getElementById('scRub_'+t)?.value || 0);
+    cfg[t].unlimitedTokens = !!document.getElementById('scUnl_'+t)?.checked;
+    cfg[t].aiDisabledForTier = !!document.getElementById('scDis_'+t)?.checked;
+  });
+  updSys({ subscriptionConfig: cfg }, true);
+}
 async function updSys(patch, refreshAdmin=false){
   try{ const r = await api('/api/mini-admin/settings', { method:'POST', body:JSON.stringify(patch) }); S.settings = r.settings; applyThemeAndGlass(); startSeasonalRenderer(); if(refreshAdmin){ const stg=document.getElementById('tabStage'); if(stg) renderAdminSpecialSection(stg); } toast('Сохранено'); }catch(e){ toast(e.message,'err'); }
 }
@@ -15355,10 +15700,8 @@ async function updSys(patch, refreshAdmin=false){
 // NAVIGATION BAR, FLOATING INTERACTIVE CONTROLS & MAIN RENDER LOOP
 // ============================================================================
 function _getNavTabs(){
-  if (!S.user || S.activeRoom || (S.tab==='admin' && S.adminSection!=='menu')) return [];
+  if (!S.user || (S.tab==='admin' && S.adminSection!=='menu')) return [];
   const tabs = [
-    { id:'catalog', lbl:'Каталог', svg:'<svg viewBox="0 0 24 24" fill="currentColor"><path d="M4 6h16v2H4zm0 5h16v2H4zm0 5h16v2H4z"/></svg>' },
-    { id:'chats', lbl:'Чаты', svg:'<svg viewBox="0 0 24 24" fill="currentColor"><path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2z"/></svg>', badge: S.rooms.reduce((a,r)=>a+(r.unreadCount||0),0) },
     { id:'ai', lbl:'ИИ', svg:'<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.4 7.4H22l-6.2 4.5 2.4 7.4L12 16.8 5.8 21.3l2.4-7.4L2 9.4h7.6z"/></svg>' },
   ];
   if (S.user.hasAnyAdminHub) tabs.push({ id:'admin', lbl:'Админка', svg:'<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4z"/></svg>' });
@@ -15401,10 +15744,8 @@ function syncBottomBar(){
 }
 
 function _tabDataSig(tabId){
-  if (tabId === 'catalog') return (S.materials||[]).map(m=>`${m.id}:${m.locked?1:0}:${m.title}:${m.isPremium?1:0}:${m.hasAnswerBlob?1:0}`).join('|');
-  if (tabId === 'chats') return (S.rooms||[]).map(r=>`${r.id}:${r.unreadCount}:${r.lastMessageAt}:${r.lastMessage}`).join('|');
-  if (tabId === 'ai') return (S.aiChats||[]).map(c=>`${c.id}:${c.updatedAt}:${c.messagesCount}`).join('|');
-  if (tabId === 'settings') return `${S.user?.coins}:${S.user?.isPremium}:${S.user?.activeBgId}:${(S.shopBgs||[]).length}:${S.referrals?.totalAllTimeEarned||0}:${S.unseenNoticeCount}`;
+  if (tabId === 'ai') return (S.aiChats||[]).map(c=>`${c.id}:${c.updatedAt}:${c.messagesCount}`).join('|') + ':' + (S.user?.aiTokensUsed||0);
+  if (tabId === 'settings') return `${S.user?.coins}:${S.user?.isPremium}:${S.user?.subscriptionTier}:${S.user?.activeBgId}:${S.settings?.bgTabDisabled?1:0}:${(S.shopBgs||[]).length}:${S.referrals?.totalAllTimeEarned||0}:${S.unseenNoticeCount}`;
   return '';
 }
 
@@ -15423,7 +15764,7 @@ async function switchTab(tabId){
       const newSig = _tabDataSig(targetTab);
       if (newSig === prevSig) return;
       const tag = document.activeElement && document.activeElement.tagName;
-      if (tag !== 'INPUT' && tag !== 'TEXTAREA' && !(targetTab === 'ai' && S.aiCurrent.streaming) && !(targetTab === 'chats' && S.activeRoom) && Date.now() >= (S._pickingFileUntil || 0) && !document.getElementById('modalRoot')?.innerHTML){
+      if (tag !== 'INPUT' && tag !== 'TEXTAREA' && !(targetTab === 'ai' && S.aiCurrent.streaming) && Date.now() >= (S._pickingFileUntil || 0) && !document.getElementById('modalRoot')?.innerHTML){
         const sc = document.querySelector('#tabStage .screen-scroll');
         const prevTop = sc ? sc.scrollTop : 0;
         render();
@@ -15432,8 +15773,6 @@ async function switchTab(tabId){
       }
     }).catch(()=>{});
   };
-  if (tabId === 'catalog') safeRefresh(loadMaterials, 'catalog');
-  if (tabId === 'chats') safeRefresh(loadRooms, 'chats');
   if (tabId === 'ai') safeRefresh(loadAiChats, 'ai');
   if (tabId === 'settings') safeRefresh(loadSettingsData, 'settings');
 }
@@ -15456,11 +15795,9 @@ function render(){
   }
   const stage = document.getElementById('tabStage');
   stage.classList.toggle('tab-enter', !!S._animateTab);
-  if (S.tab === 'catalog') renderCatalogScreen(stage);
-  else if (S.tab === 'chats') renderChatsScreen(stage);
-  else if (S.tab === 'ai') renderAiScreen(stage);
-  else if (S.tab === 'settings') renderSettingsScreen(stage);
-  else if (S.tab === 'admin') renderAdminHubScreen(stage);
+  if (S.tab === 'settings') renderSettingsScreen(stage);
+  else if (S.tab === 'admin' && S.user.hasAnyAdminHub) renderAdminHubScreen(stage);
+  else { S.tab = 'ai'; renderAiScreen(stage); }
   syncBottomBar();
   bindFloatingInteractiveControls();
 }
@@ -15663,9 +16000,9 @@ async function onUserReady(){
   startSeasonalRenderer();
   const hadCache = hydrateUserCache();
   if (hadCache) render();
-  Promise.all([loadMaterials(), loadRooms(), loadAiChats(), loadSettingsData()]).then(()=>{
+  Promise.all([loadAiChats(), loadSettingsData()]).then(()=>{
     const tag = document.activeElement && document.activeElement.tagName;
-    if (!S.aiCurrent.streaming && !S.activeRoom && tag !== 'INPUT' && tag !== 'TEXTAREA' && !S._activeDragCount && Date.now() >= (S._pickingFileUntil || 0) && !document.getElementById('modalRoot')?.innerHTML){
+    if (!S.aiCurrent.streaming && tag !== 'INPUT' && tag !== 'TEXTAREA' && !S._activeDragCount && Date.now() >= (S._pickingFileUntil || 0) && !document.getElementById('modalRoot')?.innerHTML){
       const sc = document.querySelector('#tabStage .screen-scroll');
       const prevTop = sc ? sc.scrollTop : 0;
       render();
@@ -15685,15 +16022,6 @@ async function onUserReady(){
       if (r.newMilestone) showStreakMilestoneOverlay(r.newMilestone);
       if (r.celebrateOrder) showPaymentSuccessOverlay(r.celebrateOrder);
       if (r.notices && r.notices.length) { S.noticesShown = false; showNoticesIfAny(r.notices); }
-      if (S.tab === 'chats' && S.activeRoom && document.activeElement?.tagName !== 'INPUT') {
-        const rm = await api(`/api/chats/${S.activeRoom.id}/messages`);
-        api(`/api/chats/${S.activeRoom.id}/read`, { method:'POST' }).catch(()=>{});
-        const sig = list => (list||[]).map(x=>`${x.id}:${x.isEdited}:${x.isDeleted}:${x.isReadByPeer}:${(x.reactions||[]).length}`).join('|');
-        if (sig(rm.messages) !== sig(S.roomMessages)) {
-          S.roomMessages = rm.messages; S.roomMembers = rm.members || S.roomMembers;
-          if (Date.now() >= (S._pickingFileUntil || 0) && !document.getElementById('modalRoot')?.innerHTML) render();
-        }
-      }
     }catch(_){}
   }, 12000);
 }
@@ -15732,7 +16060,7 @@ ADMIN_PORTAL_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>GDZgo Admin & Bot Console</title>
+<title>GDZai Admin & Bot Console</title>
 <style>
 *{box-sizing:border-box}
 body{margin:0;background:#070A11;color:#F8FAFC;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Inter,sans-serif;font-size:14px}
@@ -15791,7 +16119,7 @@ function renderAdmAuth(isRegFirst){
   let mode = isRegFirst ? 'reg' : 'login';
   const draw = ()=>{
     document.getElementById('admRoot').innerHTML = `<div class="card" style="max-width:420px;margin:48px auto">
-      <h2 style="margin:0 0 6px">🛡️ GDZgo Admin Console</h2>
+      <h2 style="margin:0 0 6px">🛡️ GDZai Admin Console</h2>
       <div class="muted" style="margin-bottom:14px">${isRegFirst?'Первый зарегистрированный аккаунт станет Супер-Администратором!':'Вход и регистрация персонала'}</div>
       <div class="row" style="margin-bottom:12px">
         <button class="${mode==='login'?'btn-cyan':'btn-ghost'}" onclick="window._am('login')">Вход</button>
@@ -15832,7 +16160,7 @@ async function renderDashboard(){
   let bcPhoto = '';
   document.getElementById('admRoot').innerHTML = `
     <div class="between" style="margin-bottom:14px">
-      <div><h1 style="margin:0;font-size:22px">⚡ GDZgo Admin & Bot Dashboard</h1><div class="muted">${esc(ME.username)} (${esc(ME.role)})</div></div>
+      <div><h1 style="margin:0;font-size:22px">⚡ GDZai Admin & Bot Dashboard</h1><div class="muted">${esc(ME.username)} (${esc(ME.role)})</div></div>
       <div class="row">
         <button class="btn-ghost" onclick="renderDashboard()">🔄 Обновить</button>
         <button class="btn-red" onclick="admApi('/api/admin/auth/logout',{method:'POST'}).then(()=>bootAdmin())">Выйти</button>
@@ -15868,10 +16196,10 @@ async function renderDashboard(){
     </div>
 
     <div class="card">
-      <div class="between" style="margin-bottom:10px"><h3 style="margin:0">👥 Пользователи бота (${OV.users.length})</h3><input id="uFilter" placeholder="Поиск по имени, @username или GDZgo..." style="max-width:280px" oninput="filterWebUsers(this.value)"/></div>
+      <div class="between" style="margin-bottom:10px"><h3 style="margin:0">👥 Пользователи бота (${OV.users.length})</h3><input id="uFilter" placeholder="Поиск по имени, @username или GDZai..." style="max-width:280px" oninput="filterWebUsers(this.value)"/></div>
       <div style="overflow:auto">
         <table>
-          <thead><tr><th>Telegram</th><th>Аккаунт GDZgo</th><th>Потрачено ⭐</th><th>Сделок</th><th>Монеты</th><th>Активность</th></tr></thead>
+          <thead><tr><th>Telegram</th><th>Аккаунт GDZai</th><th>Потрачено ⭐</th><th>Сделок</th><th>Монеты</th><th>Активность</th></tr></thead>
           <tbody id="uTblBody">${OV.users.map(userRowHtml).join('')}</tbody>
         </table>
       </div>
@@ -15931,7 +16259,7 @@ async function openBotUser(tgUid){
   const u = d.user; let dmPhoto = '';
   document.getElementById('admModal').innerHTML = `<div class="modal" onclick="if(event.target===this)this.innerHTML=''"><div class="modal-box">
     <div class="between"><h3 style="margin:0">👤 ${esc(u.tg_first_name||'')} ${esc(u.tg_last_name||'')} (@${esc(u.tg_username||'—')})</h3><button class="btn-ghost" onclick="document.getElementById('admModal').innerHTML=''">✕</button></div>
-    <div class="muted" style="margin-bottom:10px">TG ID: ${u.tg_user_id} • GDZgo: ${esc(u.gdz_login||'нет')} (${esc(u.title_first||'')} ${esc(u.title_last||'')}) • Монет: ${u.vault_tokens||0}</div>
+    <div class="muted" style="margin-bottom:10px">TG ID: ${u.tg_user_id} • GDZai: ${esc(u.gdz_login||'нет')} (${esc(u.title_first||'')} ${esc(u.title_last||'')}) • Монет: ${u.vault_tokens||0}</div>
     <h4>⭐ История покупок Stars (${d.orders.length})</h4>
     <div style="max-height:160px;overflow:auto;margin-bottom:12px">
       ${d.orders.map(o=>`<div class="between" style="padding:5px 0;border-bottom:1px solid #1E293B"><span>${esc(o.payCode)} • ${esc(o.itemKind)} ${o.bgTitle?'('+esc(o.bgTitle)+')':''}</span><span><b>${o.starsAmount} ⭐</b> (${esc(o.status)}) • ${esc(o.paidAt||o.createdAt)}</span></div>`).join('') || '<div class="muted">Покупок пока нет</div>'}
@@ -15973,7 +16301,7 @@ async def handle_admin_page(request: web.Request) -> web.Response:
 
 
 async def handle_health(request: web.Request) -> web.Response:
-    return web.json_response({"ok": True, "service": "GDZgo", "hasMatplotlib": HAS_MATPLOTLIB})
+    return web.json_response({"ok": True, "service": "GDZai", "hasMatplotlib": HAS_MATPLOTLIB})
 
 
 async def handle_tg_webhook(request: web.Request) -> web.Response:
@@ -16082,6 +16410,7 @@ def create_app() -> web.Application:
     app.router.add_get("/api/ai/chats/{chat_id}", api_ai_chat_detail)
     app.router.add_delete("/api/ai/chats/{chat_id}", api_ai_chat_delete)
     app.router.add_post("/api/ai/stream", api_ai_stream)
+    app.router.add_post("/api/ai/exchange-tokens", api_ai_exchange_tokens)
 
     # Messenger
     app.router.add_get("/api/chats", api_chats_list)
