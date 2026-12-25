@@ -33,7 +33,7 @@ import time
 import urllib.parse
 import zlib
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional
 
 import aiohttp
@@ -655,6 +655,7 @@ def init_bot_tables() -> None:
                     paid_ms BIGINT DEFAULT NULL,
                     created_stamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 );
+                ALTER TABLE banka_stars_orders ADD COLUMN IF NOT EXISTS plan_tier VARCHAR(16) DEFAULT 'ULTRA';
 
                 CREATE TABLE IF NOT EXISTS banka_bot_users (
                     tg_user_id BIGINT PRIMARY KEY,
@@ -794,6 +795,7 @@ def init_bot_tables() -> None:
                 ALTER TABLE banka_crypto_orders ADD COLUMN IF NOT EXISTS beneficiary_uid INT DEFAULT 0;
                 ALTER TABLE banka_crypto_orders ADD COLUMN IF NOT EXISTS payment_request_id INT DEFAULT 0;
                 ALTER TABLE banka_crypto_orders ADD COLUMN IF NOT EXISTS target_bg_id INT DEFAULT 0;
+                ALTER TABLE banka_crypto_orders ADD COLUMN IF NOT EXISTS plan_tier VARCHAR(16) DEFAULT 'ULTRA';
                 CREATE INDEX IF NOT EXISTS idx_banka_crypto_orders_buyer ON banka_crypto_orders (buyer_uid, order_uid DESC);
 
                 CREATE TABLE IF NOT EXISTS banka_ton_sandbox_txs (
@@ -2837,6 +2839,37 @@ async def tg_send_photo(chat_id: int, photo: str, caption: str = "") -> dict[str
             await sess.close()
 
 
+RUB_PER_STAR = 1.3
+
+
+def resolve_plan_tier(item_kind: str, explicit_tier: Any = None) -> str:
+    ex = str(explicit_tier or "").strip().upper()
+    if ex in ("PLUS", "ULTRA", "PREMIUM"):
+        return "ULTRA" if ex == "PREMIUM" else ex
+    k = str(item_kind or "").strip().upper()
+    if "PLUS" in k:
+        return "PLUS"
+    return "ULTRA"
+
+
+def resolve_subscription_plan_offer(cfg: dict[str, Any], tier: str, months: int) -> tuple[str, int, float, int, int, int]:
+    safe_tier = "PLUS" if str(tier or "").strip().upper() == "PLUS" else "ULTRA"
+    safe_months = 3 if int(months) == 3 else (6 if int(months) == 6 else 1)
+    days = safe_months * 30
+    sub_cfg = parse_subscription_config(cfg.get("subscription_config_json"))
+    tc = sub_cfg.get(safe_tier, DEFAULT_SUBSCRIPTION_CONFIG[safe_tier])
+    monthly = max(0.0, float(tc.get("monthlyRubPrice") or 0.0))
+    disc_pct = max(0, min(99, int(tc.get("discount3mPercent") or 0))) if safe_months == 3 else (max(0, min(99, int(tc.get("discount6mPercent") or 0))) if safe_months == 6 else 0)
+    base_rub = monthly * safe_months
+    rub_price = calc_discount_val(base_rub, disc_pct, MIN_TEST_RUB) if base_rub > 0 else 0.0
+    stars_amt = max(1, int(math.ceil(rub_price / RUB_PER_STAR))) if rub_price > 0 else 0
+    cpr = float(cfg.get("coins_per_rub") or DEFAULT_COINS_PER_RUB)
+    if cpr <= 1e-8:
+        cpr = DEFAULT_COINS_PER_RUB
+    coins_cost = max(1, round(rub_price * cpr)) if rub_price > 0 else 0
+    return f"{safe_tier}_{safe_months}M", days, rub_price, stars_amt, coins_cost, disc_pct
+
+
 def _invoice_meta_for_order(order: dict[str, Any]) -> tuple[str, str, str]:
     kind = (order.get("item_kind") or "").upper()
     code = order.get("pay_code", "")
@@ -2850,8 +2883,10 @@ def _invoice_meta_for_order(order: dict[str, Any]) -> tuple[str, str, str]:
         desc = f"Пополнение баланса на {coins} монет в GDZai (заказ {code})"
     else:
         days = int(order.get("plan_days") or 30)
-        title = f"GDZai Premium — {days} дн."
-        desc = f"Подписка GDZai Premium на {days} дней (заказ {code})"
+        tier = resolve_plan_tier(kind, order.get("plan_tier"))
+        tier_lbl = "Plus" if tier == "PLUS" else "Ultra"
+        title = f"GDZai {tier_lbl} — {days} дн."
+        desc = f"Подписка GDZai {tier_lbl} на {days} дней (заказ {code})"
     return title[:32], desc[:255], f"gdzai_stars_{code}"
 
 
@@ -2972,7 +3007,7 @@ def fulfill_stars_order_sync(conn: psycopg.Connection, pay_code: str, tg_uid: in
         stars_amt = int(order.get("stars_amount") or 0)
         ms_now = now_ms()
 
-        cur.execute("SELECT rec_uid, premium_until_ms, vip_flag FROM banka_profiles_vault WHERE rec_uid=%s FOR UPDATE", (buyer_uid,))
+        cur.execute("SELECT rec_uid, premium_until_ms, vip_flag, subscription_tier FROM banka_profiles_vault WHERE rec_uid=%s FOR UPDATE", (buyer_uid,))
         u = cur.fetchone()
         if not u:
             return {"ok": False, "reason": "buyer_not_found"}
@@ -2998,12 +3033,18 @@ def fulfill_stars_order_sync(conn: psycopg.Connection, pay_code: str, tg_uid: in
             _reward_referral_on_stars_purchase(conn, buyer_uid, coins, f"Покупка {coins} монет за {stars_amt} Stars")
         else:
             days = max(1, int(order.get("plan_days") or 30))
-            cur_until = int(u.get("premium_until_ms") or 0)
-            base_ms = cur_until if cur_until > ms_now else ms_now
-            next_until = base_ms + days * 86_400_000
+            tier = resolve_plan_tier(kind, order.get("plan_tier"))
+            tier_lbl = "Plus" if tier == "PLUS" else "Ultra"
+            is_perm_vip = bool(u.get("vip_flag")) and u.get("premium_until_ms") is None
+            if is_perm_vip:
+                next_until = None
+            else:
+                cur_until = int(u.get("premium_until_ms") or 0)
+                base_ms = cur_until if cur_until > ms_now else ms_now
+                next_until = base_ms + days * 86_400_000
             cur.execute(
-                "UPDATE banka_profiles_vault SET vip_flag=TRUE, premium_until_ms=%s WHERE rec_uid=%s",
-                (next_until, buyer_uid),
+                "UPDATE banka_profiles_vault SET vip_flag=TRUE, subscription_tier=%s, premium_until_ms=%s WHERE rec_uid=%s",
+                (tier, next_until, buyer_uid),
             )
             cur.execute("SELECT referred_by_uid FROM banka_profiles_vault WHERE rec_uid=%s", (buyer_uid,))
             ref_row = cur.fetchone()
@@ -3012,7 +3053,7 @@ def fulfill_stars_order_sync(conn: psycopg.Connection, pay_code: str, tg_uid: in
                 cur.execute("UPDATE banka_profiles_vault SET vault_tokens=COALESCE(vault_tokens,0)+30, referral_earned_coins=COALESCE(referral_earned_coins,0)+30 WHERE rec_uid=%s", (inv_uid,))
                 cur.execute(
                     "INSERT INTO banka_referral_ledger (inviter_uid, referral_uid, reward_type, coins_delta, payout_date, note_txt) VALUES (%s,%s,'PREMIUM_BONUS',30,%s,%s)",
-                    (inv_uid, buyer_uid, today_msk_str(), f"Бонус за Premium {days} дн. (Stars)"),
+                    (inv_uid, buyer_uid, today_msk_str(), f"Бонус за {tier_lbl} {days} дн. (Stars)"),
                 )
 
         cur.execute(
@@ -3068,7 +3109,8 @@ def _bot2_describe_gram_order(row: dict[str, Any]) -> str:
         bg_title = str(row.get("bg_title") or f"Фон #{int(row.get('target_bg_id') or 0)}")
         return f"🎨 Фон «{bg_title}»"
     days = max(1, int(row.get("plan_days") or 30))
-    return f"👑 GDZai Premium ({days} дн.)"
+    tier_lbl = "Plus" if resolve_plan_tier(kind, row.get("plan_tier")) == "PLUS" else "Ultra"
+    return f"👑 GDZai {tier_lbl} ({days} дн.)"
 
 
 def _bot2_get_shop_pricing(conn: psycopg.Connection) -> dict[str, Any]:
@@ -3109,6 +3151,7 @@ def _bot2_get_shop_pricing(conn: psycopg.Connection) -> dict[str, Any]:
         "pay_gram_disabled_tg": bool(cfg.get("pay_gram_disabled_tg")),
         "pay_stars_disabled_tg": bool(cfg.get("pay_stars_disabled_tg")),
         "pay_stars_disabled_apk": bool(cfg.get("pay_stars_disabled_apk")),
+        "bg_tab_disabled": bool(cfg.get("bg_tab_disabled")),
     }
 
 
@@ -3119,6 +3162,7 @@ def _bot2_create_stars_order(
     item_kind: str,
     coins_req: int = 0,
     target_bg_id: int = 0,
+    plan_tier: str = "",
 ) -> tuple[Optional[dict[str, Any]], Optional[str]]:
     kind = item_kind.upper()
     with conn.cursor() as cur:
@@ -3130,7 +3174,10 @@ def _bot2_create_stars_order(
         if cps <= 0:
             cps = DEFAULT_COINS_PER_STAR
         bg_title = ""
+        resolved_tier = "ULTRA"
         if kind == "BACKGROUND":
+            if bool(cfg.get("bg_tab_disabled")) and str(gdz_user.get("rank_badge") or "").upper() != "ADMIN":
+                return None, "Раздел фонов временно отключён администратором"
             cur.execute("SELECT title_txt, price_stars FROM banka_shop_backgrounds WHERE bg_uid=%s", (target_bg_id,))
             bg = cur.fetchone()
             if not bg or int(bg.get("price_stars") or 0) <= 0:
@@ -3142,12 +3189,21 @@ def _bot2_create_stars_order(
             stars = max(1, math.ceil(max(1, int(coins_req)) / cps))
             coins_amt = round(stars * cps)
             plan_days = 0
+        elif kind in ("PLUS_1M", "PLUS_3M", "PLUS_6M", "ULTRA_1M", "ULTRA_3M", "ULTRA_6M"):
+            resolved_tier = resolve_plan_tier(kind, plan_tier)
+            months = 3 if kind.endswith("_3M") else (6 if kind.endswith("_6M") else 1)
+            kind, plan_days, rub_price, stars, _, _ = resolve_subscription_plan_offer(cfg, resolved_tier, months)
+            if rub_price <= 0 or stars <= 0:
+                return None, f"Цена подписки {resolved_tier} не настроена"
+            coins_amt = 0
         elif kind == "PREMIUM_10":
+            resolved_tier = resolve_plan_tier(kind, plan_tier)
             plan_days, coins_amt = 10, 0
             disc = int(cfg.get("prem_discount_pct") or 0)
             stars = effective_stars_price(int(cfg.get("stars_10d_price") or DEFAULT_10D_STARS), disc)
         else:
             kind = "PREMIUM_30"
+            resolved_tier = resolve_plan_tier(kind, plan_tier)
             plan_days, coins_amt = 30, 0
             disc = int(cfg.get("prem_discount_pct") or 0)
             stars = effective_stars_price(int(cfg.get("stars_30d_price") or DEFAULT_30D_STARS), disc)
@@ -3156,11 +3212,11 @@ def _bot2_create_stars_order(
         cur.execute(
             """
             INSERT INTO banka_stars_orders
-                (pay_code, buyer_uid, buyer_login, item_kind, plan_days, coins_amount, target_bg_id, stars_amount, telegram_user_id, status_tag, created_ms)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'PENDING',%s)
+                (pay_code, buyer_uid, buyer_login, item_kind, plan_days, plan_tier, coins_amount, target_bg_id, stars_amount, telegram_user_id, status_tag, created_ms)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'PENDING',%s)
             RETURNING *
             """,
-            (pay_code, int(gdz_user["rec_uid"]), gdz_user["entry_tag"], kind, plan_days, coins_amt, target_bg_id, stars, tg_uid, now_ms()),
+            (pay_code, int(gdz_user["rec_uid"]), gdz_user["entry_tag"], kind, plan_days, resolved_tier, coins_amt, target_bg_id, stars, tg_uid, now_ms()),
         )
         ord_row = cur.fetchone()
         if ord_row and bg_title:
@@ -3175,6 +3231,7 @@ def _bot2_create_gram_order(
     plan_days: int = 0,
     coins_amount: int = 0,
     target_bg_id: int = 0,
+    plan_tier: str = "",
 ) -> tuple[Optional[dict[str, Any]], Optional[str]]:
     buyer_uid = int(gdz_user["rec_uid"])
     clean_kind = order_kind.upper()
@@ -3192,14 +3249,18 @@ def _bot2_create_gram_order(
             cpr = DEFAULT_COINS_PER_RUB
         disc = max(0, min(99, int(cfg.get("prem_discount_pct") or 0)))
 
-        safe_days = 10 if plan_days == 10 else 30
+        resolved_tier = resolve_plan_tier(clean_kind, plan_tier) if (plan_tier or "PLUS" in clean_kind or "ULTRA" in clean_kind) else "ULTRA"
+        safe_days = int(plan_days) if int(plan_days) in (10, 30, 90, 180) else 30
         safe_coins = 0
         safe_bg = 0
         bg_title = ""
 
         if clean_kind == "BACKGROUND" and target_bg_id > 0:
+            if bool(cfg.get("bg_tab_disabled")) and str(gdz_user.get("rank_badge") or "").upper() != "ADMIN":
+                return None, "Раздел фонов временно отключён администратором"
             safe_bg = int(target_bg_id)
             safe_days = 0
+            resolved_tier = "ULTRA"
             cur.execute("SELECT title_txt, price_rub, discount_pct FROM banka_shop_backgrounds WHERE bg_uid=%s", (safe_bg,))
             bg = cur.fetchone()
             if not bg or float(bg.get("price_rub") or 0) <= 0:
@@ -3212,12 +3273,20 @@ def _bot2_create_gram_order(
             safe_coins = max(1, int(coins_amount or 50))
             safe_days = 0
             disc = 0
+            resolved_tier = "ULTRA"
             exp_rub = max(MIN_TEST_RUB, safe_coins / cpr)
             eff_gram = max(1e-9, exp_rub / rate)
         else:
             clean_kind = "PREMIUM"
-            exp_rub = effective_prem_rub(cfg, safe_days)
-            eff_gram = effective_prem_gram(cfg, safe_days)
+            if plan_tier or safe_days in (90, 180):
+                months = 6 if safe_days >= 180 else (3 if safe_days >= 90 else 1)
+                _, safe_days, exp_rub, _, _, disc = resolve_subscription_plan_offer(cfg, resolved_tier, months)
+                if exp_rub <= 0:
+                    return None, f"Цена подписки {resolved_tier} не настроена"
+                eff_gram = max(1e-9, exp_rub / rate)
+            else:
+                exp_rub = effective_prem_rub(cfg, safe_days)
+                eff_gram = effective_prem_gram(cfg, safe_days)
 
         wallet = SANDBOX_WALLET_ADDR if is_sandbox else (str(cfg.get("ton_wallet_addr") or DEFAULT_ADMIN_WALLET).strip() or DEFAULT_ADMIN_WALLET)
         if not wallet:
@@ -3234,8 +3303,8 @@ def _bot2_create_gram_order(
             )
         else:
             cur.execute(
-                "SELECT * FROM banka_crypto_orders WHERE buyer_uid=%s AND COALESCE(payment_request_id,0)=0 AND COALESCE(order_kind,'PREMIUM')=%s AND plan_days=%s AND COALESCE(is_sandbox,FALSE)=%s AND status_tag='PENDING' ORDER BY order_uid DESC LIMIT 1",
-                (buyer_uid, clean_kind, safe_days, is_sandbox),
+                "SELECT * FROM banka_crypto_orders WHERE buyer_uid=%s AND COALESCE(payment_request_id,0)=0 AND COALESCE(order_kind,'PREMIUM')=%s AND plan_days=%s AND COALESCE(NULLIF(plan_tier,''),'ULTRA')=%s AND COALESCE(is_sandbox,FALSE)=%s AND status_tag='PENDING' ORDER BY order_uid DESC LIMIT 1",
+                (buyer_uid, clean_kind, safe_days, resolved_tier, is_sandbox),
             )
         existing = cur.fetchone()
         if existing:
@@ -3255,11 +3324,11 @@ def _bot2_create_gram_order(
             cur.execute(
                 """
                 UPDATE banka_crypto_orders
-                SET wallet_addr=%s, amount_gram_nano=%s, expected_rub=%s, discount_pct=%s, coins_amount=%s, expires_ms=%s
+                SET wallet_addr=%s, amount_gram_nano=%s, expected_rub=%s, discount_pct=%s, coins_amount=%s, plan_tier=%s, expires_ms=%s
                 WHERE order_uid=%s AND status_tag='PENDING'
                 RETURNING *
                 """,
-                (wallet, base_nano, exp_rub, disc, safe_coins, expires_ms, existing["order_uid"]),
+                (wallet, base_nano, exp_rub, disc, safe_coins, resolved_tier, expires_ms, existing["order_uid"]),
             )
             upd = cur.fetchone() or existing
             if bg_title:
@@ -3288,12 +3357,12 @@ def _bot2_create_gram_order(
         cur.execute(
             """
             INSERT INTO banka_crypto_orders
-                (buyer_uid, beneficiary_uid, payment_request_id, plan_days, order_kind, coins_amount, target_bg_id,
+                (buyer_uid, beneficiary_uid, payment_request_id, plan_days, plan_tier, order_kind, coins_amount, target_bg_id,
                  wallet_addr, amount_gram_nano, expected_rub, discount_pct, memo_tag, status_tag, is_sandbox, created_ms, expires_ms)
-            VALUES (%s,%s,0,%s,%s,%s,%s,%s,%s,%s,%s,%s,'PENDING',%s,%s,%s)
+            VALUES (%s,%s,0,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'PENDING',%s,%s,%s)
             RETURNING *
             """,
-            (buyer_uid, buyer_uid, safe_days, clean_kind, safe_coins, safe_bg, wallet, unique_nano, exp_rub, disc, unique_memo, is_sandbox, ms_now, expires_ms),
+            (buyer_uid, buyer_uid, safe_days, resolved_tier, clean_kind, safe_coins, safe_bg, wallet, unique_nano, exp_rub, disc, unique_memo, is_sandbox, ms_now, expires_ms),
         )
         row = cur.fetchone()
         if row and bg_title:
@@ -3670,6 +3739,9 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
                 await tg_send_text(cid_num, "✏️ Введите количество монет (числом):")
             elif data == "bot_shop:stars_bgs":
                 pr = await run_db(_bot2_get_shop_pricing)
+                if bool(pr.get("bg_tab_disabled")) and str(gdz_u.get("rank_badge") or "").upper() != "ADMIN":
+                    await tg_send_text(cid_num, "⛔ Раздел фонов временно отключён администратором.")
+                    return
                 if bool(pr.get("pay_stars_disabled_tg")):
                     await tg_send_text(cid_num, "⛔ Оплата через Telegram Stars в Telegram отключена администратором.")
                     return
@@ -3710,6 +3782,9 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
                 await tg_send_text(cid_num, "✏️ Введите желаемое количество монет для оплаты в GRAM:")
             elif data == "bot_shop:gram_bgs":
                 pr = await run_db(_bot2_get_shop_pricing)
+                if bool(pr.get("bg_tab_disabled")) and str(gdz_u.get("rank_badge") or "").upper() != "ADMIN":
+                    await tg_send_text(cid_num, "⛔ Раздел фонов временно отключён администратором.")
+                    return
                 if bool(pr.get("pay_gram_disabled_tg")):
                     await tg_send_text(cid_num, "⛔ Оплата через GRAM в Telegram отключена администратором.")
                     return
@@ -3935,7 +4010,6 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
             is_staff_sup = role_u == "ADMIN" or (role_u == "MODERATOR" and (bool(perms_u.get("answerSupportTickets")) or bool(perms_u.get("viewTechSupport"))))
             kb_n = {
                 "inline_keyboard": [
-                    [{"text": f"{'🔔' if cur_chats else '🔕'} Чаты и ЛС: {'Включены' if cur_chats else 'Отключены'}", "callback_data": "notif:toggle_chats"}],
                     [{"text": f"{'🔔' if cur_supp else '🔕'} {'Жалобы и статусы' if is_staff_sup else 'Статус моих жалоб'}: {'Включены' if cur_supp else 'Отключены'}", "callback_data": "notif:toggle_support"}],
                     [{"text": "⬅️ Магазин и меню", "callback_data": "bot_shop:menu"}],
                 ]
@@ -3948,7 +4022,6 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
             msg_n = (
                 f"🔔 <b>Настройки уведомлений в Telegram</b>\n"
                 f"Аккаунт: <code>@{html_lib.escape(str(prof['entry_tag']))}</code>\n\n"
-                f"• Чаты и ЛС: <b>{'Включены' if cur_chats else 'Отключены'}</b>\n"
                 f"{supp_line}"
             )
             cid_num = int(chat_id or cb_tg_uid)
@@ -4090,14 +4163,12 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
         is_staff_sup = role_u == "ADMIN" or (role_u == "MODERATOR" and (bool(perms_u.get("answerSupportTickets")) or bool(perms_u.get("viewTechSupport"))))
         kb_n = {
             "inline_keyboard": [
-                [{"text": f"{'🔔' if cur_chats else '🔕'} Чаты и ЛС: {'Включены' if cur_chats else 'Отключены'}", "callback_data": "notif:toggle_chats"}],
                 [{"text": f"{'🔔' if cur_supp else '🔕'} {'Жалобы и статусы' if is_staff_sup else 'Статус моих жалоб'}: {'Включены' if cur_supp else 'Отключены'}", "callback_data": "notif:toggle_support"}],
             ]
         }
         await tg_send_text(
             chat_id,
             f"🔔 <b>Настройки уведомлений в Telegram</b>\nАккаунт: <code>@{html_lib.escape(str(gdz_u['entry_tag']))}</code>\n\n"
-            f"• Чаты и ЛС: <b>{'Включены' if cur_chats else 'Отключены'}</b>\n"
             f"• {'Новые жалобы и статусы' if is_staff_sup else 'Статус ваших жалоб'}: <b>{'Включены' if cur_supp else 'Отключены'}</b>",
             reply_markup=kb_n,
         )
@@ -4305,9 +4376,9 @@ def parse_ai_models(raw_json: Any) -> list[dict[str, Any]]:
                 cur["enabled"] = bool(ov["enabled"])
             if "hidden" in ov:
                 cur["hidden"] = bool(ov["hidden"])
-            if str(ov.get("minTier") or "").upper() in ("ALL", "PLUS", "ULTRA", "PREMIUM"):
+            if str(ov.get("minTier") or "").upper() in ("ALL", "NONE", "PLUS", "ULTRA", "PREMIUM"):
                 mt = str(ov["minTier"]).upper()
-                cur["minTier"] = "ULTRA" if mt == "PREMIUM" else mt
+                cur["minTier"] = "ALL" if mt in ("ALL", "NONE") else ("ULTRA" if mt == "PREMIUM" else mt)
             for k in ("supportsText", "supportsMedia", "supportsVoice"):
                 if k in ov:
                     cur[k] = bool(ov[k])
@@ -8024,8 +8095,11 @@ async def api_shop_buy_bg_coins(request: web.Request) -> web.Response:
     def _buy(conn):
         uid = user["id"]
         with conn.cursor() as cur:
-            cur.execute("SELECT COALESCE(pay_coins_disabled_tg,FALSE) AS dis FROM banka_system_config WHERE cfg_uid=1")
-            if bool((cur.fetchone() or {}).get("dis")):
+            cur.execute("SELECT COALESCE(pay_coins_disabled_tg,FALSE) AS dis, COALESCE(bg_tab_disabled,FALSE) AS bg_dis FROM banka_system_config WHERE cfg_uid=1")
+            cfg_row = cur.fetchone() or {}
+            if bool(cfg_row.get("bg_dis")) and not user["isAdmin"]:
+                return "Раздел фонов временно отключён администратором"
+            if bool(cfg_row.get("dis")):
                 return "Оплата монетами в Telegram (Mini App) отключена администратором"
             cur.execute("SELECT * FROM banka_shop_backgrounds WHERE bg_uid=%s FOR UPDATE", (bg_id,))
             bg = cur.fetchone()
@@ -8066,16 +8140,19 @@ async def api_shop_equip_bg(request: web.Request) -> web.Response:
 
     def _eq(conn):
         with conn.cursor() as cur:
+            cur.execute("SELECT COALESCE(bg_tab_disabled,FALSE) AS bg_dis FROM banka_system_config WHERE cfg_uid=1")
+            if bool((cur.fetchone() or {}).get("bg_dis")) and not user["isAdmin"]:
+                return "Раздел фонов временно отключён администратором"
             if bg_id > 0:
                 cur.execute("SELECT 1 FROM banka_user_backgrounds WHERE owner_uid=%s AND bg_uid=%s", (user["id"], bg_id))
                 if not cur.fetchone():
-                    return False
+                    return "Фон не куплен"
             cur.execute("UPDATE banka_profiles_vault SET active_bg_id=%s WHERE rec_uid=%s", (bg_id, user["id"]))
-            return True
+            return None
 
-    ok = await run_db(_eq)
-    if not ok:
-        return web.json_response({"error": "Фон не куплен"}, status=403)
+    err = await run_db(_eq)
+    if err:
+        return web.json_response({"error": err}, status=403)
     return web.json_response({"ok": True})
 
 
@@ -8088,9 +8165,15 @@ async def api_shop_bg_crops(request: web.Request) -> web.Response:
 
     def _save(conn):
         with conn.cursor() as cur:
+            cur.execute("SELECT COALESCE(bg_tab_disabled,FALSE) AS bg_dis FROM banka_system_config WHERE cfg_uid=1")
+            if bool((cur.fetchone() or {}).get("bg_dis")) and not user["isAdmin"]:
+                return "Раздел фонов временно отключён администратором"
             cur.execute("UPDATE banka_profiles_vault SET bg_crops_json=%s WHERE rec_uid=%s", (json.dumps(crops), user["id"]))
+            return None
 
-    await run_db(_save)
+    err = await run_db(_save)
+    if err:
+        return web.json_response({"error": err}, status=403)
     return web.json_response({"ok": True})
 
 
@@ -8102,10 +8185,10 @@ async def api_shop_claim_daily(request: web.Request) -> web.Response:
 
     def _claim(conn):
         with conn.cursor() as cur:
-            cur.execute("SELECT vip_flag, premium_until_ms, last_bonus_day, vault_tokens FROM banka_profiles_vault WHERE rec_uid=%s FOR UPDATE", (user["id"],))
+            cur.execute("SELECT vip_flag, subscription_tier, premium_until_ms, last_bonus_day, vault_tokens FROM banka_profiles_vault WHERE rec_uid=%s FOR UPDATE", (user["id"],))
             r = cur.fetchone()
             if not is_user_premium_active(r):
-                return None, "Доступно только с Premium"
+                return None, "Доступно только с активной подпиской Plus или Ultra"
             if (r.get("last_bonus_day") or "") == today:
                 return None, "Сегодня монеты уже получены"
             cur.execute("UPDATE banka_profiles_vault SET vault_tokens=COALESCE(vault_tokens,0)+%s, last_bonus_day=%s WHERE rec_uid=%s RETURNING vault_tokens", (PREM_DAILY_COINS, today, user["id"]))
@@ -8123,24 +8206,42 @@ async def api_shop_buy_premium_coins(request: web.Request) -> web.Response:
     if not user:
         return web.json_response({"error": "Unauthorized"}, status=401)
     body = await request.json()
-    days = 10 if int(body.get("days") or 30) == 10 else 30
-    cost = COIN_PRICE_10D if days == 10 else COIN_PRICE_30D
+    raw_tier = str(body.get("tier") or body.get("planTier") or "").strip().upper()
+    raw_months = int(body.get("months") or 0)
+    raw_days = int(body.get("days") or 30)
 
     def _buy(conn):
         with conn.cursor() as cur:
-            cur.execute("SELECT COALESCE(pay_coins_disabled_tg,FALSE) AS dis FROM banka_system_config WHERE cfg_uid=1")
-            if bool((cur.fetchone() or {}).get("dis")):
+            cur.execute("SELECT * FROM banka_system_config WHERE cfg_uid=1")
+            cfg = cur.fetchone() or {}
+            if bool(cfg.get("pay_coins_disabled_tg")):
                 return "Оплата монетами в Telegram (Mini App) отключена администратором"
-            cur.execute("SELECT vault_tokens, premium_until_ms FROM banka_profiles_vault WHERE rec_uid=%s FOR UPDATE", (user["id"],))
+            if raw_tier in ("PLUS", "ULTRA", "PREMIUM") or raw_months in (1, 3, 6):
+                target_tier = "PLUS" if raw_tier == "PLUS" else "ULTRA"
+                months = raw_months if raw_months in (1, 3, 6) else (6 if raw_days >= 180 else (3 if raw_days >= 90 else 1))
+                _, days, rub_price, _, cost, _ = resolve_subscription_plan_offer(cfg, target_tier, months)
+                if rub_price <= 0 or cost <= 0:
+                    return f"Цена подписки {target_tier} не настроена"
+            else:
+                target_tier = "ULTRA"
+                days = 10 if raw_days == 10 else 30
+                cost = COIN_PRICE_10D if days == 10 else COIN_PRICE_30D
+            cur.execute("SELECT vault_tokens, vip_flag, premium_until_ms FROM banka_profiles_vault WHERE rec_uid=%s FOR UPDATE", (user["id"],))
             u = cur.fetchone()
             bal = int(u["vault_tokens"] or 0)
             if bal < cost:
                 return f"Недостаточно монет ({bal}/{cost})"
             ms_now = now_ms()
-            base = int(u.get("premium_until_ms") or 0)
-            base = base if base > ms_now else ms_now
-            cur.execute("UPDATE banka_profiles_vault SET vault_tokens = vault_tokens - %s, vip_flag=TRUE, premium_until_ms=%s WHERE rec_uid=%s", (cost, base + days * 86_400_000, user["id"]))
-            _reward_referral_on_stars_purchase(conn, user["id"], cost, f"Premium {days} дн. за монеты")
+            is_perm_vip = bool(u.get("vip_flag")) and u.get("premium_until_ms") is None
+            if is_perm_vip:
+                next_until = None
+            else:
+                base = int(u.get("premium_until_ms") or 0)
+                base = base if base > ms_now else ms_now
+                next_until = base + days * 86_400_000
+            cur.execute("UPDATE banka_profiles_vault SET vault_tokens = vault_tokens - %s, vip_flag=TRUE, subscription_tier=%s, premium_until_ms=%s WHERE rec_uid=%s", (cost, target_tier, next_until, user["id"]))
+            tier_lbl = "Plus" if target_tier == "PLUS" else "Ultra"
+            _reward_referral_on_stars_purchase(conn, user["id"], cost, f"{tier_lbl} {days} дн. за монеты")
             return None
 
     err = await run_db(_buy)
@@ -8157,6 +8258,8 @@ async def api_stars_create_order(request: web.Request) -> web.Response:
     kind = (body.get("itemKind") or "PREMIUM_30").upper()
     coins_req = max(1, int(body.get("coinsAmount") or 50))
     target_bg_id = int(body.get("targetBgId") or 0)
+    req_tier = str(body.get("planTier") or body.get("tier") or "").strip().upper()
+    req_months = int(body.get("months") or 0)
 
     def _create(conn):
         with conn.cursor() as cur:
@@ -8168,7 +8271,11 @@ async def api_stars_create_order(request: web.Request) -> web.Response:
             if cps <= 0:
                 cps = DEFAULT_COINS_PER_STAR
             bg_title = ""
-            if kind == "BACKGROUND":
+            resolved_tier = "ULTRA"
+            order_kind = kind
+            if order_kind == "BACKGROUND":
+                if bool(cfg.get("bg_tab_disabled")) and not user["isAdmin"]:
+                    return None, "Раздел фонов временно отключён администратором"
                 cur.execute("SELECT title_txt, price_stars FROM banka_shop_backgrounds WHERE bg_uid=%s", (target_bg_id,))
                 bg = cur.fetchone()
                 if not bg or int(bg.get("price_stars") or 0) <= 0:
@@ -8176,16 +8283,26 @@ async def api_stars_create_order(request: web.Request) -> web.Response:
                 stars = int(bg["price_stars"])
                 bg_title = bg["title_txt"]
                 plan_days, coins_amt = 0, 0
-            elif kind == "COINS":
+            elif order_kind == "COINS":
                 stars = max(1, math.ceil(coins_req / cps))
                 coins_amt = round(stars * cps)
                 plan_days = 0
-            elif kind == "PREMIUM_10":
+            elif order_kind in ("PLUS_1M", "PLUS_3M", "PLUS_6M", "ULTRA_1M", "ULTRA_3M", "ULTRA_6M") or req_tier in ("PLUS", "ULTRA"):
+                resolved_tier = resolve_plan_tier(order_kind, req_tier)
+                months = req_months if req_months in (1, 3, 6) else (3 if order_kind.endswith("_3M") else (6 if order_kind.endswith("_6M") else 1))
+                order_kind, plan_days, rub_price, stars, _, _ = resolve_subscription_plan_offer(cfg, resolved_tier, months)
+                if rub_price <= 0 or stars <= 0:
+                    return None, f"Цена подписки {resolved_tier} не настроена"
+                coins_amt = 0
+            elif order_kind == "PREMIUM_10":
+                resolved_tier = resolve_plan_tier(order_kind, req_tier)
                 plan_days = 10
                 coins_amt = 0
                 disc = int(cfg.get("prem_discount_pct") or 0)
                 stars = effective_stars_price(int(cfg.get("stars_10d_price") or DEFAULT_10D_STARS), disc)
             else:
+                order_kind = "PREMIUM_30"
+                resolved_tier = resolve_plan_tier(order_kind, req_tier)
                 plan_days = 30
                 coins_amt = 0
                 disc = int(cfg.get("prem_discount_pct") or 0)
@@ -8195,11 +8312,11 @@ async def api_stars_create_order(request: web.Request) -> web.Response:
             ms_now = now_ms()
             cur.execute(
                 """
-                INSERT INTO banka_stars_orders (pay_code, buyer_uid, buyer_login, item_kind, plan_days, coins_amount, target_bg_id, stars_amount, status_tag, created_ms)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'PENDING',%s)
+                INSERT INTO banka_stars_orders (pay_code, buyer_uid, buyer_login, item_kind, plan_days, plan_tier, coins_amount, target_bg_id, stars_amount, status_tag, created_ms)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'PENDING',%s)
                 RETURNING *
                 """,
-                (pay_code, user["id"], user["login"], kind, plan_days, coins_amt, target_bg_id, stars, ms_now),
+                (pay_code, user["id"], user["login"], order_kind, plan_days, resolved_tier, coins_amt, target_bg_id, stars, ms_now),
             )
             ord_row = cur.fetchone()
             ord_row["bg_title"] = bg_title
@@ -8218,6 +8335,7 @@ async def api_stars_create_order(request: web.Request) -> web.Response:
             "id": int(ord_row["order_uid"]),
             "payCode": ord_row["pay_code"],
             "itemKind": ord_row["item_kind"],
+            "planTier": resolve_plan_tier(ord_row.get("item_kind") or "", ord_row.get("plan_tier")),
             "starsAmount": int(ord_row["stars_amount"]),
             "invoiceLink": inv_link,
             "botLink": bot_link,
@@ -8292,6 +8410,7 @@ def serialize_crypto_order(row: dict[str, Any]) -> dict[str, Any]:
         "beneficiaryUserId": int(row.get("beneficiary_uid") or 0),
         "paymentRequestId": int(row.get("payment_request_id") or 0),
         "planDays": int(row.get("plan_days") or 0),
+        "planTier": resolve_plan_tier(row.get("order_kind") or "", row.get("plan_tier")),
         "orderKind": (row.get("order_kind") or "PREMIUM").upper(),
         "coinsAmount": int(row.get("coins_amount") or 0),
         "targetBackgroundId": int(row.get("target_bg_id") or 0),
@@ -8561,6 +8680,8 @@ def fulfill_crypto_order_sync(conn: psycopg.Connection, order_id: int, tx_hash: 
         pay_req_id = int(ord_row.get("payment_request_id") or 0)
         kind = (ord_row.get("order_kind") or "PREMIUM").upper()
         days = max(1, int(ord_row.get("plan_days") or 30))
+        plan_tier = resolve_plan_tier(kind, ord_row.get("plan_tier"))
+        tier_lbl = "Plus" if plan_tier == "PLUS" else "Ultra"
         coins_amt = max(1, int(ord_row.get("coins_amount") or 1))
         bg_id = int(ord_row.get("target_bg_id") or 0)
         exp_rub = float(ord_row.get("expected_rub") or 0.0)
@@ -8571,14 +8692,18 @@ def fulfill_crypto_order_sync(conn: psycopg.Connection, order_id: int, tx_hash: 
         ms_now = now_ms()
 
         def _grant_prem(uid_target: int, n_title: str, n_msg: str, issuer: str, ref_label: str) -> None:
-            cur.execute("SELECT rec_uid, premium_until_ms, referred_by_uid FROM banka_profiles_vault WHERE rec_uid=%s FOR UPDATE", (uid_target,))
+            cur.execute("SELECT rec_uid, vip_flag, subscription_tier, premium_until_ms, referred_by_uid FROM banka_profiles_vault WHERE rec_uid=%s FOR UPDATE", (uid_target,))
             tu = cur.fetchone()
             if not tu:
                 return
-            cur_u = int(tu.get("premium_until_ms") or 0)
-            base_ms = cur_u if cur_u > ms_now else ms_now
-            next_ms = base_ms + days * 86_400_000
-            cur.execute("UPDATE banka_profiles_vault SET vip_flag=TRUE, premium_until_ms=%s WHERE rec_uid=%s", (next_ms, uid_target))
+            is_perm_vip = bool(tu.get("vip_flag")) and tu.get("premium_until_ms") is None
+            if is_perm_vip:
+                next_ms = None
+            else:
+                cur_u = int(tu.get("premium_until_ms") or 0)
+                base_ms = cur_u if cur_u > ms_now else ms_now
+                next_ms = base_ms + days * 86_400_000
+            cur.execute("UPDATE banka_profiles_vault SET vip_flag=TRUE, subscription_tier=%s, premium_until_ms=%s WHERE rec_uid=%s", (plan_tier, next_ms, uid_target))
             cur.execute(
                 "INSERT INTO banka_user_notices (target_uid, kind_tag, title_txt, body_txt, reason_txt, issuer_label) VALUES (%s,'PREMIUM_GRANTED',%s,%s,'',%s)",
                 (uid_target, n_title, n_msg, issuer),
@@ -8592,7 +8717,7 @@ def fulfill_crypto_order_sync(conn: psycopg.Connection, order_id: int, tx_hash: 
                 )
                 cur.execute(
                     "INSERT INTO banka_referral_ledger (inviter_uid, referral_uid, reward_type, coins_delta, payout_date, note_txt) VALUES (%s,%s,'PREMIUM_BONUS',30,%s,%s)",
-                    (inv_uid, uid_target, today_msk_str(), f"Бонус за Premium {ref_label}"),
+                    (inv_uid, uid_target, today_msk_str(), f"Бонус за {tier_lbl} {ref_label}"),
                 )
 
         if pay_req_id > 0:
@@ -8624,15 +8749,15 @@ def fulfill_crypto_order_sync(conn: psycopg.Connection, order_id: int, tx_hash: 
                 cur.execute("UPDATE banka_profiles_vault SET vault_tokens=COALESCE(vault_tokens,0)+%s WHERE rec_uid=%s", (coins_amt, target_uid))
                 cur.execute(
                     "INSERT INTO banka_user_notices (target_uid, kind_tag, title_txt, body_txt, reason_txt, issuer_label) VALUES (%s,'GIFT_PAYMENT_RECEIVED',%s,%s,'',%s)",
-                    (target_uid, f"Оплачено пользователем @{p_login}!{sbx_tag}", f"@{p_login} оплатил ваш запрос в чате: начислено +{coins_amt} монет.", f"@{p_login}"),
+                    (target_uid, f"Оплачено пользователем @{p_login}!{sbx_tag}", f"@{p_login} оплатил ваш запрос: начислено +{coins_amt} монет.", f"@{p_login}"),
                 )
             else:
                 _grant_prem(
                     target_uid,
                     f"Оплачено пользователем @{p_login}!{sbx_tag}",
-                    f"@{p_login} оплатил вам Premium на {days} дн.!",
+                    f"@{p_login} оплатил вам подписку {tier_lbl} на {days} дн.!",
                     f"@{p_login}",
-                    f"{days} дней (подарок в чате){sbx_tag}",
+                    f"{days} дней (подарок){sbx_tag}",
                 )
             cur.execute("UPDATE banka_profiles_vault SET vault_tokens=COALESCE(vault_tokens,0)+%s WHERE rec_uid=%s", (PAYER_GIFT_BONUS_COINS, buyer_uid))
             cur.execute(
@@ -8667,7 +8792,7 @@ def fulfill_crypto_order_sync(conn: psycopg.Connection, order_id: int, tx_hash: 
             _grant_prem(
                 target_uid,
                 f"Оплата GRAM подтверждена!{sbx_tag}",
-                f"Поступление {gram_str} GRAM проверено{sbx_tag}. Вам активирован Premium на {days} дней.",
+                f"Поступление {gram_str} GRAM проверено{sbx_tag}. Вам активирована подписка {tier_lbl} на {days} дней.",
                 issuer_lbl,
                 f"{days} дней за GRAM{sbx_tag}",
             )
@@ -8690,10 +8815,17 @@ async def api_crypto_create_order(request: web.Request) -> web.Response:
     target_bg_id = int(body.get("targetBgId") or body.get("targetBackgroundId") or 0)
     pay_req_id = int(body.get("paymentRequestId") or 0)
     plan_days_in = int(body.get("planDays") or 0)
+    req_tier = str(body.get("planTier") or body.get("tier") or "").strip().upper()
+    req_months = int(body.get("months") or 0)
     if req_kind == "PREMIUM_10":
         req_kind, plan_days_in = "PREMIUM", 10
     elif req_kind == "PREMIUM_30":
         req_kind, plan_days_in = "PREMIUM", 30
+    elif req_kind in ("PLUS_1M", "PLUS_3M", "PLUS_6M", "ULTRA_1M", "ULTRA_3M", "ULTRA_6M"):
+        req_tier = resolve_plan_tier(req_kind, req_tier)
+        req_months = 3 if req_kind.endswith("_3M") else (6 if req_kind.endswith("_6M") else 1)
+        plan_days_in = req_months * 30
+        req_kind = "PREMIUM"
 
     def _create(conn):
         with conn.cursor() as cur:
@@ -8711,7 +8843,8 @@ async def api_crypto_create_order(request: web.Request) -> web.Response:
             disc = max(0, min(99, int(cfg.get("prem_discount_pct") or 0)))
 
             clean_kind = req_kind
-            plan_days = 10 if plan_days_in == 10 else 30
+            plan_days = plan_days_in if plan_days_in in (10, 30, 90, 180) else 30
+            resolved_tier = resolve_plan_tier(clean_kind, req_tier) if req_tier in ("PLUS", "ULTRA", "PREMIUM") else "ULTRA"
             beneficiary_uid = 0
             safe_coins = 0
             safe_bg = 0
@@ -8739,9 +8872,12 @@ async def api_crypto_create_order(request: web.Request) -> web.Response:
                     exp_rub = effective_prem_rub(cfg, plan_days)
                     eff_gram = effective_prem_gram(cfg, plan_days)
             elif clean_kind == "BACKGROUND" or target_bg_id > 0:
+                if bool(cfg.get("bg_tab_disabled")) and not user["isAdmin"]:
+                    return None, "Раздел фонов временно отключён администратором"
                 clean_kind = "BACKGROUND"
                 safe_bg = target_bg_id
                 plan_days = 0
+                resolved_tier = "ULTRA"
                 cur.execute("SELECT title_txt, price_rub, discount_pct FROM banka_shop_backgrounds WHERE bg_uid=%s", (safe_bg,))
                 bg = cur.fetchone()
                 if not bg or float(bg.get("price_rub") or 0) <= 0:
@@ -8753,13 +8889,21 @@ async def api_crypto_create_order(request: web.Request) -> web.Response:
             elif clean_kind == "COINS":
                 safe_coins = max(1, coins_req or 50)
                 plan_days = 0
+                resolved_tier = "ULTRA"
                 exp_rub = max(MIN_TEST_RUB, safe_coins / cpr)
                 eff_gram = max(1e-9, exp_rub / rate)
                 disc = 0
             else:
                 clean_kind = "PREMIUM"
-                exp_rub = effective_prem_rub(cfg, plan_days)
-                eff_gram = effective_prem_gram(cfg, plan_days)
+                if req_tier in ("PLUS", "ULTRA", "PREMIUM") or req_months in (1, 3, 6) or plan_days in (90, 180):
+                    months = req_months if req_months in (1, 3, 6) else (6 if plan_days >= 180 else (3 if plan_days >= 90 else 1))
+                    _, plan_days, exp_rub, _, _, disc = resolve_subscription_plan_offer(cfg, resolved_tier, months)
+                    if exp_rub <= 0:
+                        return None, f"Цена подписки {resolved_tier} не настроена"
+                    eff_gram = max(1e-9, exp_rub / rate)
+                else:
+                    exp_rub = effective_prem_rub(cfg, plan_days)
+                    eff_gram = effective_prem_gram(cfg, plan_days)
 
             wallet = SANDBOX_WALLET_ADDR if is_sandbox else (cfg.get("ton_wallet_addr") or DEFAULT_ADMIN_WALLET).strip()
             if not wallet:
@@ -8781,8 +8925,8 @@ async def api_crypto_create_order(request: web.Request) -> web.Response:
                 )
             else:
                 cur.execute(
-                    "SELECT * FROM banka_crypto_orders WHERE buyer_uid=%s AND COALESCE(payment_request_id,0)=0 AND COALESCE(order_kind,'PREMIUM')=%s AND plan_days=%s AND COALESCE(is_sandbox,FALSE)=%s AND status_tag='PENDING' ORDER BY order_uid DESC LIMIT 1",
-                    (user["id"], clean_kind, plan_days, is_sandbox),
+                    "SELECT * FROM banka_crypto_orders WHERE buyer_uid=%s AND COALESCE(payment_request_id,0)=0 AND COALESCE(order_kind,'PREMIUM')=%s AND plan_days=%s AND COALESCE(NULLIF(plan_tier,''),'ULTRA')=%s AND COALESCE(is_sandbox,FALSE)=%s AND status_tag='PENDING' ORDER BY order_uid DESC LIMIT 1",
+                    (user["id"], clean_kind, plan_days, resolved_tier, is_sandbox),
                 )
             existing = cur.fetchone()
             if existing:
@@ -8801,11 +8945,11 @@ async def api_crypto_create_order(request: web.Request) -> web.Response:
                 cur.execute(
                     """
                     UPDATE banka_crypto_orders
-                    SET wallet_addr=%s, amount_gram_nano=%s, expected_rub=%s, discount_pct=%s, coins_amount=%s, expires_ms=%s
+                    SET wallet_addr=%s, amount_gram_nano=%s, expected_rub=%s, discount_pct=%s, coins_amount=%s, plan_tier=%s, expires_ms=%s
                     WHERE order_uid=%s AND status_tag='PENDING'
                     RETURNING *
                     """,
-                    (wallet, base_nano, exp_rub, disc, safe_coins, expires_ms, existing["order_uid"]),
+                    (wallet, base_nano, exp_rub, disc, safe_coins, resolved_tier, expires_ms, existing["order_uid"]),
                 )
                 upd = cur.fetchone() or existing
                 return serialize_crypto_order(upd), None
@@ -8833,13 +8977,13 @@ async def api_crypto_create_order(request: web.Request) -> web.Response:
             cur.execute(
                 """
                 INSERT INTO banka_crypto_orders
-                    (buyer_uid, beneficiary_uid, payment_request_id, plan_days, order_kind, coins_amount, target_bg_id,
+                    (buyer_uid, beneficiary_uid, payment_request_id, plan_days, plan_tier, order_kind, coins_amount, target_bg_id,
                      wallet_addr, amount_gram_nano, expected_rub, discount_pct, memo_tag, status_tag, is_sandbox, created_ms, expires_ms)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'PENDING',%s,%s,%s)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'PENDING',%s,%s,%s)
                 RETURNING *
                 """,
                 (
-                    user["id"], resolved_ben, pay_req_id, plan_days, clean_kind, safe_coins, safe_bg,
+                    user["id"], resolved_ben, pay_req_id, plan_days, resolved_tier, clean_kind, safe_coins, safe_bg,
                     wallet, unique_nano, exp_rub, disc, unique_memo, is_sandbox, ms_now, expires_ms,
                 ),
             )
@@ -10299,7 +10443,12 @@ async def api_ma_admin_settings(request: web.Request) -> web.Response:
                     user["login"],
                 ),
             )
-            return cur.fetchone()
+            saved_cfg = cur.fetchone()
+            if bool(cur_cfg.get("bg_tab_disabled")):
+                cur.execute(
+                    "UPDATE banka_profiles_vault SET active_bg_id = 0 WHERE COALESCE(UPPER(rank_badge), 'STUDENT') <> 'ADMIN' AND COALESCE(active_bg_id, 0) <> 0"
+                )
+            return saved_cfg
 
     return web.json_response({"ok": True, "settings": serialize_settings(await run_db(_upd))})
 
@@ -12644,7 +12793,8 @@ const MAT_CATS = ['Все','Материал','Ответы','Материал �
 
 function renderCatalogScreen(container){
   const u = S.user;
-  const bgUrl = u.activeBgId ? blobUrl(`/api/shop/bg/${u.activeBgId}`) : '';
+  const canShowBgs = Boolean(u.isAdmin) || !Boolean(S.settings?.bgTabDisabled);
+  const bgUrl = (canShowBgs && u.activeBgId) ? blobUrl(`/api/shop/bg/${u.activeBgId}`) : '';
   const subjCol = s => ({'Физика':'#00E5FF','Алгебра':'#B388FF','Геометрия':'#00E676','Статистика':'#FF7A45','Русский язык':'#F472B6','География':'#38BDF8','Химия':'#FB923C','История':'#FACC15','Информатика':'#A78BFA'})[s] || '#22D3EE';
   const canPub = u.isAdmin || (u.permissions && (u.permissions.publishMaterials || u.permissions.publishAnswers));
   const claimedToday = u.lastBonusDay && u.lastBonusDay === mskTodayStr();
@@ -12745,45 +12895,62 @@ async function setCatFilter(k, v){
 
 function fmtGramNum(g){ const n=Number(g||0); if(!isFinite(n)||n<=0) return '0'; return Number(n.toFixed(4)).toString(); }
 function openPremiumStoreModal(){ openShopPremiumWindow(); }
-function openShopPremiumWindow(){
+function openShopPremiumWindow(selMonths){
   const u = S.user, st = S.settings || {};
-  const disc = Number(st.premiumDiscountPercent || 0);
-  const s10 = st.effective10dStars || st.stars10dPrice || 50;
-  const s30 = st.effective30dStars || st.stars30dPrice || 100;
-  const g10 = st.effective10dGram || ((st.effective10dRub||89)/(st.gramRubRate||350));
-  const g30 = st.effective30dGram || ((st.effective30dRub||199)/(st.gramRubRate||350));
+  const months = (selMonths === 3 || selMonths === 6) ? selMonths : (S._shopPremMonths || 1);
+  S._shopPremMonths = months;
+  const days = months * 30;
+  const subCfg = st.subscriptionConfig || {};
+  const rateGram = Math.max(0.0001, Number(st.gramRubRate || 350));
+  const cpr = Math.max(0.01, Number(st.coinsPerRub || 2.5));
   const starsOff = Boolean(st.payStarsDisabledTg);
   const gramOff = Boolean(st.payGramDisabledTg);
   const coinsOff = Boolean(st.payCoinsDisabledTg);
+  const calcPlan = (tierKey) => {
+    const tc = subCfg[tierKey] || {};
+    const monthly = Math.max(0, Number(tc.monthlyRubPrice ?? (tierKey === 'PLUS' ? 129 : 249)));
+    const dPct = months === 3 ? Math.max(0, Math.min(99, Number(tc.discount3mPercent ?? 0))) : (months === 6 ? Math.max(0, Math.min(99, Number(tc.discount6mPercent ?? 0))) : 0);
+    const baseRub = monthly * months;
+    const rub = baseRub > 0 ? Math.max(0.01, baseRub * (100 - dPct) / 100) : 0;
+    const stars = rub > 0 ? Math.max(1, Math.ceil(rub / 1.3)) : 0;
+    const gram = rub > 0 ? Math.max(0.0001, rub / rateGram) : 0;
+    const coins = rub > 0 ? Math.max(1, Math.round(rub * cpr)) : 0;
+    const tokLbl = tc.unlimitedTokens ? 'Безлимит токенов' : `${Number(tc.tokenLimit ?? 0).toLocaleString('ru-RU')} ток./мес`;
+    const phoLbl = tc.unlimitedPhotos ? 'Безлимит фото' : `${Number(tc.dailyPhotoLimit ?? 0)} фото/день`;
+    return { tc, dPct, rub, stars, gram, coins, tokLbl, phoLbl, itemKind: `${tierKey}_${months}M` };
+  };
+  const renderCard = (tierKey, title, accent, descLine) => {
+    const p = calcPlan(tierKey);
+    const configured = p.rub > 0;
+    return `<div class="gcard col" style="gap:9px;border-color:${accent}">
+      <div class="between">
+        <div class="row" style="gap:6px">${ic('star',15,tierKey==='ULTRA'?'#FACC15':'#38BDF8')}<b>${title}</b>${p.dPct>0?`<span class="badge b-gold">-${p.dPct}%</span>`:''}</div>
+        <span class="badge">${configured?`${Math.round(p.rub)} ₽`:'Не настроен'}</span>
+      </div>
+      <div class="muted" style="font-size:12px;line-height:1.4">${descLine}<br/>• ${p.tokLbl} • ${p.phoLbl}</div>
+      ${configured ? `<div class="col" style="gap:6px">
+        <div class="row">
+          <button class="btn ${starsOff?'is-unavail':'btn-gold'} btn-sm" style="flex:1" ${starsOff?'disabled':`onclick="closeModal(true);buyViaStars('${p.itemKind}',0,0)"`}><span>${p.stars}</span>${ic('star',13,starsOff?'#94A3B8':'#110D00')}</button>
+          <button class="btn ${gramOff?'is-unavail':'btn-cyan'} btn-sm" style="flex:1" ${gramOff?'disabled':`onclick="openGramPaymentModal('PREMIUM',${days},0,0,0,'${tierKey}',${months})"`}>${fmtGramNum(p.gram)} GRAM</button>
+        </div>
+        <button class="btn ${coinsOff?'is-unavail':'btn-ghost'} btn-sm" ${coinsOff?'disabled':`onclick="buyPremCoins(${days},'${tierKey}',${months})"`}><span>За монеты • ${p.coins}</span>${ic('coin',13,'#FFD54F')}</button>
+      </div>` : `<div class="muted" style="font-size:11.5px">Цена не задана администратором</div>`}
+    </div>`;
+  };
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
-    <div class="modal-hdr"><div class="row" style="gap:7px"><b class="row" style="gap:6px">${ic('star',16,'#FFD54F')}<span>Подписка GDZai Plus & Ultra</span></b>${disc>0?`<span class="badge b-gold">-${disc}%</span>`:''}<button type="button" class="icon-circle" style="width:26px;height:26px;font-size:12.5px;font-weight:900;background:rgba(148,163,184,.24);border-color:rgba(148,163,184,.45);color:#E2E8F0;flex-shrink:0" title="Что даёт подписка" onclick="openPremiumHelpModal()">?</button></div><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
-    <div class="modal-body col" style="gap:12px">
-      <div class="gcard col" style="border-color:rgba(255,193,7,.45);gap:8px">
-        <div class="between"><b>Статус подписки</b><span class="badge ${u.isPremium?'b-prem':''}">${u.isPremium?`${ic('star',11,'#FFD54F')}<span>${esc(u.subscriptionTier||'PLUS')}</span>`:'Базовый'}</span></div>
-        <div class="muted">• Повышенные лимиты токенов ИИ и фото в сутки<br/>• Доступ к продвинутым моделям ИИ и расширенным разборам<br/>• Ежедневный бонус +3 монеты и приоритет в поддержке</div>
+    <div class="modal-hdr"><div class="row" style="gap:7px"><b class="row" style="gap:6px">${ic('star',16,'#FFD54F')}<span>Подписки GDZai</span></b><button type="button" class="icon-circle" style="width:26px;height:26px;font-size:12.5px;font-weight:900;background:rgba(148,163,184,.24);border-color:rgba(148,163,184,.45);color:#E2E8F0;flex-shrink:0" title="Что даёт подписка" onclick="openPremiumHelpModal()">?</button></div><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
+    <div class="modal-body col" style="gap:11px">
+      <div class="gcard col" style="border-color:rgba(255,193,7,.45);gap:6px">
+        <div class="between"><b>Текущий тариф</b><span class="badge ${u.isPremium?'b-prem':''}">${u.isPremium?`${ic('star',11,'#FFD54F')}<span>${esc(u.subscriptionTier||'PLUS')}</span>`:'Базовый (NONE)'}</span></div>
+        <div class="muted" style="font-size:12px">Баланс: <b>${u.coins||0}</b> монет • +3 монеты в день и приоритет в жалобах</div>
       </div>
-      <div class="gcard col" style="gap:8px;border-color:${starsOff?'var(--border)':'rgba(34,211,238,.45)'}">
-        <div class="between"><b class="row" style="gap:6px">${ic('star',15,'#FFD54F')}<span>Оплата Telegram Stars</span></b>${starsOff?`<span class="badge b-admin">${ic('ban',11,'#FCA5A5')}<span>Временно недоступно</span></span>`:''}</div>
-        <div class="row">
-          <button class="btn ${starsOff?'is-unavail':'btn-gold'}" style="flex:1" ${starsOff?'disabled':`onclick="closeModal(true);buyViaStars('PREMIUM_10')"`}><span>10 дней • ${s10}</span>${ic('star',14,starsOff?'#94A3B8':'#110D00')}</button>
-          <button class="btn ${starsOff?'is-unavail':'btn-gold'}" style="flex:1" ${starsOff?'disabled':`onclick="closeModal(true);buyViaStars('PREMIUM_30')"`}><span>30 дней • ${s30}</span>${ic('star',14,starsOff?'#94A3B8':'#110D00')}</button>
-        </div>
+      <div class="seg-box">
+        <div class="seg-thumb" style="width:calc(33.333% - 3px);transform:translateX(${months===1?0:(months===3?100:200)}%)"></div>
+        ${[[1,'1 мес.'],[3,'3 мес.'],[6,'6 мес.']].map(([m,lbl])=>`<button class="seg-btn ${months===m?'active':''}" onclick="openShopPremiumWindow(${m})">${lbl}</button>`).join('')}
       </div>
-      <div class="gcard col" style="gap:8px;border-color:${gramOff?'var(--border)':'rgba(56,189,248,.45)'}">
-        <div class="between"><b class="row" style="gap:6px">${ic('gem',15,'#38BDF8')}<span>Оплата через GRAM (TON)</span></b>${gramOff?`<span class="badge b-admin">${ic('ban',11,'#FCA5A5')}<span>Временно недоступно</span></span>`:''}</div>
-        <div class="row">
-          <button class="btn ${gramOff?'is-unavail':'btn-cyan'}" style="flex:1" ${gramOff?'disabled':`onclick="openGramPaymentModal('PREMIUM',10,0,0,0)"`}>10д • ${fmtGramNum(g10)} GRAM</button>
-          <button class="btn ${gramOff?'is-unavail':'btn-cyan'}" style="flex:1" ${gramOff?'disabled':`onclick="openGramPaymentModal('PREMIUM',30,0,0,0)"`}>30д • ${fmtGramNum(g30)} GRAM</button>
-        </div>
-      </div>
-      <div class="gcard col" style="gap:8px">
-        <div class="between"><b class="row" style="gap:6px">${ic('coin',15,'#FFD54F')}<span>Активация за монеты (${u.coins})</span></b>${coinsOff?`<span class="badge b-admin">${ic('ban',11,'#FCA5A5')}<span>Временно недоступно</span></span>`:''}</div>
-        <div class="row">
-          <button class="btn ${coinsOff?'is-unavail':'btn-ghost'}" style="flex:1" ${coinsOff?'disabled':`onclick="buyPremCoins(10)"`}><span>10 дней • 100</span>${ic('coin',14,'#FFD54F')}</button>
-          <button class="btn ${coinsOff?'is-unavail':'btn-ghost'}" style="flex:1" ${coinsOff?'disabled':`onclick="buyPremCoins(30)"`}><span>30 дней • 190</span>${ic('coin',14,'#FFD54F')}</button>
-        </div>
-      </div>
+      ${renderCard('PLUS','GDZai Plus','rgba(56,189,248,.45)','Расширенные лимиты и модели уровня Plus')}
+      ${renderCard('ULTRA','GDZai Ultra','rgba(250,204,21,.55)','Максимум токенов ИИ, все модели и приоритет')}
     </div>
   </div>`);
 }
@@ -12813,6 +12980,7 @@ function openShopCoinsWindow(){
   </div>`);
 }
 function openShopBackgroundsWindow(){
+  if (!Boolean(S.user?.isAdmin) && Boolean(S.settings?.bgTabDisabled)) return toast('Раздел фонов временно отключён администратором', 'err');
   const u = S.user, storeBgs = S.shopBgs || [];
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
@@ -12829,6 +12997,7 @@ function openShopBackgroundsWindow(){
   </div>`);
 }
 function openShopSingleBgWindow(bgId){
+  if (!Boolean(S.user?.isAdmin) && Boolean(S.settings?.bgTabDisabled)) return toast('Раздел фонов временно отключён администратором', 'err');
   const u = S.user, st = S.settings || {};
   const b = (S.shopBgs||[]).find(x=>x.id===bgId);
   if (!b) return;
@@ -12934,11 +13103,11 @@ async function payWithTelegramWallet(o, paymentRequestId=0){
   }
 }
 
-async function openGramPaymentModal(orderKind='PREMIUM', planDays=30, coinsAmount=0, targetBgId=0, paymentRequestId=0){
+async function openGramPaymentModal(orderKind='PREMIUM', planDays=30, coinsAmount=0, targetBgId=0, paymentRequestId=0, planTier='', months=0){
   try{
     const res = await api('/api/crypto/orders/create', {
       method:'POST',
-      body: JSON.stringify({ orderKind, planDays, coinsAmount, targetBgId, paymentRequestId }),
+      body: JSON.stringify({ orderKind, planDays, coinsAmount, targetBgId, paymentRequestId, planTier, months }),
     });
     const ord = res.order;
     const isInsideTelegram = Boolean(tgApp && (tgApp.initData || (tgApp.platform && tgApp.platform !== 'unknown')));
@@ -13219,11 +13388,12 @@ function _getAiQuotaInfo(){
   const unlim = !!tc.unlimitedTokens || !!u.isAdmin;
   const totalLimit = baseLimit + bonus;
   const left = unlim ? Infinity : Math.max(0, totalLimit - used);
-  return { tier, tc, used, bonus, baseLimit, totalLimit, left, unlim, tokensPerCoin: Number(tc.tokensPerCoin || 5000) };
+  return { tier, tc, used, bonus, baseLimit, totalLimit, left, unlim, tokensPerCoin: Number(tc.tokensPerCoin ?? 500) };
 }
 function openAiTokenExchangeModal(){
   const u = S.user || {}, q = _getAiQuotaInfo();
-  const tpc = Math.max(100, q.tokensPerCoin || 5000);
+  const tpc = Math.max(0, Number(q.tokensPerCoin ?? 0));
+  const exchangeOff = tpc <= 0;
   openModal(`<div class="modal-dialog">
     <div class="modal-hdr"><b class="row" style="gap:6px">${ic('bolt',15,'#22D3EE')}<span>Лимит и обмен токенов ИИ</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col" style="gap:10px">
@@ -13231,14 +13401,14 @@ function openAiTokenExchangeModal(){
         <div class="between"><span class="muted">Тариф:</span><b>${esc(q.tier)}</b></div>
         <div class="between"><span class="muted">Потрачено в этом месяце:</span><b>${q.used.toLocaleString('ru-RU')}</b></div>
         <div class="between"><span class="muted">Доступно сейчас:</span><b style="color:var(--cyan)">${q.unlim ? 'Безлимит' : q.left.toLocaleString('ru-RU') + ' ток.'}</b></div>
-        <div class="between"><span class="muted">Курс обмена:</span><b>1 монета = ${tpc.toLocaleString('ru-RU')} токенов</b></div>
+        <div class="between"><span class="muted">Курс обмена:</span><b>${exchangeOff ? 'Отключён для вашего тарифа' : `1 монета = ${tpc.toLocaleString('ru-RU')} токенов`}</b></div>
       </div>
-      <div class="gcard col" style="gap:8px">
+      ${exchangeOff ? '' : `<div class="gcard col" style="gap:8px">
         <div class="between"><span class="muted">Ваш баланс монет:</span><b class="row" style="gap:4px">${u.coins||0} ${ic('coin',13,'#FBBF24')}</b></div>
         <div class="wrap">${[1,3,5,10].map(c=>`<button class="chip" onclick="document.getElementById('exCoinsInp').value='${c}'">${c} ${ic('coin',11,'#FBBF24')}</button>`).join('')}</div>
         <input id="exCoinsInp" type="number" min="1" class="inp" value="1" placeholder="Сколько монет обменять"/>
         <button class="btn btn-cyan" id="exTokensBtn">Обменять монеты на токены</button>
-      </div>
+      </div>`}
     </div>
   </div>`, false);
   const btn = document.getElementById('exTokensBtn');
@@ -13263,10 +13433,12 @@ function openAiModelSelectModal(){
       ${models.length ? models.map(m=>{
         const locked = !(S.user?.isAdmin) && _aiTierRank(m.minTier) > uRank;
         const active = S.aiCurrent.modelId === m.id;
-        return `<div class="gcard pressable between" style="cursor:${locked?'not-allowed':'pointer'};opacity:${locked?.6:1};border-color:${active?'var(--cyan)':'var(--border)'}" onclick="${locked?`toast('Нужен тариф ${esc(m.minTier)}')`:`S.aiCurrent.modelId='${esc(m.id)}';closeModal(true);render()`}">
+        const mt = String(m.minTier||'ALL').toUpperCase();
+        const mtLbl = (mt==='ALL'||mt==='NONE') ? 'Все' : mt;
+        return `<div class="gcard pressable between" style="cursor:${locked?'not-allowed':'pointer'};opacity:${locked?.6:1};border-color:${active?'var(--cyan)':'var(--border)'}" onclick="${locked?`toast('Нужен тариф ${esc(mtLbl)}')`:`S.aiCurrent.modelId='${esc(m.id)}';closeModal(true);render()`}">
           <div class="col" style="gap:2px;flex:1">
             <b>${esc(m.customName || m.id)}</b>
-            <div class="muted" style="font-size:11px">Тариф: ${esc(m.minTier||'NONE')}${m.supportsMedia===false?' • без фото':''}</div>
+            <div class="muted" style="font-size:11px">Тариф: ${esc(mtLbl)}${m.supportsMedia===false?' • без фото':''}</div>
           </div>
           ${locked?ic('lock',15,'#FBBF24'):(active?ic('check',16,'#22D3EE'):'')}
         </div>`;
@@ -13380,7 +13552,7 @@ function renderAiScreen(container){
       if (S.aiCurrent.id !== lockedChatId) return;
       S.aiCurrent.streamText = bufText;
       const sb = document.getElementById('aiStreamBubble');
-      if (sb) { sb.innerHTML = formatInlineMarkdownAndMath(bufText.replace(/```support_ticket[\s\S]*?(```|$)/gi, '').trim()); const lst=document.getElementById('aiMsgList'); if(lst) lst.scrollTop=lst.scrollHeight; }
+      if (sb) { sb.innerHTML = formatInlineMarkdownAndMath(stripPythonBlocksForCopy(bufText) || 'Печатает...'); const lst=document.getElementById('aiMsgList'); if(lst) lst.scrollTop=lst.scrollHeight; }
     }, done => {
       targetChat.streaming = false;
       if (done && done.user) S.user = done.user;
@@ -13461,7 +13633,7 @@ async function retryAiMsg(idx){
     if (S.aiCurrent.id !== lockedChatId) return;
     S.aiCurrent.streamText = bufText;
     const sb = document.getElementById('aiStreamBubble');
-    if (sb) { sb.innerHTML = formatInlineMarkdownAndMath(bufText.replace(/```support_ticket[\s\S]*?(```|$)/gi, '').trim()); const lst=document.getElementById('aiMsgList'); if(lst) lst.scrollTop=lst.scrollHeight; }
+    if (sb) { sb.innerHTML = formatInlineMarkdownAndMath(stripPythonBlocksForCopy(bufText) || 'Печатает...'); const lst=document.getElementById('aiMsgList'); if(lst) lst.scrollTop=lst.scrollHeight; }
   }, done => {
     targetChat.streaming = false;
     if (done && done.user) S.user = done.user;
@@ -14387,7 +14559,7 @@ function renderSettingsScreen(container){
 
     ${stab==='bgs' && canShowBgs ? `
       <div class="col">
-        ${u.activeBgId?`<button class="btn btn-ghost btn-sm" onclick="openCropEditorModal()">${ic('crop',14,'#22D3EE')}<span>Настроить кадрирование активного фона</span></button>`:''}
+        ${u.activeBgId&&canShowBgs?`<button class="btn btn-ghost btn-sm" onclick="openCropEditorModal()">${ic('crop',14,'#22D3EE')}<span>Настроить кадрирование активного фона</span></button>`:''}
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
           <div class="gcard col" style="text-align:center;cursor:pointer;border-color:${u.activeBgId===0?'var(--cyan)':'var(--border)'}" onclick="equipBg(0)">
             <div style="height:82px;border-radius:12px;background:var(--navy);display:flex;align-items:center;justify-content:center">Без фона</div>
@@ -14558,8 +14730,8 @@ async function claimDailyCoins(btn){
     render();
   }catch(e){ toast(e.message,'err'); }
 }
-async function buyPremCoins(days){
-  try{ await api('/api/shop/buy-premium-coins', { method:'POST', body:JSON.stringify({ days }) }); toast('Premium активирован!','gold'); closeModal(true); await bootstrapApp(); }catch(e){ toast(e.message,'err'); }
+async function buyPremCoins(days, tier='', months=0){
+  try{ await api('/api/shop/buy-premium-coins', { method:'POST', body:JSON.stringify({ days, tier, months }) }); toast(`${tier==='PLUS'?'Plus':'Ultra'} активирован!`,'gold'); closeModal(true); await bootstrapApp(); }catch(e){ toast(e.message,'err'); }
 }
 async function equipBg(bgId){
   try{ await api('/api/shop/equip-bg', { method:'POST', body:JSON.stringify({ bgId }) }); S.user.activeBgId = bgId; toast('Фон обновлён'); render(); }catch(e){ toast(e.message,'err'); }
@@ -14665,6 +14837,7 @@ function openAvatarAndStreakModal(){
 
 function openCropEditorModal(){
   const u = S.user;
+  if (!Boolean(u?.isAdmin) && Boolean(S.settings?.bgTabDisabled)) return toast('Раздел фонов временно отключён администратором', 'err');
   if (!u.activeBgId) return toast('Сначала наденьте любой фон во вкладке «Фоны»');
   const bgUrl = blobUrl(`/api/shop/bg/${u.activeBgId}`);
   const crops = JSON.parse(JSON.stringify(u.bgCrops || {}));
@@ -15019,7 +15192,7 @@ async function openUserAuditModal(uid){
         <div>Wi-Fi: <b>${esc(ux.lastWifiSsid||'—')}</b></div>
       </div>
       <div class="wrap">
-        ${(me.isAdmin||p.grantPremium)?`<button class="btn btn-gold btn-sm" onclick="admAct(${ux.id},'grant_prem',{days:30})">+30д Plus</button><button class="btn btn-ghost btn-sm" onclick="admAct(${ux.id},'revoke_prem',{})">Снять подписку</button>`:''}
+        ${(me.isAdmin||p.grantPremium)?`<button class="btn btn-cyan btn-sm" onclick="admAct(${ux.id},'grant_prem',{days:30,tier:'PLUS'})">+30д Plus</button><button class="btn btn-gold btn-sm" onclick="admAct(${ux.id},'grant_prem',{days:30,tier:'ULTRA'})">+30д Ultra</button><button class="btn btn-ghost btn-sm" onclick="admAct(${ux.id},'revoke_prem',{})">Снять подписку</button>`:''}
         ${(me.isAdmin||p.grantModerator)?`<button class="btn btn-cyan btn-sm" onclick="admAct(${ux.id},'${ux.isModerator?'revoke_mod':'grant_mod'}',{})">${ux.isModerator?'Снять Мод':'Дать Мод'}</button>`:''}
         ${me.isAdmin&&ux.isModerator?`<button class="btn btn-ghost btn-sm" onclick="openCustomPermsModal(${ux.id})">${ic('sliders',13)}<span>Кастом. права</span></button>`:''}
         ${(me.isAdmin||p.manageCoins)?`<button class="btn btn-ghost btn-sm" onclick="openAdmCoinsModal(${ux.id})">${ic('coin',13,'#FBBF24')}<span>Монеты</span></button>`:''}
@@ -15590,7 +15763,7 @@ async function renderAdminSpecialSection(container){
             <div class="row">
               <label class="row" style="flex:1;cursor:pointer"><span>Вкл</span>${renderToggleHtml(`id="amEn_${idx}"`, m.enabled!==false)}</label>
               <label class="row" style="flex:1;cursor:pointer"><span>Скрыть</span>${renderToggleHtml(`id="amHid_${idx}"`, !!m.hidden)}</label>
-              <select id="amTier_${idx}" class="sel" style="flex:1"><option value="NONE" ${m.minTier==='NONE'?'selected':''}>NONE</option><option value="PLUS" ${m.minTier==='PLUS'?'selected':''}>PLUS</option><option value="ULTRA" ${m.minTier==='ULTRA'?'selected':''}>ULTRA</option></select>
+              <select id="amTier_${idx}" class="sel" style="flex:1"><option value="ALL" ${(m.minTier==='ALL'||m.minTier==='NONE'||!m.minTier)?'selected':''}>Все (NONE)</option><option value="PLUS" ${m.minTier==='PLUS'?'selected':''}>PLUS</option><option value="ULTRA" ${m.minTier==='ULTRA'?'selected':''}>ULTRA</option></select>
             </div>
           </div>`).join('')}
           <button class="btn btn-cyan btn-sm" onclick="saveAdmAiModels()">Сохранить модели ИИ</button>
@@ -15603,12 +15776,18 @@ async function renderAdminSpecialSection(container){
             const c = subCfg[t] || {};
             return `<div class="gcard col" style="gap:6px;padding:10px">
               <b>Тариф ${t}</b>
-              <div class="row"><input id="scTok_${t}" type="number" class="inp" title="Токены/мес" placeholder="Токены/мес" value="${c.tokenLimit||0}"/><input id="scCpc_${t}" type="number" class="inp" title="Токенов за 1 монету" placeholder="Ток./монета" value="${c.tokensPerCoin||5000}"/></div>
-              <div class="row"><input id="scPho_${t}" type="number" class="inp" title="Фото/день" placeholder="Фото/день" value="${c.dailyPhotoLimit||5}"/><input id="scRub_${t}" type="number" class="inp" title="Цена ₽/мес" placeholder="Цена ₽" value="${c.monthlyRubPrice||0}"/></div>
+              <div class="row"><input id="scTok_${t}" type="number" min="0" class="inp" title="Токены/мес (0 = откл)" placeholder="Токены/мес" value="${c.tokenLimit??0}"/><input id="scCpc_${t}" type="number" min="0" class="inp" title="Токенов за 1 монету (0 = откл)" placeholder="Ток./монета" value="${c.tokensPerCoin??0}"/></div>
+              <div class="row"><input id="scPho_${t}" type="number" min="0" class="inp" title="Фото/день (0 = откл)" placeholder="Фото/день" value="${c.dailyPhotoLimit??0}"/><input id="scRub_${t}" type="number" min="0" class="inp" title="Цена ₽/мес" placeholder="Цена ₽" value="${c.monthlyRubPrice??0}"/></div>
+              ${t!=='NONE'?`<div class="row"><input id="scD3_${t}" type="number" min="0" max="99" class="inp" title="Скидка за 3 мес (%)" placeholder="Скидка 3м %" value="${c.discount3mPercent??0}"/><input id="scD6_${t}" type="number" min="0" max="99" class="inp" title="Скидка за 6 мес (%)" placeholder="Скидка 6м %" value="${c.discount6mPercent??0}"/></div>`:''}
               <div class="row">
                 <label class="row" style="flex:1;cursor:pointer"><span>Безлим. ток.</span>${renderToggleHtml(`id="scUnl_${t}"`, !!c.unlimitedTokens)}</label>
-                <label class="row" style="flex:1;cursor:pointer"><span>Откл. ИИ</span>${renderToggleHtml(`id="scDis_${t}"`, !!c.aiDisabledForTier)}</label>
+                <label class="row" style="flex:1;cursor:pointer"><span>Безлим. фото</span>${renderToggleHtml(`id="scUnp_${t}"`, !!c.unlimitedPhotos)}</label>
               </div>
+              <div class="row">
+                <label class="row" style="flex:1;cursor:pointer"><span>Откл. ИИ</span>${renderToggleHtml(`id="scDis_${t}"`, !!c.aiDisabledForTier)}</label>
+                <label class="row" style="flex:1;cursor:pointer"><span>Развёрн. ИИ</span>${renderToggleHtml(`id="scDet_${t}"`, c.allowDetailedMode!==false)}</label>
+              </div>
+              <label class="row" style="cursor:pointer"><span>Краткий ИИ</span>${renderToggleHtml(`id="scBrf_${t}"`, c.allowBriefMode!==false)}</label>
             </div>`;
           }).join('')}
           <button class="btn btn-gold btn-sm" onclick="saveAdmSubConfig()">Сохранить тарифы и токены</button>
@@ -15681,14 +15860,28 @@ function saveAdmAiModels(){
 }
 function saveAdmSubConfig(){
   const cfg = JSON.parse(JSON.stringify(S.settings?.subscriptionConfig || {}));
+  const numOr = (id, defVal) => {
+    const raw = document.getElementById(id)?.value;
+    if (raw === '' || raw == null) return defVal;
+    const n = Number(raw);
+    return Number.isFinite(n) ? Math.max(0, n) : defVal;
+  };
   ['NONE','PLUS','ULTRA'].forEach(t=>{
-    cfg[t] = cfg[t] || {};
-    cfg[t].tokenLimit = Number(document.getElementById('scTok_'+t)?.value || 0);
-    cfg[t].tokensPerCoin = Math.max(100, Number(document.getElementById('scCpc_'+t)?.value || 5000));
-    cfg[t].dailyPhotoLimit = Number(document.getElementById('scPho_'+t)?.value || 5);
-    cfg[t].monthlyRubPrice = Number(document.getElementById('scRub_'+t)?.value || 0);
+    const prev = cfg[t] || {};
+    cfg[t] = prev;
+    cfg[t].tokenLimit = Math.round(numOr('scTok_'+t, Number(prev.tokenLimit ?? 0)));
+    cfg[t].tokensPerCoin = Math.round(numOr('scCpc_'+t, Number(prev.tokensPerCoin ?? 0)));
+    cfg[t].dailyPhotoLimit = Math.round(numOr('scPho_'+t, Number(prev.dailyPhotoLimit ?? 0)));
+    cfg[t].monthlyRubPrice = numOr('scRub_'+t, Number(prev.monthlyRubPrice ?? 0));
+    if (t !== 'NONE') {
+      cfg[t].discount3mPercent = Math.min(99, Math.round(numOr('scD3_'+t, Number(prev.discount3mPercent ?? 0))));
+      cfg[t].discount6mPercent = Math.min(99, Math.round(numOr('scD6_'+t, Number(prev.discount6mPercent ?? 0))));
+    }
     cfg[t].unlimitedTokens = !!document.getElementById('scUnl_'+t)?.checked;
+    cfg[t].unlimitedPhotos = !!document.getElementById('scUnp_'+t)?.checked;
     cfg[t].aiDisabledForTier = !!document.getElementById('scDis_'+t)?.checked;
+    cfg[t].allowDetailedMode = !!document.getElementById('scDet_'+t)?.checked;
+    cfg[t].allowBriefMode = !!document.getElementById('scBrf_'+t)?.checked;
   });
   updSys({ subscriptionConfig: cfg }, true);
 }
