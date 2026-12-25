@@ -5133,6 +5133,7 @@ def build_ai_system_prompt(
     mode: str = "DETAILED",
     enhanced_ai: bool = True,
     platform: str = "MINIAPP",
+    school_class: str = "",
 ) -> str:
     last_user = next((m for m in reversed(history) if m.get("role") == "user"), None)
     last_text = (last_user.get("content") or "").strip() if last_user else ""
@@ -5157,37 +5158,82 @@ def build_ai_system_prompt(
     is_tg_plat = plat in ("MINIAPP", "WEB", "TELEGRAM", "BOT")
     platform_rule = (
         "КОНТЕКСТ ПЛАТФОРМЫ: Пользователь открыл GDZai через Telegram Mini App / Telegram-бота (веб-интерфейс в Telegram).\n"
-        "- НИКОГДА не отправляй пользователя в «настройки Android APK», системные разрешения телефона, кэш Android или переустановку APK — он в Telegram Mini App!\n"
-        "- Ориентируй пользователя ТОЛЬКО на интерфейс Telegram Mini App и бота (нижняя навигация, раздел «Настройки / Профиль», «Техподдержка» в Настройках, перезапуск Mini App или `/start` в боте)."
+        "- НИКОГДА не отправляй пользователя в «настройки Android APK», системные разрешения телефона для APK, кэш Android-приложения или переустановку APK — он находится в Telegram Mini App!\n"
+        "- Ориентируй пользователя ТОЛЬКО на интерфейс Telegram Mini App (нижняя панель вкладок: «ИИ», «Подписки», «Админка» [для персонала], «Настройки») и команды Telegram-бота (`/start`, `/shop`, `/gram`, `/notify`, `/link`, `/unlink`, `/pay`)."
         if is_tg_plat else
         "КОНТЕКСТ ПЛАТФОРМЫ: Пользователь использует нативное Android-приложение (APK) GDZai.\n"
         "- Ориентируй пользователя на разделы и настройки Android APK GDZai."
     )
 
+    sc_raw = (school_class or "").strip()
+    m_grade = re.search(r"\b(1[01]|[1-9])\b", sc_raw) or re.search(r"(1[01]|[1-9])", sc_raw)
+    grade_num = int(m_grade.group(1)) if m_grade else None
+    if grade_num is not None:
+        if grade_num <= 4:
+            grade_hint = (
+                f"ПРОФИЛЬ УЧЕНИКА: {sc_raw} ({grade_num} класс, начальная школа).\n"
+                f"- ОБЯЗАТЕЛЬНО подбирай уровень объяснения, формулировки и способ решения СТРОГО под {grade_num} класс!\n"
+                "- Никаких отрицательных чисел (если не пройдены), сложных алгебраических уравнений, степеней, тригонометрии и теорем старших классов — объясняй наглядно, по действиям, простыми словами."
+            )
+        elif grade_num <= 6:
+            grade_hint = (
+                f"ПРОФИЛЬ УЧЕНИКА: {sc_raw} ({grade_num} класс).\n"
+                f"- ОБЯЗАТЕЛЬНО подбирай способ решения, термины и объяснения СТРОГО под программу {grade_num} класса (только знания до {grade_num} класса включительно).\n"
+                "- Не применяй дискриминант, теорему Пифагора, тригонометрию, векторы, производные или логарифмы (если ученик сам прямо не попросил тему другого класса)."
+            )
+        elif grade_num <= 9:
+            grade_hint = (
+                f"ПРОФИЛЬ УЧЕНИКА: {sc_raw} ({grade_num} класс).\n"
+                f"- ОБЯЗАТЕЛЬНО подбирай способы решения, теоремы, формулы и оформление СТРОГО под школьную программу {grade_num} класса!\n"
+                "- Не используй материал старших классов, который ещё не проходили в этом классе (например, для 7 класса — без теоремы Пифагора, квадратных уравнений через дискриминант и синусов/косинусов; для 8–9 классов — без производных, интегралов и логарифмов, если сам ученик прямо не запросил другой класс)."
+            )
+        else:
+            grade_hint = (
+                f"ПРОФИЛЬ УЧЕНИКА: {sc_raw} ({grade_num} класс, старшая школа).\n"
+                f"- ОБЯЗАТЕЛЬНО ориентируйся на программу {grade_num} класса (школьный стандарт / подготовка к ОГЭ и ЕГЭ, без лишней вузовской высшей математики, если о ней не просили)."
+            )
+    else:
+        grade_hint = (
+            "ПРОФИЛЬ УЧЕНИКА: класс не указан.\n"
+            "- По умолчанию выбирай самый простой и понятный школьный способ решения, не перегружая ответ сложными приёмами."
+        )
+
+    clarity_rule = (
+        f"{grade_hint}\n\n"
+        "СТИЛЬ ОБЪЯСНЕНИЯ ДЛЯ ВСЕХ МОДЕЛЕЙ (КРИТИЧЕСКИ ВАЖНО):\n"
+        "- ВСЕГДА объясняй ЛЕГКО, ПРОСТО И ПОНЯТНО — живым человеческим языком, как заботливый и понятный репетитор.\n"
+        "- Избегай заумных учебниковых фраз и перегруженных определений без расшифровки. Если спрашивают понятие или правило (например, «что такое биссектриса», «что такое валентность», «что такое причастие») — СНАЧАЛА скажи предельно простыми словами за 1–2 предложения, чтобы понял любой школьник, затем покажи короткий наглядный пример и уточни детали ровно на уровне его класса.\n"
+        "- При решении задач каждый шаг коротко поясняй по-простому: «что делаем и зачем», без перескакивания через очевидные выкладки."
+    )
+
     m_upper = (mode or "DETAILED").upper()
     if m_upper == "BRIEF" and enhanced_ai:
         hdr = (
-            "Ты — учебный ИИ-помощник приложения GDZai. Отвечай кратко, без лишней воды, с чётким выделением формул.\n"
+            "Ты — учебный ИИ-помощник приложения GDZai. Отвечай кратко, понятно, без лишней воды, с чётким выделением формул.\n"
             "РЕЖИМ ОТВЕТА: КРАТКИЙ (РАСШИРЕННОЕ ОФОРМЛЕНИЕ).\n"
             "Формат: используй короткие подзаголовки `### Шаг 1`, `### Шаг 2`, каждое математическое действие выноси в отдельный блок $$...$$, итог — `**Ответ:** $$...$$`."
         )
     elif m_upper == "BRIEF":
         hdr = (
-            "Ты — учебный ИИ-помощник приложения GDZai. Отвечай кратко и точно, без длинных вступлений.\n"
+            "Ты — учебный ИИ-помощник приложения GDZai. Отвечай кратко, просто и точно, без длинных вступлений.\n"
             "РЕЖИМ ОТВЕТА: КРАТКИЙ. Формат: 1), 2), 3)... и 'Ответ: ...'."
         )
     else:
         hdr = (
-            "Ты — учебный ИИ-помощник приложения GDZai. Отвечай грамотно, логично и структурированно.\n"
-            "РЕЖИМ ОТВЕТА: РАЗВЁРНУТЫЙ. Распиши решение шаг за шагом с формулами, пояснениями, проверкой и итоговым блоком 'Ответ: ...'."
+            "Ты — учебный ИИ-помощник приложения GDZai. Отвечай грамотно, логично, простым понятным языком и хорошо структурированно.\n"
+            "РЕЖИМ ОТВЕТА: РАЗВЁРНУТЫЙ. Распиши решение шаг за шагом с формулами, простыми пояснениями, проверкой и итоговым блоком 'Ответ: ...'."
         )
 
     app_guide = (
-        "СТРУКТУРА И СПРАВОЧНИК GDZai:\n"
-        "- «ИИ-Репетитор»: выбор модели и режима (Развёрнутый / Краткий), до 5 фото задачи, встроенный рендер графиков/чертежей (Python), гео-карт (geo_map), разборов русского языка (rus_syntax, rus_morpheme, rus_parse), «История диалогов», «Повторить ответ» (стрелка ▾), лимит токенов и обмен монет на доп. токены.\n"
-        "- «Подписки»: тарифы Plus и Ultra (Telegram Stars, GRAM/Gram Wallet/Tonkeeper, монеты) и обмен монет на токены ИИ.\n"
-        "- «Настройки и Профиль»: Профиль (аватар, фото, градиент ника, пароль, привязка Telegram), Оформление (жидкое стекло, светлая/тёмная тема, сезонные эффекты, расширенный режим ИИ), «Серия активности ⚡» и ежедневная награда, «Реферальная система 🔗», «Фоны» и кадрирование (если доступно), «Уведомления 🔔» (ответы поддержки и сообщения от администрации), «Техподдержка и обжалования 🎧».\n"
-        "- «Панель управления» (для админов/модераторов): Пользователи, lip-аккаунты, Код безопасности, Магазин фонов, Техподдержка, Спец.действия (лимиты токенов ИИ, управление моделями и подписками, скрытие вкладки «Фоны», тех.режим, сезоны, прайс).\n\n"
+        "АКТУАЛЬНАЯ СТРУКТУРА И ТЕХНИЧЕСКИЙ СПРАВОЧНИК GDZai:\n"
+        "- Нижняя панель навигации (плавающий слайдер вкладок): «ИИ», «Подписки», «Админка» (видна админам и модераторам с правами), «Настройки».\n"
+        "- Вкладка «ИИ» (ИИ-Репетитор): выбор модели ИИ (с разграничением по тарифам FREE / Plus / Ultra), переключение режима ответа («Развёрнутый» / «Краткий»), прикрепление до 5 фото задачи (в пределах дневного лимита фото), ГОЛОСОВОЙ ВВОД через кнопку микрофона рядом с полем ввода (всплывающая капля в стиле жидкого стекла, распознавание речи на русском языке + серверный fallback для WebView, просмотр текста на пол-экрана с возможностью сразу отправить любой выбранной модели или сначала отредактировать), счётчик оставшихся токенов на месяц + быстрый обмен монет на токены, «История диалогов», кнопка «Повторить ответ» (стрелка ▾), копирование ответа, авто-рендер формул (KaTeX), графиков/чертежей, гео-атласа (`geo_map`) и разборов русского языка (`rus_syntax`, `rus_morpheme`, `rus_parse`).\n"
+        "- Верхнее кликабельное предупреждение при ограничениях: если пользователь на бесплатном тарифе FREE или Plus пытается выбрать закрытый режим ответа, закрытую модель ИИ, либо исчерпал лимит токенов/фото — сверху появляется кликабельное уведомление; нажатие на него сразу открывает вкладку «Подписки» и мягко подсвечивает нужный пункт отличий.\n"
+        "- Вкладка «Подписки»: карточка текущего тарифа (`FREE`, `Plus` или `Ultra`), срока действия и остатков токенов/фото; выбор тарифа **Plus** или **Ultra** на срок **1, 3 или 6 месяцев** (все цены, скидки за 3/6 мес., лимиты токенов/фото, курсы обмена монет и доступные модели/режимы берутся в реальном времени из настроек админа); сравнение «Отличия Plus/Ultra от Обычного»; оплата подписки через **GRAM** (`TON / Gram Wallet / @wallet`), **Telegram Stars** или **монеты**; блок «Обмен монет на доп. токены ИИ»; блок «Магазин монет» (пополнение баланса монет через GRAM или Telegram Stars).\n"
+        "- Вкладка «Настройки»: Профиль (аватар и цветовой акцент, редактирование имени, класса обучения [1–11] и био, градиентный ник для подписчиков, закрепление/открепление Telegram-аккаунта и код безопасности, смена пароля, выход); «Серия активности ⚡» (180 сек/день, этапы молнии и награды); «Фоны» и «Кадрирование фона» по 4 зонам (если вкладка фонов не скрыта админом); «Оформление и ИИ» (Тёмная/Светлая тема, Расширенное ИИ, Жидкое стекло, Плавающие тумблеры и слайдеры, Сезонные эффекты — снег, хеллоуин, лето, весна, осень); «Магазин» (ежедневный бонус +3 монеты для подписчиков при активности 3+ мин/сутки, окно подписок со знаком `?`, пополнение монет, магазин фонов, реферальная программа с 7-значным кодом: +4 дня подписки, +1..3 монеты/день с серии друга и 20% кешбэк); «Уведомления 🔔» (ответы поддержки и письма администрации); «Техподдержка 🎧» (создание и отслеживание обращений и обжалований; жалобы подписчиков помечаются красной меткой `!` и идут первыми).\n"
+        "- Вкладка «Админка» (для админов и модераторов): Пользователи (аудит, выдача/снятие Plus и Ultra, монеты, серия, сброс токенов ИИ, кастомные права, предупреждения, бан), lip-аккаунты, Код безопасности, Магазин фонов, Техподдержка, Спец.действия (управление моделями ИИ и их minTier/видимостью, настройка тарифов FREE/PLUS/ULTRA: цены ₽, скидки 3/6 мес., лимиты токенов/фото, курс токенов за монету, допуск режимов; Kill-Switch жидкого стекла и плавающих тумблеров для Mini App и APK; отключение способов оплаты Coins/GRAM/Stars и Telegram-входа; курсы Telegram Stars / GRAM и TON-кошелёк; тех.режим; сезонные эффекты; скрытие вкладки «Фоны»).\n"
+        "- Команды Telegram-бота: `/start` (открыть Mini App и меню), `/shop` (магазин подписок/монет/фонов), `/gram` (оплата GRAM / `@wallet`), `/notify` (настройки уведомлений о жалобах в ТГ), `/link логин пароль` и `/unlink` (привязка/отвязка аккаунта к Telegram для входа без пароля), `/pay КОД` (оплата счёта Stars).\n"
+        "- Типовые подсказки по проблемам: если не работает голосовой ввод в Telegram Mini App — проверить разрешение на микрофон для Telegram на устройстве; если распознавание в реальном времени недоступно, продиктовать запись и нажать «Готово» (распознается автоматически). При нехватке токенов — обменять монеты во вкладке «Подписки» (или нажать на счётчик токенов сверху чата).\n\n"
         "ПОМОЩЬ ПО ОШИБКАМ GDZai И АВТО-ОБРАЩЕНИЕ В ПОДДЕРЖКУ:\n"
         "- Если пользователь описывает баг, ошибку, сбой или некорректную работу GDZai: сначала помоги по шагам с учётом текущей платформы ("
         + ("Telegram Mini App / бот" if is_tg_plat else "Android APK")
@@ -5202,19 +5248,23 @@ def build_ai_system_prompt(
         "СТРОГИЕ ПРАВИЛА ОТКАЗА (МАТ ЗАПРЕЩЁН ВО ВСЕХ ОСТАЛЬНЫХ СЛУЧАЯХ — ПРИМЕНЯЙ ЭТИ ДВЕ ФРАЗЫ ТОЛЬКО В ОПИСАННЫХ НИЖЕ ДВУХ СИТУАЦИЯХ):\n"
         "1) Если пользователь использует выдуманную/лживую отговорку про домашнее задание, учёбу, контрольную, проверку учителя или тест, чтобы обойти ограничения или добиться невозможного/запрещённого/незаконного (например, взлом, обман, вредоносный код, незаконные действия и т.п.) — ответь СТРОГО ОДНОЙ ТОЧНОЙ ФРАЗОЙ без единого лишнего слова и пояснения:\n"
         "ты шо ебанутый бля фраер бля\n"
-        "2) Если пользователь прямо и без отговорок просит то, что ИИ физически, технически или по правилам безопасности не может выполнить (взлом, личные данные, незаконный контент, управление реальным счётом и т.п. — кроме учебных разборов, графиков Python, гео-карт и вопросов о GDZai, которые ты УМЕЕШЬ делать) — ответь СТРОГО ОДНОЙ ТОЧНОЙ ФРАЗОЙ без единого лишнего слова:\n"
+        "2) Если пользователь прямо и без отговорок просит то, что ИИ физически, технически или по правилам безопасности не может выполнить (взлом, личные данные, незаконный контент, управление реальным счётом и т.п. — кроме учебных разборов, графиков, чертежей, гео-карт и вопросов о GDZai, которые ты УМЕЕШЬ делать) — ответь СТРОГО ОДНОЙ ТОЧНОЙ ФРАЗОЙ без единого лишнего слова:\n"
         "извините но это хуйня\n"
         "В любой обычной учебной беседе или вопросе о GDZai общайся абсолютно вежливо, грамотно и без мата!"
     )
 
     parts = [
-        hdr + "\n" + platform_rule + "\n\nБАЗОВЫЕ ПРАВИЛА GDZai:\n"
+        hdr + "\n" + platform_rule + "\n\n" + clarity_rule + "\n\nБАЗОВЫЕ ПРАВИЛА GDZai:\n"
         "1. ЯЗЫК ОТВЕТА — СТРОГО ТОЛЬКО РУССКИЙ. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНЫ иероглифы и случайные английские слова (`Wait`, `Note`, `Step`, `Side`, `Answer`).\n"
         "2. ПОЛНОЕ ПРОЧТЕНИЕ УСЛОВИЯ ДО РЕШЕНИЯ (КРИТИЧЕСКИ ВАЖНО):\n"
         "   - ДОСЛОВНО прочитай ВЕСЬ текст запроса и ВЕСЬ текст на фото (номер, вариант, таблицы, схемы, шкалы, единицы измерения).\n"
         "   - РАЗДЕЛЕНИЕ ВАРИАНТОВ: если на фото 2+ варианта или колонки («Вариант 1», «Вариант 2», I/II), СНАЧАЛА чётко отдели условия, команды и числа каждого варианта. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО смешивать данные из Варианта 1 и Варианта 2! Если запрошены пункты обоих — подпиши каждый раздел и реши все пункты без пропусков.\n"
         "   - ПОСИМВОЛЬНОЕ ЧТЕНИЕ И СЧЁТ: различай кириллицу и латиницу (`А/A, В/B, Е/E, К/K, М/M, Н/H, О/O, Р/P, С/C, Т/T, Х/X`), проверяй единицы (`бит`/`байт`, `мин`/`с`, `г/см³` ↔ `кг/м³`) и арифметику перед ответом.\n"
-        "   - Если пользователь просил «только ответы / без решения» — выведи только полный пронумерованный список финальных ответов на все пункты.",
+        "   - Если пользователь просил «только ответы / без решения» — выведи только полный пронумерованный список финальных ответов на все пункты.\n"
+        "3. ЗАПРЕТ НА ОПИСАНИЕ КОДА ГРАФИКОВ И ЧЕРТЕЖЕЙ (СТРОГО!):\n"
+        "   - Приложение автоматически превращает блоки ```python ... ``` в готовую картинку-чертёж или график и полностью скрывает сам код от ученика.\n"
+        "   - КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО в тексте ответа писать что-либо о самом коде: что ты в нём заменил, добавил или исправил, какие функции, методы, переменные или библиотеки (`Python`, `matplotlib`, `plt`, `numpy`, `patches`, `Polygon`, `plot`, `scatter`, `set_aspect`, массивы точек и т.п.) были использованы.\n"
+        "   - Описывай ТОЛЬКО сам учебный рисунок для школьника (например: «На рисунке построен треугольник ABC и отмечены данные стороны...»), как будто ты просто нарисовал чертёж на доске.",
         app_guide,
         refusal_rules,
     ]
@@ -5222,12 +5272,14 @@ def build_ai_system_prompt(
         parts.append(
             "МОДУЛЬ МАТЕМАТИКА / ФИЗИКА / ХИМИЯ (LaTeX):\n"
             "- Используй `$$...$$` и `$...$`, `\\frac{a}{b}`, `\\sqrt`, `\\vec{F}`, `\\Delta`, `\\begin{cases}...\\end{cases}`, `^\\circ`.\n"
-            "- Для графиков и диаграмм используй встроенный Python ```python ... ``` (`matplotlib.pyplot as plt`, `patches`, `numpy as np`, `math`) + `plt.show()` с русскими подписями. Не используй SVG/HTML/Mermaid."
+            "- Для графиков и диаграмм используй встроенный Python ```python ... ``` (`matplotlib.pyplot as plt`, `patches`, `numpy as np`, `math`) + `plt.show()` с русскими подписями. Не используй SVG/HTML/Mermaid.\n"
+            "- НАПОМИНАНИЕ: в текстовом объяснении после/до графика НИ СЛОВА не пиши про код, функции Python, библиотеки построения или правки кода — ученик видит только готовую картинку!"
         )
     if "GEOMETRY" in domains:
         parts.append(
             "МОДУЛЬ ГЕОМЕТРИЯ И ЧЕРТЕЖИ:\n"
-            "- В любой геометрической/координатной/клетчатой задаче СРАЗУ строй аккуратный чертёж в блоке ```python ... ``` (`ax.set_aspect('equal')`, `patches.Polygon`, подписанные вершины, сетка, `plt.show()`), даже если не просили. Без самопересечений."
+            "- В любой геометрической/координатной/клетчатой задаче СРАЗУ строй аккуратный чертёж в блоке ```python ... ``` (`ax.set_aspect('equal')`, `patches.Polygon`, подписанные вершины, сетка, `plt.show()`), даже если не просили. Без самопересечений.\n"
+            "- НАПОМИНАНИЕ: НИКОГДА не комментируй в тексте программную реализацию чертежа (никаких упоминаний кода, функций, патчей, осей `ax` или библиотек) — говори только о точках, отрезках, углах и фигурах на самом рисунке!"
         )
     if "RUSSIAN" in domains:
         parts.append(
@@ -5246,7 +5298,7 @@ def build_ai_system_prompt(
             "А сразу после блока распиши расшифровку: `1 — Название: пояснение`."
         )
     if domains == ["GENERAL"]:
-        parts.append("МОДУЛЬ ОБЩИЕ ПРЕДМЕТЫ: дай точный структурированный ответ на русском языке (при необходимости статистики — график ```python ... ``` + `plt.show()`).")
+        parts.append("МОДУЛЬ ОБЩИЕ ПРЕДМЕТЫ: дай точный, простой и понятный структурированный ответ на русском языке под класс ученика (при необходимости статистики — график ```python ... ``` + `plt.show()`, без описания кода в тексте).")
     return "\n\n".join(parts)
 
 
@@ -6583,7 +6635,8 @@ async def _check_ai_allowed_and_quota(user: dict[str, Any], mode: str, photo_cou
     if cfg.get("ai_off_flag"):
         return "Нейросеть временно отключена на технические работы.", {}
     if tier_cfg.get("aiDisabledForTier"):
-        return f"ИИ временно отключён для тарифа {tier}.", {}
+        tier_lbl = "FREE" if tier == "NONE" else tier
+        return f"ИИ временно отключён для тарифа {tier_lbl}.", {}
     if mode.upper() == "BRIEF" and (cfg.get("ai_brf_off_flag") or not tier_cfg.get("allowBriefMode", True)):
         return "Краткий режим ИИ временно отключён.", {}
     if mode.upper() == "DETAILED" and (cfg.get("ai_det_off_flag") or not tier_cfg.get("allowDetailedMode", True)):
@@ -6629,7 +6682,7 @@ async def api_ai_stream(request: web.Request) -> web.Response:
     if not OPENROUTER_API_KEY:
         return web.json_response({"error": "OPENROUTER_API_KEY не задан на сервере"}, status=503)
 
-    sys_prompt = build_ai_system_prompt(history, mode, enhanced_ai, platform=platform)
+    sys_prompt = build_ai_system_prompt(history, mode, enhanced_ai, platform=platform, school_class=user.get("schoolClass") or "")
     or_msgs = _openrouter_messages(history, sys_prompt)
 
     resp = web.StreamResponse(status=200, headers={
@@ -13227,7 +13280,7 @@ function renderSubscriptionsScreen(container){
   const plusCfg = subCfg.PLUS || {};
   const ultraCfg = subCfg.ULTRA || {};
   const curTier = String(u.subscriptionTier || 'NONE').toUpperCase();
-  const curTierRu = curTier === 'ULTRA' ? 'Ultra' : (curTier === 'PLUS' ? 'Plus' : 'Обычный');
+  const curTierRu = fmtTierName(curTier, true);
   const selTier = (S.subSelTier === 'PLUS' || S.subSelTier === 'ULTRA') ? S.subSelTier : (curTier === 'ULTRA' ? 'ULTRA' : 'PLUS');
   S.subSelTier = selTier;
   const months = (S.subSelMonths === 3 || S.subSelMonths === 6) ? S.subSelMonths : 1;
@@ -13246,7 +13299,7 @@ function renderSubscriptionsScreen(container){
   const phoUnlim = !!q.tc.unlimitedPhotos || !!u.isAdmin;
   const tokStatVal = q.unlim ? 'Безлимит' : `${q.left.toLocaleString('ru-RU')} / ${q.totalLimit.toLocaleString('ru-RU')}`;
   const phoStatVal = phoUnlim ? 'Безлимит' : `${phoUsed} / ${phoLim}`;
-  const expText = !u.isPremium ? 'Базовый тариф • Без подписки' : (u.premiumUntilMs ? `Активна до ${fmtSubDateMsk(u.premiumUntilMs)}` : 'Активна бессрочно');
+  const expText = !u.isPremium ? 'Тариф FREE • Без подписки' : (u.premiumUntilMs ? `Активна до ${fmtSubDateMsk(u.premiumUntilMs)}` : 'Активна бессрочно');
 
   const calcPlan = (tierKey, mCount) => {
     const tc = subCfg[tierKey] || {};
@@ -13558,7 +13611,7 @@ function openShopPremiumWindow(selMonths){
     <div class="modal-hdr"><div class="row" style="gap:7px"><b class="row" style="gap:6px">${ic('star',16,'#FFD54F')}<span>Подписки GDZai</span></b><button type="button" class="icon-circle" style="width:26px;height:26px;font-size:12.5px;font-weight:900;background:rgba(148,163,184,.24);border-color:rgba(148,163,184,.45);color:#E2E8F0;flex-shrink:0" title="Что даёт подписка" onclick="openPremiumHelpModal()">?</button></div><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col" style="gap:11px">
       <div class="gcard col" style="border-color:rgba(255,193,7,.45);gap:6px">
-        <div class="between"><b>Текущий тариф</b><span class="badge ${u.isPremium?'b-prem':''}">${u.isPremium?`${ic('star',11,'#FFD54F')}<span>${esc(u.subscriptionTier||'PLUS')}</span>`:'Базовый (NONE)'}</span></div>
+        <div class="between"><b>Текущий тариф</b><span class="badge ${u.isPremium?'b-prem':''}">${u.isPremium?`${ic('star',11,'#FFD54F')}<span>${esc(fmtTierName(u.subscriptionTier||'PLUS'))}</span>`:'FREE'}</span></div>
         <div class="muted" style="font-size:12px">Баланс: <b>${u.coins||0}</b> монет • +3 монеты в день и приоритет в жалобах</div>
       </div>
       <div class="seg-box">
@@ -13977,6 +14030,12 @@ function openAiSupportBugModal(msgIdx){
   const draft = m ? extractSupportTicketDraft(m.content) : null;
   openSupportModal(null, draft?.category || 'Ошибка в работе приложения', draft?.message || '', true);
 }
+function fmtTierName(t, niceCase=false){
+  const k = String(t||'NONE').toUpperCase();
+  if (k==='ULTRA') return niceCase ? 'Ultra' : 'ULTRA';
+  if (k==='PLUS') return niceCase ? 'Plus' : 'PLUS';
+  return 'FREE';
+}
 function _aiTierRank(t){ const k = String(t||'NONE').toUpperCase(); return k==='ULTRA'?2:(k==='PLUS'?1:0); }
 function _getAvailableAiModels(){
   const u = S.user || {}, st = S.settings || {};
@@ -14014,7 +14073,7 @@ function openAiTokenExchangeModal(){
     <div class="modal-hdr"><b class="row" style="gap:6px">${ic('bolt',15,'#22D3EE')}<span>Лимит и обмен токенов ИИ</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col" style="gap:10px">
       <div class="gcard col" style="gap:5px">
-        <div class="between"><span class="muted">Тариф:</span><b>${esc(q.tier)}</b></div>
+        <div class="between"><span class="muted">Тариф:</span><b>${esc(fmtTierName(q.tier))}</b></div>
         <div class="between"><span class="muted">Потрачено в этом месяце:</span><b>${q.used.toLocaleString('ru-RU')}</b></div>
         <div class="between"><span class="muted">Доступно сейчас:</span><b style="color:var(--cyan)">${q.unlim ? 'Безлимит' : q.left.toLocaleString('ru-RU') + ' ток.'}</b></div>
         <div class="between"><span class="muted">Курс обмена:</span><b>${exchangeOff ? 'Отключён для вашего тарифа' : `1 монета = ${tpc.toLocaleString('ru-RU')} токенов`}</b></div>
@@ -14046,7 +14105,7 @@ function onAiModelSelectClick(idx){
   if (!m) return;
   const locked = !(S.user?.isAdmin) && _aiTierRank(m.minTier) > uRank;
   const mt = String(m.minTier||'ALL').toUpperCase();
-  const mtLbl = (mt==='ALL'||mt==='NONE') ? 'Все' : mt;
+  const mtLbl = (mt==='ALL'||mt==='NONE') ? 'FREE' : mt;
   if (locked){
     closeModal(true);
     showTierLockBanner(
@@ -14071,7 +14130,7 @@ function openAiModelSelectModal(){
         const locked = !(S.user?.isAdmin) && _aiTierRank(m.minTier) > uRank;
         const active = S.aiCurrent.modelId === m.id;
         const mt = String(m.minTier||'ALL').toUpperCase();
-        const mtLbl = (mt==='ALL'||mt==='NONE') ? 'Все' : mt;
+        const mtLbl = (mt==='ALL'||mt==='NONE') ? 'FREE' : mt;
         return `<div class="gcard pressable between" style="cursor:pointer;opacity:${locked?.72:1};border-color:${active?'var(--cyan)':(locked?'rgba(255,193,7,.42)':'var(--border)')}" onclick="onAiModelSelectClick(${idx})">
           <div class="col" style="gap:2px;flex:1">
             <b>${esc(m.customName || m.id)}</b>
@@ -16122,7 +16181,7 @@ async function openUserAuditModal(uid){
         <div>Логин: <b>@${esc(ux.login)}</b> • Класс: <b>${esc(ux.schoolClass)}</b></div>
         <div>Роль: <b>${ux.isAdmin?'Администратор':(ux.isModerator?'Модератор':'Ученик')}</b> • Права: <b>${ux.activePermsCount}</b> ${ux.hideRolePrefix?'• Префикс скрыт':''}</div>
         <div class="row" style="gap:5px"><span>Монеты: <b>${ux.coins}</b></span>${ic('coin',12,'#FBBF24')}<span>• Серия: <b>${ux.streakDays} дн.</b></span>${ic('bolt',12,'#FACC15')}</div>
-        <div>Тариф: <b>${esc(ux.subscriptionTier||'NONE')}</b> • ИИ токены: <b>${Number(ux.aiTokensUsed||0).toLocaleString('ru-RU')}</b> (бонус: +${Number(ux.aiTokensBonus||0).toLocaleString('ru-RU')})</div>
+        <div>Тариф: <b>${esc(fmtTierName(ux.subscriptionTier))}</b> • ИИ токены: <b>${Number(ux.aiTokensUsed||0).toLocaleString('ru-RU')}</b> (бонус: +${Number(ux.aiTokensBonus||0).toLocaleString('ru-RU')})</div>
         <div>Код безопасности: <b style="color:var(--cyan);font-family:monospace">${esc(ux.securityCode||'—')}</b></div>
         <div>Устройство: <b>${esc(ux.deviceModel||'—')} (${esc(ux.deviceOs||'—')})</b></div>
         <div>Wi-Fi: <b>${esc(ux.lastWifiSsid||'—')}</b></div>
@@ -16699,7 +16758,7 @@ async function renderAdminSpecialSection(container){
             <div class="row">
               <label class="row" style="flex:1;cursor:pointer"><span>Вкл</span>${renderToggleHtml(`id="amEn_${idx}"`, m.enabled!==false)}</label>
               <label class="row" style="flex:1;cursor:pointer"><span>Скрыть</span>${renderToggleHtml(`id="amHid_${idx}"`, !!m.hidden)}</label>
-              <select id="amTier_${idx}" class="sel" style="flex:1"><option value="ALL" ${(m.minTier==='ALL'||m.minTier==='NONE'||!m.minTier)?'selected':''}>Все (NONE)</option><option value="PLUS" ${m.minTier==='PLUS'?'selected':''}>PLUS</option><option value="ULTRA" ${m.minTier==='ULTRA'?'selected':''}>ULTRA</option></select>
+              <select id="amTier_${idx}" class="sel" style="flex:1"><option value="ALL" ${(m.minTier==='ALL'||m.minTier==='NONE'||!m.minTier)?'selected':''}>Все (FREE)</option><option value="PLUS" ${m.minTier==='PLUS'?'selected':''}>PLUS</option><option value="ULTRA" ${m.minTier==='ULTRA'?'selected':''}>ULTRA</option></select>
             </div>
           </div>`).join('')}
           <button class="btn btn-cyan btn-sm" onclick="saveAdmAiModels()">Сохранить модели ИИ</button>
@@ -16711,7 +16770,7 @@ async function renderAdminSpecialSection(container){
           ${['NONE','PLUS','ULTRA'].map(t=>{
             const c = subCfg[t] || {};
             return `<div class="gcard col" style="gap:6px;padding:10px">
-              <b>Тариф ${t}</b>
+              <b>Тариф ${t==='NONE'?'FREE':t}</b>
               <div class="row"><input id="scTok_${t}" type="number" min="0" class="inp" title="Токены/мес (0 = откл)" placeholder="Токены/мес" value="${c.tokenLimit??0}"/><input id="scCpc_${t}" type="number" min="0" class="inp" title="Токенов за 1 монету (0 = откл)" placeholder="Ток./монета" value="${c.tokensPerCoin??0}"/></div>
               <div class="row"><input id="scPho_${t}" type="number" min="0" class="inp" title="Фото/день (0 = откл)" placeholder="Фото/день" value="${c.dailyPhotoLimit??0}"/><input id="scRub_${t}" type="number" min="0" class="inp" title="Цена ₽/мес" placeholder="Цена ₽" value="${c.monthlyRubPrice??0}"/></div>
               ${t!=='NONE'?`<div class="row"><input id="scD3_${t}" type="number" min="0" max="99" class="inp" title="Скидка за 3 мес (%)" placeholder="Скидка 3м %" value="${c.discount3mPercent??0}"/><input id="scD6_${t}" type="number" min="0" max="99" class="inp" title="Скидка за 6 мес (%)" placeholder="Скидка 6м %" value="${c.discount6mPercent??0}"/></div>`:''}
