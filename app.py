@@ -6817,6 +6817,81 @@ async def api_ai_exchange_tokens(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "addedTokens": added, "user": u_ser})
 
 
+async def api_ai_transcribe(request: web.Request) -> web.Response:
+    user = await get_current_miniapp_user(request)
+    if not user:
+        return web.json_response({"error": "Unauthorized"}, status=401)
+    if not OPENROUTER_API_KEY:
+        return web.json_response({"error": "Распознавание речи недоступно в этом браузере"}, status=503)
+    body = await request.json()
+    raw_b64 = str(body.get("audioBase64") or "").strip()
+    mime = str(body.get("mimeType") or "audio/webm").strip().lower()
+    if not raw_b64:
+        return web.json_response({"error": "Пустая аудиозапись"}, status=400)
+    if "," in raw_b64 and raw_b64.startswith("data:"):
+        raw_b64 = raw_b64.split(",", 1)[1].strip()
+    fmt = "wav"
+    if "mp4" in mime or "m4a" in mime:
+        fmt = "mp4"
+    elif "ogg" in mime or "opus" in mime:
+        fmt = "ogg"
+    elif "mp3" in mime or "mpeg" in mime:
+        fmt = "mp3"
+    elif "webm" in mime:
+        fmt = "webm"
+
+    def _get_voice_models(conn):
+        with conn.cursor() as cur:
+            cur.execute("SELECT ai_models_json FROM banka_system_config WHERE cfg_uid=1")
+            r = cur.fetchone() or {}
+            return parse_ai_models(r.get("ai_models_json"))
+
+    models = await run_db(_get_voice_models)
+    cand = [m["id"] for m in models if m.get("enabled", True) and m.get("supportsVoice")]
+    for fb in ("google/gemma-4-31b-it:free", "nvidia/nemotron-3.5-super-vl:free", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"):
+        if fb not in cand:
+            cand.append(fb)
+    headers = {
+        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+        "Content-Type": "application/json",
+        "HTTP-Referer": PUBLIC_URL or "https://gdzai.app",
+        "X-Title": "GDZai Voice STT",
+    }
+    msgs = [
+        {
+            "role": "system",
+            "content": "Ты точный распознаватель речи. Транскрибируй аудио дословно (русский и математические термины/формулы). Верни ТОЛЬКО распознанный текст без кавычек, комментариев и префиксов.",
+        },
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Распознай речь из аудио и выведи только текст."},
+                {"type": "input_audio", "input_audio": {"data": raw_b64, "format": fmt}},
+            ],
+        },
+    ]
+    last_err = ""
+    for mid in cand:
+        try:
+            async with HTTP_SESSION.post(
+                "https://openrouter.ai/api/v1/chat/completions",
+                headers=headers,
+                json={"model": mid, "messages": msgs, "temperature": 0.0},
+                timeout=aiohttp.ClientTimeout(total=45),
+            ) as up:
+                if up.status != 200:
+                    last_err = f"HTTP {up.status}"
+                    continue
+                data = await up.json()
+                txt = ((((data.get("choices") or [{}])[0]).get("message") or {}).get("content") or "").strip()
+                if txt:
+                    return web.json_response({"ok": True, "text": txt})
+        except Exception as e:
+            last_err = str(e)
+            continue
+    return web.json_response({"error": last_err or "Не удалось распознать речь"}, status=502)
+
+
 # ---------- MESSENGER ENDPOINTS ----------
 def _serialize_chat_msg(row: dict[str, Any], viewer_uid: int, reactions_map: dict[int, list[dict[str, Any]]], unlocked_set: set[int], pay_req_map: dict[int, dict[str, Any]], token_qs: str = "", peer_max_read: int = 0) -> dict[str, Any]:
     mid = int(row["msg_uid"])
@@ -8284,8 +8359,13 @@ async def api_stars_create_order(request: web.Request) -> web.Response:
                 bg_title = bg["title_txt"]
                 plan_days, coins_amt = 0, 0
             elif order_kind == "COINS":
-                stars = max(1, math.ceil(coins_req / cps))
-                coins_amt = round(stars * cps)
+                req_stars = int(body.get("starsAmount") or 0)
+                if req_stars > 0:
+                    stars = max(1, req_stars)
+                    coins_amt = max(1, round(stars * cps))
+                else:
+                    stars = max(1, math.ceil(coins_req / cps))
+                    coins_amt = round(stars * cps)
                 plan_days = 0
             elif order_kind in ("PLUS_1M", "PLUS_3M", "PLUS_6M", "ULTRA_1M", "ULTRA_3M", "ULTRA_6M") or req_tier in ("PLUS", "ULTRA"):
                 resolved_tier = resolve_plan_tier(order_kind, req_tier)
@@ -11127,12 +11207,100 @@ body.light-theme .ai-card-code{background:#F1F5F9;border-color:#CBD5E1;color:#0F
 
 /* Crop Editor Stage */
 .crop-stage{position:relative;width:100%;overflow:hidden;border-radius:18px;border:2px solid var(--cyan);background:#050811;touch-action:none}
+
+/* Top Clickable Tier Warning Banner */
+.top-warn-wrap{position:fixed;top:calc(10px + var(--safe-t));left:12px;right:12px;z-index:260;display:flex;justify-content:center;pointer-events:none}
+.top-warn-banner{pointer-events:auto;width:100%;max-width:460px;display:flex;align-items:center;gap:10px;padding:11px 13px;border-radius:18px;
+  background:linear-gradient(135deg,rgba(24,18,8,.94),rgba(42,20,16,.94));border:1.5px solid rgba(255,193,7,.75);
+  box-shadow:0 14px 34px rgba(0,0,0,.62),0 0 22px rgba(255,193,7,.2);cursor:pointer;
+  animation:warnSlideIn .28s cubic-bezier(.22,1,.36,1) forwards;transition:transform .16s,opacity .22s}
+body.glass-on .top-warn-banner{background:linear-gradient(135deg,rgba(30,22,10,.86),rgba(45,18,22,.86));
+  backdrop-filter:blur(22px) saturate(180%);-webkit-backdrop-filter:blur(22px) saturate(180%)}
+body.light-theme .top-warn-banner{background:rgba(255,251,235,.96);color:#0F172A;border-color:#F59E0B}
+.top-warn-banner:active{transform:scale(.975)}
+@keyframes warnSlideIn{from{opacity:0;transform:translateY(-18px) scale(.96)}to{opacity:1;transform:none}}
+.seg-btn.is-locked{opacity:.72;color:var(--gold2)}
+
+/* Subscriptions Screen (1:1 APK Parity + Highlight Pulse) */
+.sub-status-card{border-radius:22px;padding:16px;position:relative;overflow:hidden}
+.sub-stat-box{background:rgba(7,10,17,.58);border:1px solid rgba(255,255,255,.1);border-radius:16px;padding:11px 12px;display:flex;align-items:center;gap:10px}
+body.light-theme .sub-stat-box{background:rgba(241,245,249,.9);border-color:#CBD5E1}
+.sub-tier-card{position:relative;border-radius:20px;padding:14px;background:var(--card);border:1.5px solid var(--border);
+  cursor:pointer;transition:transform .16s,border-color .2s,background .2s,box-shadow .2s;display:flex;flex-direction:column;gap:8px}
+.sub-tier-card:active{transform:scale(.97)}
+.sub-tier-card.sel-plus{border-color:#22D3EE;background:linear-gradient(155deg,rgba(14,58,84,.58),rgba(13,24,42,.88));box-shadow:0 0 22px rgba(34,211,238,.18)}
+.sub-tier-card.sel-ultra{border-color:#FACC15;background:linear-gradient(155deg,rgba(66,50,14,.58),rgba(20,22,34,.88));box-shadow:0 0 22px rgba(250,204,21,.18)}
+body.light-theme .sub-tier-card.sel-plus{background:linear-gradient(155deg,#ECFEFF,#E0F2FE)}
+body.light-theme .sub-tier-card.sel-ultra{background:linear-gradient(155deg,#FEFCE8,#FEF3C7)}
+.sub-dur-card{position:relative;border-radius:18px;padding:13px 8px;background:var(--card);border:1.5px solid var(--border);
+  cursor:pointer;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;text-align:center;min-height:112px;
+  transition:transform .16s,border-color .2s,background .2s;overflow:hidden}
+.sub-dur-card:active{transform:scale(.96)}
+.sub-dur-card.has-bar::before{content:"";position:absolute;top:0;left:16%;right:16%;height:3px;border-radius:0 0 4px 4px;background:linear-gradient(90deg,#FACC15,#FB923C)}
+.sub-dur-card.sel-plus{border-color:#22D3EE;background:linear-gradient(160deg,rgba(14,58,84,.55),rgba(13,22,38,.9))}
+.sub-dur-card.sel-ultra{border-color:#FACC15;background:linear-gradient(160deg,rgba(64,48,12,.55),rgba(18,20,30,.9))}
+body.light-theme .sub-dur-card.sel-plus{background:#ECFEFF}
+body.light-theme .sub-dur-card.sel-ultra{background:#FEFCE8}
+.sub-diff-row{background:rgba(7,10,17,.45);border:1px solid rgba(255,255,255,.07);border-radius:14px;padding:11px 13px;
+  display:flex;align-items:center;justify-content:space-between;gap:10px;transition:all .3s ease}
+body.light-theme .sub-diff-row{background:rgba(241,245,249,.85);border-color:rgba(15,23,42,.08)}
+.sub-diff-block{border-radius:14px;padding:9px 10px;border:1px solid transparent;transition:all .3s ease}
+.sub-feat-glow{border-color:var(--gold) !important;background:linear-gradient(135deg,rgba(250,204,21,.22),rgba(34,211,238,.16)) !important;
+  box-shadow:0 0 0 2px rgba(250,204,21,.45),0 0 24px rgba(250,204,21,.28) !important;
+  animation:subFeatPulse 1.3s ease-in-out infinite}
+@keyframes subFeatPulse{0%,100%{box-shadow:0 0 0 2px rgba(250,204,21,.45),0 0 18px rgba(250,204,21,.25)}50%{box-shadow:0 0 0 4px rgba(34,211,238,.6),0 0 28px rgba(34,211,238,.36)}}
+.sub-model-pill{padding:9px 11px;border-radius:13px;background:rgba(7,10,17,.5);border:1px solid rgba(255,255,255,.12);
+  font-size:12.5px;font-weight:700;display:flex;align-items:center;justify-content:space-between;gap:6px}
+body.light-theme .sub-model-pill{background:#F8FAFC;border-color:#CBD5E1}
+.sub-field-box{position:relative;border:1.5px solid var(--border);border-radius:15px;padding:12px 13px 10px;background:rgba(7,10,17,.36)}
+body.light-theme .sub-field-box{background:#F8FAFC}
+.sub-field-lbl{position:absolute;top:-9px;left:12px;padding:0 6px;font-size:11px;font-weight:600;color:var(--txt2);background:var(--card);border-radius:6px}
+.sub-field-inp{width:100%;background:transparent;border:none;outline:none;font-size:16px;font-weight:700;color:var(--txt)}
+.sub-chip-row{display:grid;grid-template-columns:repeat(4,1fr);gap:7px}
+.sub-qchip{min-height:38px;border-radius:12px;border:1px solid var(--border);background:rgba(7,10,17,.45);
+  font-size:12.5px;font-weight:700;color:var(--txt);display:flex;align-items:center;justify-content:center;transition:all .16s}
+body.light-theme .sub-qchip{background:#F1F5F9}
+.sub-qchip.act-cyan{border-color:#22D3EE;background:rgba(34,211,238,.16);color:#22D3EE}
+.sub-qchip.act-gold{border-color:#FACC15;background:rgba(250,204,21,.16);color:#FACC15}
+.sub-qchip.act-stars{border-color:#818CF8;background:rgba(129,140,248,.18);color:#A5B4FC}
+.btn-stars-soft{background:linear-gradient(135deg,#818CF8,#6366F1);color:#FFFFFF;box-shadow:0 6px 18px rgba(99,102,241,.28)}
+
+/* Liquid Glass Voice Droplet Overlay */
+.voice-backdrop{position:fixed;inset:0;z-index:210;background:rgba(3,6,14,.58);display:flex;flex-direction:column;justify-content:flex-end;
+  backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);animation:fadeIn .22s ease forwards}
+.voice-droplet-stage{position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:18px 0 10px;pointer-events:none}
+.voice-droplet-orb{position:relative;width:78px;height:78px;display:flex;align-items:center;justify-content:center;
+  background:linear-gradient(145deg,rgba(34,211,238,.44),rgba(129,140,248,.36));
+  backdrop-filter:blur(26px) saturate(200%);-webkit-backdrop-filter:blur(26px) saturate(200%);
+  border:1.5px solid rgba(255,255,255,.4);
+  box-shadow:0 16px 40px rgba(34,211,238,.36),inset 0 2px 6px rgba(255,255,255,.48),inset 0 -6px 14px rgba(14,116,144,.38);
+  border-radius:46% 54% 52% 48% / 44% 46% 54% 56%;
+  animation:dropletEmerge .52s cubic-bezier(.22,1.28,.36,1) forwards, dropletMorph 4.2s ease-in-out infinite}
+.voice-droplet-orb.listening::after{content:"";position:absolute;inset:-10px;border-radius:inherit;
+  border:2px solid rgba(34,211,238,.52);animation:dropletRipple 1.5s ease-out infinite}
+.voice-droplet-orb.paused{background:linear-gradient(145deg,rgba(56,189,248,.24),rgba(30,41,59,.72));animation:dropletIdle 3s ease-in-out infinite}
+@keyframes dropletEmerge{0%{opacity:0;transform:translateY(38px) scale(.28,1.35);filter:blur(8px)}60%{opacity:1;transform:translateY(-6px) scale(1.08,.94);filter:blur(0)}100%{opacity:1;transform:translateY(0) scale(1);filter:blur(0)}}
+@keyframes dropletMorph{0%,100%{border-radius:46% 54% 52% 48% / 44% 46% 54% 56%}33%{border-radius:55% 45% 46% 54% / 52% 42% 58% 48%}66%{border-radius:43% 57% 56% 44% / 48% 55% 45% 52%}}
+@keyframes dropletIdle{0%,100%{border-radius:50%;transform:scale(1)}50%{border-radius:48% 52% 50% 50%;transform:scale(1.03)}}
+@keyframes dropletRipple{0%{transform:scale(.95);opacity:.85}100%{transform:scale(1.48);opacity:0}}
+.voice-half-sheet{width:100%;max-width:640px;margin:0 auto;min-height:52vh;max-height:74vh;
+  border-radius:30px 30px 0 0;padding:14px 16px calc(16px + var(--safe-b));
+  background:linear-gradient(165deg,rgba(22,32,56,.86),rgba(9,14,26,.94));
+  backdrop-filter:blur(30px) saturate(190%);-webkit-backdrop-filter:blur(30px) saturate(190%);
+  border-top:1.5px solid rgba(255,255,255,.28);box-shadow:0 -18px 50px rgba(0,0,0,.62),inset 0 1px 0 rgba(255,255,255,.28);
+  display:flex;flex-direction:column;gap:12px;animation:sheetUp .32s cubic-bezier(.22,1,.36,1) forwards}
+body.light-theme .voice-half-sheet{background:linear-gradient(165deg,rgba(255,255,255,.92),rgba(241,245,249,.96));
+  border-top-color:rgba(15,23,42,.15);color:#0F172A}
+.voice-transcript-box{flex:1;min-height:140px;max-height:30vh;overflow-y:auto;border-radius:18px;padding:14px;
+  background:rgba(7,10,17,.42);border:1px solid rgba(255,255,255,.16);font-size:17px;line-height:1.5;font-weight:500;color:var(--txt);white-space:pre-wrap;word-break:break-word}
+body.light-theme .voice-transcript-box{background:rgba(255,255,255,.78);border-color:rgba(15,23,42,.12);color:#0F172A}
 </style>
 </head>
 <body class="glass-on">
 <div class="aurora-bg"></div>
 <canvas id="seasonCanvas"></canvas>
 <div id="seasonBottom"></div>
+<div id="topWarnRoot"></div>
 <div id="toastBox"></div>
 <div id="appRoot"></div>
 <div id="modalRoot"></div>
@@ -11178,6 +11346,13 @@ const S = {
   _navSeq: 0,
   _lastTabSigs: {},
   activePollTimer: null,
+  subSelTier: '',
+  subSelMonths: 1,
+  subHighlightKey: '',
+  subHighlightUntil: 0,
+  subExCoins: 5,
+  subCoinsRub: 50,
+  subCoinsStars: 25,
 };
 
 const SUBJECTS = ['Все','Физика','Алгебра','Геометрия','Статистика','Русский язык','География','Химия','История','Информатика'];
@@ -11356,6 +11531,8 @@ function ic(name, size=18, col=''){
     orbGray: '<circle cx="12" cy="12" r="7" fill="#64748B"/>',
     link: '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>',
     scale: '<line x1="12" y1="3" x2="12" y2="21"/><path d="M5 7h14M3 14h4l-2-5-2 5zm14 0h4l-2-5-2 5z"/>',
+    subBadge: '<circle cx="12" cy="9.5" r="6" fill="currentColor" fill-opacity=".18"/><circle cx="12" cy="9.5" r="6"/><polygon points="12 6 13.09 8.2 15.5 8.55 13.75 10.25 14.16 12.65 12 11.5 9.84 12.65 10.25 10.25 8.5 8.55 10.91 8.2 12 6" fill="currentColor" stroke="none"/><path d="M9 14.8L8 21l4-2 4 2-1-6.2"/>',
+    swap: '<polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/>',
   };
   const body = P[name] || P.sparkles;
   return `<span class="ic-svg" style="width:${s}px;height:${s}px${col?`;color:${col}`:''}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">${body}</svg></span>`;
@@ -12894,7 +13071,446 @@ async function setCatFilter(k, v){
 }
 
 function fmtGramNum(g){ const n=Number(g||0); if(!isFinite(n)||n<=0) return '0'; return Number(n.toFixed(4)).toString(); }
-function openPremiumStoreModal(){ openShopPremiumWindow(); }
+function fmtGramExact(g){ const n=Number(g||0); if(!isFinite(n)||n<=0) return '0'; return Number(n.toFixed(9)).toString(); }
+function fmtRubNum(v){ const n=Number(v||0); if(!isFinite(n)) return '0'; return Number(n.toFixed(2)).toString(); }
+function fmtSubDateMsk(ms){
+  const n = Number(ms||0);
+  if (!n) return '';
+  try{
+    const d = new Date(n + 3*3600*1000);
+    const pad = x => String(x).padStart(2,'0');
+    return `${pad(d.getUTCDate())}.${pad(d.getUTCMonth()+1)}.${d.getUTCFullYear()} в ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
+  }catch(_){ return ''; }
+}
+function _findUnlockingTier(featureKey, detail=''){
+  const cfg = (S.settings && S.settings.subscriptionConfig) || {};
+  const noneCfg = cfg.NONE || {};
+  const plusCfg = cfg.PLUS || {};
+  const curTier = String(S.user?.subscriptionTier || 'NONE').toUpperCase();
+  if (curTier === 'PLUS') return 'ULTRA';
+  if (featureKey === 'models'){
+    return String(detail || '').toUpperCase() === 'ULTRA' ? 'ULTRA' : 'PLUS';
+  }
+  if (featureKey === 'modes'){
+    const flag = String(detail || '').toUpperCase() === 'BRIEF' ? 'allowBriefMode' : 'allowDetailedMode';
+    if (!plusCfg.aiDisabledForTier && plusCfg[flag] !== false) return 'PLUS';
+    return 'ULTRA';
+  }
+  if (featureKey === 'photos'){
+    if (!plusCfg.aiDisabledForTier && (plusCfg.unlimitedPhotos || Number(plusCfg.dailyPhotoLimit||0) > Number(noneCfg.dailyPhotoLimit||0))) return 'PLUS';
+    return 'ULTRA';
+  }
+  if (!plusCfg.aiDisabledForTier && (plusCfg.unlimitedTokens || Number(plusCfg.tokenLimit||0) > Number(noneCfg.tokenLimit||0))) return 'PLUS';
+  return 'ULTRA';
+}
+let _topWarnTimer = null;
+function closeTopTierBanner(){
+  if (_topWarnTimer){ clearTimeout(_topWarnTimer); _topWarnTimer = null; }
+  const root = document.getElementById('topWarnRoot');
+  if (root) root.innerHTML = '';
+}
+function openSubscriptionFeature(featureKey, targetTier){
+  closeTopTierBanner();
+  closeModal(true);
+  const t = String(targetTier || '').toUpperCase() === 'ULTRA' ? 'ULTRA' : 'PLUS';
+  S.subSelTier = t;
+  S.subHighlightKey = featureKey || '';
+  S.subHighlightUntil = featureKey ? (Date.now() + 4800) : 0;
+  switchTab('subscriptions');
+  if (featureKey){
+    setTimeout(()=>{
+      const el = document.querySelector(`[data-sub-feat="${featureKey}"]`);
+      if (el){
+        try{ el.scrollIntoView({ behavior:'smooth', block:'center' }); }catch(_){}
+      }
+    }, 110);
+  }
+}
+function showTierLockBanner(featureKey, titleText, subText, targetTier='PLUS'){
+  const root = document.getElementById('topWarnRoot');
+  if (!root) return;
+  if (_topWarnTimer) clearTimeout(_topWarnTimer);
+  const safeTier = String(targetTier || 'PLUS').toUpperCase() === 'ULTRA' ? 'ULTRA' : 'PLUS';
+  root.innerHTML = `<div class="top-warn-wrap">
+    <div id="topTierWarnBanner" class="top-warn-banner" role="button" tabindex="0">
+      <div class="icon-circle" style="width:34px;height:34px;background:rgba(255,193,7,.2);border-color:rgba(255,193,7,.6);flex-shrink:0">${ic('lock',16,'#FACC15')}</div>
+      <div style="flex:1;min-width:0">
+        <div style="font-weight:800;font-size:13px;color:#FFD54F;line-height:1.25">${esc(titleText)}</div>
+        <div class="muted" style="font-size:11.5px;margin-top:2px;color:rgba(248,250,252,.88)">${esc(subText)}</div>
+      </div>
+      <button type="button" class="btn btn-ghost btn-sm" style="min-height:28px;padding:0 7px;flex-shrink:0" aria-label="Закрыть" onclick="event.stopPropagation();closeTopTierBanner()">${ic('close',13)}</button>
+    </div>
+  </div>`;
+  const b = document.getElementById('topTierWarnBanner');
+  if (b) b.onclick = ()=> openSubscriptionFeature(featureKey, safeTier);
+  _topWarnTimer = setTimeout(closeTopTierBanner, 6500);
+}
+function openPremiumStoreModal(){ closeModal(true); switchTab('subscriptions'); }
+function _setSubSelection(tier, months){
+  const sc = document.querySelector('#tabStage .screen-scroll');
+  const prevTop = sc ? sc.scrollTop : 0;
+  if (tier) S.subSelTier = tier;
+  if (months === 1 || months === 3 || months === 6) S.subSelMonths = months;
+  render();
+  const sc2 = document.querySelector('#tabStage .screen-scroll');
+  if (sc2 && prevTop > 0) sc2.scrollTop = prevTop;
+}
+function _updateSubExchangeDom(tpc){
+  const val = Math.max(1, Math.round(Number(document.getElementById('subExCoinsInp')?.value || S.subExCoins || 1)));
+  S.subExCoins = val;
+  document.querySelectorAll('[data-ex-chip]').forEach(el=>{
+    el.classList.toggle('act-cyan', Number(el.getAttribute('data-ex-chip')) === val);
+  });
+  const btn = document.getElementById('subExBtn');
+  if (btn){
+    const addTok = val * Math.max(0, Number(tpc||0));
+    btn.innerHTML = `${ic('swap',15,'#04101B')}<span>Обменять ${val} мон. → +${addTok.toLocaleString('ru-RU')} токенов</span>`;
+  }
+}
+function _updateSubGramCoinsDom(cpr, rateGram){
+  const val = Math.max(1, Number(document.getElementById('subGramRubInp')?.value || S.subCoinsRub || 50));
+  S.subCoinsRub = val;
+  document.querySelectorAll('[data-gram-chip]').forEach(el=>{
+    el.classList.toggle('act-gold', Number(el.getAttribute('data-gram-chip')) === val);
+  });
+  const coinsAmt = Math.max(1, Math.round(val * cpr));
+  const gramAmt = Math.max(1e-9, (coinsAmt / cpr) / rateGram);
+  const btn = document.getElementById('subGramCoinsBtn');
+  if (btn && !btn.disabled){
+    btn.innerHTML = `<span>Купить +${coinsAmt} мон. за ${fmtGramExact(gramAmt)} GRAM</span>`;
+  }
+}
+function _updateSubStarsCoinsDom(cps){
+  const val = Math.max(1, Math.round(Number(document.getElementById('subStarsCoinsInp')?.value || S.subCoinsStars || 25)));
+  S.subCoinsStars = val;
+  document.querySelectorAll('[data-stars-chip]').forEach(el=>{
+    el.classList.toggle('act-stars', Number(el.getAttribute('data-stars-chip')) === val);
+  });
+  const coinsAmt = Math.max(1, Math.round(val * cps));
+  const btn = document.getElementById('subStarsCoinsBtn');
+  if (btn && !btn.disabled){
+    btn.innerHTML = `<span>Купить +${coinsAmt} мон. за ★ ${val}</span>`;
+  }
+}
+async function submitSubExchangeTokens(){
+  const coins = Math.max(1, Math.round(Number(document.getElementById('subExCoinsInp')?.value || S.subExCoins || 1)));
+  const btn = document.getElementById('subExBtn');
+  if (btn) btn.disabled = true;
+  try{
+    const r = await api('/api/ai/exchange-tokens', { method:'POST', body:JSON.stringify({ coins }) });
+    if (r.user) S.user = r.user;
+    toast(`Начислено +${(r.addedTokens||0).toLocaleString('ru-RU')} токенов!`, 'gold');
+    render();
+  }catch(e){
+    if (btn) btn.disabled = false;
+    toast(e.message, 'err');
+  }
+}
+function buyCoinsViaGramSub(){
+  const st = S.settings || {};
+  const cpr = Math.max(0.01, Number(st.coinsPerRub || 1.5));
+  const rub = Math.max(1, Number(document.getElementById('subGramRubInp')?.value || S.subCoinsRub || 50));
+  const coinsAmt = Math.max(1, Math.round(rub * cpr));
+  openGramPaymentModal('COINS', 0, coinsAmt, 0, 0);
+}
+function buyCoinsViaStarsSub(){
+  const st = S.settings || {};
+  const cps = Math.max(0.01, Number(st.coinsPerStar || 5));
+  const starsAmt = Math.max(1, Math.round(Number(document.getElementById('subStarsCoinsInp')?.value || S.subCoinsStars || 25)));
+  const coinsAmt = Math.max(1, Math.round(starsAmt * cps));
+  buyViaStars('COINS', coinsAmt, 0, starsAmt);
+}
+function renderSubscriptionsScreen(container){
+  const u = S.user || {}, st = S.settings || {};
+  const subCfg = st.subscriptionConfig || {};
+  const noneCfg = subCfg.NONE || {};
+  const plusCfg = subCfg.PLUS || {};
+  const ultraCfg = subCfg.ULTRA || {};
+  const curTier = String(u.subscriptionTier || 'NONE').toUpperCase();
+  const curTierRu = curTier === 'ULTRA' ? 'Ultra' : (curTier === 'PLUS' ? 'Plus' : 'Обычный');
+  const selTier = (S.subSelTier === 'PLUS' || S.subSelTier === 'ULTRA') ? S.subSelTier : (curTier === 'ULTRA' ? 'ULTRA' : 'PLUS');
+  S.subSelTier = selTier;
+  const months = (S.subSelMonths === 3 || S.subSelMonths === 6) ? S.subSelMonths : 1;
+  S.subSelMonths = months;
+
+  const rateGram = Math.max(0.0001, Number(st.gramRubRate || 350));
+  const cpr = Math.max(0.01, Number(st.coinsPerRub || 1.5));
+  const cps = Math.max(0.01, Number(st.coinsPerStar || 5));
+  const starsOff = Boolean(st.payStarsDisabledTg);
+  const gramOff = Boolean(st.payGramDisabledTg);
+  const coinsOff = Boolean(st.payCoinsDisabledTg);
+
+  const q = _getAiQuotaInfo();
+  const phoUsed = Number(u.aiPhotosToday || 0);
+  const phoLim = Number(q.tc.dailyPhotoLimit || 0);
+  const phoUnlim = !!q.tc.unlimitedPhotos || !!u.isAdmin;
+  const tokStatVal = q.unlim ? 'Безлимит' : `${q.left.toLocaleString('ru-RU')} / ${q.totalLimit.toLocaleString('ru-RU')}`;
+  const phoStatVal = phoUnlim ? 'Безлимит' : `${phoUsed} / ${phoLim}`;
+  const expText = !u.isPremium ? 'Базовый тариф • Без подписки' : (u.premiumUntilMs ? `Активна до ${fmtSubDateMsk(u.premiumUntilMs)}` : 'Активна бессрочно');
+
+  const calcPlan = (tierKey, mCount) => {
+    const tc = subCfg[tierKey] || {};
+    const monthly = Math.max(0, Number(tc.monthlyRubPrice ?? (tierKey === 'PLUS' ? 129 : 249)));
+    const dPct = mCount === 3 ? Math.max(0, Math.min(99, Number(tc.discount3mPercent ?? 0))) : (mCount === 6 ? Math.max(0, Math.min(99, Number(tc.discount6mPercent ?? 0))) : 0);
+    const baseRub = monthly * mCount;
+    const rub = baseRub > 0 ? Math.max(0.01, baseRub * (100 - dPct) / 100) : 0;
+    const stars = rub > 0 ? Math.max(1, Math.ceil(rub / 1.3)) : 0;
+    const gram = rub > 0 ? Math.max(0.0001, rub / rateGram) : 0;
+    const coins = rub > 0 ? Math.max(1, Math.round(rub * cpr)) : 0;
+    return { tc, dPct, rub, stars, gram, coins, days: mCount * 30, itemKind: `${tierKey}_${mCount}M` };
+  };
+  const calcMinMonthly = (tierKey) => {
+    let best = 0;
+    [1, 3, 6].forEach(m=>{
+      const p = calcPlan(tierKey, m);
+      if (p.rub > 0){
+        const perM = p.rub / m;
+        if (best <= 0 || perM < best) best = perM;
+      }
+    });
+    const minStars = best > 0 ? Math.max(1, Math.ceil(best / 1.3)) : 0;
+    return { rub: best, stars: minStars };
+  };
+  const plusMin = calcMinMonthly('PLUS');
+  const ultraMin = calcMinMonthly('ULTRA');
+  const selCfg = subCfg[selTier] || {};
+  const activeOffer = calcPlan(selTier, months);
+  const isPlusSel = selTier === 'PLUS';
+  const accentHex = isPlusSel ? '#22D3EE' : '#FACC15';
+  const accentBorder = isPlusSel ? 'rgba(34,211,238,.55)' : 'rgba(250,204,21,.58)';
+  const selTitleShort = isPlusSel ? 'Plus' : 'Ultra';
+
+  const noneTokLbl = noneCfg.unlimitedTokens ? 'Безлимит' : Number(noneCfg.tokenLimit||0).toLocaleString('ru-RU');
+  const selTokLbl = selCfg.unlimitedTokens ? 'Безлимит' : Number(selCfg.tokenLimit||0).toLocaleString('ru-RU');
+  const nonePhoLbl = noneCfg.unlimitedPhotos ? 'Безлимит' : String(Number(noneCfg.dailyPhotoLimit||0));
+  const selPhoLbl = selCfg.unlimitedPhotos ? 'Безлимит' : String(Number(selCfg.dailyPhotoLimit||0));
+  const noneTpc = Number(noneCfg.tokensPerCoin||0);
+  const selTpc = Number(selCfg.tokensPerCoin||0);
+  const exDiffLbl = (noneTpc<=0 && selTpc<=0) ? 'Откл.' : `${noneTpc>0?noneTpc.toLocaleString('ru-RU'):'Откл.'} → ${selTpc>0?selTpc.toLocaleString('ru-RU')+' ток./мон.':'Откл.'}`;
+
+  const noneDet = noneCfg.allowDetailedMode !== false, noneBrf = noneCfg.allowBriefMode !== false;
+  const selDet = selCfg.allowDetailedMode !== false, selBrf = selCfg.allowBriefMode !== false;
+  let modesDiffLbl = 'Развёрнуто и кратко';
+  if (!selDet && !selBrf) modesDiffLbl = 'Отключены';
+  else if (selDet && !selBrf) modesDiffLbl = 'Развёрнуто открыто';
+  else if (!selDet && selBrf) modesDiffLbl = 'Кратко открыто';
+  else if (!noneDet && selDet) modesDiffLbl = 'Развёрнуто открыто';
+  else if (!noneBrf && selBrf) modesDiffLbl = 'Кратко открыто';
+
+  const allVisModels = _getAvailableAiModels();
+  const selTierRank = _aiTierRank(selTier);
+  const tierModels = allVisModels.filter(m => u.isAdmin || _aiTierRank(m.minTier) <= selTierRank);
+
+  const hlKey = (S.subHighlightKey && Date.now() < (S.subHighlightUntil || 0)) ? S.subHighlightKey : '';
+  const hlCls = k => (hlKey === k ? 'sub-feat-glow' : '');
+
+  const curTpc = Math.max(0, Number(q.tokensPerCoin ?? 0));
+  const exVal = Math.max(1, Math.round(Number(S.subExCoins || 5)));
+  const rubShopVal = Math.max(1, Number(S.subCoinsRub || 50));
+  const gramShopCoins = Math.max(1, Math.round(rubShopVal * cpr));
+  const gramShopAmount = Math.max(1e-9, (gramShopCoins / cpr) / rateGram);
+  const starsShopVal = Math.max(1, Math.round(Number(S.subCoinsStars || 25)));
+  const starsShopCoins = Math.max(1, Math.round(starsShopVal * cps));
+
+  const statusBorder = curTier==='ULTRA' ? 'rgba(250,204,21,.6)' : (curTier==='PLUS' ? 'rgba(34,211,238,.55)' : 'var(--border)');
+  const statusBg = curTier==='ULTRA'
+    ? 'linear-gradient(155deg,rgba(68,52,14,.42),rgba(16,22,36,.92))'
+    : (curTier==='PLUS' ? 'linear-gradient(155deg,rgba(14,58,84,.42),rgba(13,20,34,.92))' : '');
+
+  container.innerHTML = `<div class="screen-scroll screen-anim col" style="gap:14px">
+    <div class="gcard sub-status-card col" style="gap:12px;border-color:${statusBorder};${statusBg?`background:${statusBg}`:''}">
+      <div class="between" style="gap:10px">
+        <div class="row" style="gap:11px;flex:1;min-width:0">
+          <div class="icon-circle" style="width:42px;height:42px;background:${curTier==='ULTRA'?'rgba(250,204,21,.16)':(curTier==='PLUS'?'rgba(34,211,238,.16)':'rgba(255,255,255,.06)')};border-color:${statusBorder}">
+            ${ic('subBadge',21,curTier==='ULTRA'?'#FACC15':(curTier==='PLUS'?'#22D3EE':'#94A3B8'))}
+          </div>
+          <div style="min-width:0">
+            <div class="h2" style="font-size:18px;font-weight:800">Тариф: ${esc(curTierRu)}</div>
+            <div class="muted" style="font-size:12px;color:${u.isPremium?(curTier==='ULTRA'?'#FDE047':'#67E8F9'):'var(--txt2)'}">${esc(expText)}</div>
+          </div>
+        </div>
+        <div class="badge b-gold" style="padding:7px 12px;border-radius:14px;font-size:13.5px;border:1px solid rgba(255,193,7,.55)">
+          ${ic('coin',14,'#FACC15')}<span>${Number(u.coins||0).toLocaleString('ru-RU')}</span>
+        </div>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+        <div class="sub-stat-box">
+          ${ic('sparkles',18,'#22D3EE')}
+          <div style="min-width:0"><div class="muted" style="font-size:11px">Токены ИИ</div><b style="font-size:13.5px">${esc(tokStatVal)}</b></div>
+        </div>
+        <div class="sub-stat-box">
+          ${ic('image',18,'#FACC15')}
+          <div style="min-width:0"><div class="muted" style="font-size:11px">Фото сегодня</div><b style="font-size:13.5px">${esc(phoStatVal)}</b></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="between">
+      <div class="h2" style="font-size:17px">Выберите подписку</div>
+      <button type="button" class="icon-circle" style="width:28px;height:28px;font-size:12.5px;font-weight:900" title="Что даёт подписка" onclick="openPremiumHelpModal()">?</button>
+    </div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+      <div class="sub-tier-card ${selTier==='PLUS'?'sel-plus':''}" onclick="_setSubSelection('PLUS',0)">
+        <div class="between">
+          <b style="font-size:17px;color:${selTier==='PLUS'?'#22D3EE':'var(--txt)'}">Plus</b>
+          ${curTier==='PLUS'?`<span class="badge" style="background:rgba(16,185,129,.22);color:#6EE7B7;border:1px solid rgba(16,185,129,.5)">Активна</span>`:''}
+        </div>
+        <div style="font-size:15px;font-weight:800">${plusMin.rub>0?`от ${fmtRubNum(plusMin.rub)} ₽/мес`:'Не настроена'}</div>
+        <div class="row" style="gap:4px;font-size:12px;font-weight:700;color:#FACC15">${plusMin.stars>0?`<span>от ★ ${plusMin.stars}/мес</span>`:''}</div>
+      </div>
+      <div class="sub-tier-card ${selTier==='ULTRA'?'sel-ultra':''}" onclick="_setSubSelection('ULTRA',0)">
+        <div class="between">
+          <b style="font-size:17px;color:${selTier==='ULTRA'?'#FACC15':'var(--txt)'}">Ultra</b>
+          ${curTier==='ULTRA'?`<span class="badge" style="background:rgba(16,185,129,.22);color:#6EE7B7;border:1px solid rgba(16,185,129,.5)">Активна</span>`:''}
+        </div>
+        <div style="font-size:15px;font-weight:800">${ultraMin.rub>0?`от ${fmtRubNum(ultraMin.rub)} ₽/мес`:'Не настроена'}</div>
+        <div class="row" style="gap:4px;font-size:12px;font-weight:700;color:#FACC15">${ultraMin.stars>0?`<span>от ★ ${ultraMin.stars}/мес</span>`:''}</div>
+      </div>
+    </div>
+
+    <div class="muted" style="font-size:13.5px;font-weight:700">Срок действия • GDZai ${esc(selTitleShort)}</div>
+    <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px">
+      ${[1,3,6].map(m=>{
+        const p = calcPlan(selTier, m);
+        const selCls = months===m ? (isPlusSel?'sel-plus':'sel-ultra') : '';
+        const lbl = m===1 ? '1 месяц' : (m===3 ? '3 месяца' : '6 месяцев');
+        return `<div class="sub-dur-card ${m>1?'has-bar':''} ${selCls}" onclick="_setSubSelection('',${m})">
+          <div style="font-size:12.5px;font-weight:700">${lbl}</div>
+          ${p.dPct>0?`<span class="badge b-gold">-${p.dPct}%</span>`:''}
+          <div style="font-size:16px;font-weight:800;color:${months===m?accentHex:'var(--txt)'}">${p.rub>0?`${fmtRubNum(p.rub)} ₽`:'—'}</div>
+          ${p.stars>0?`<div style="font-size:12px;font-weight:700;color:#FACC15">★ ${p.stars}</div>`:''}
+        </div>`;
+      }).join('')}
+    </div>
+
+    <div class="gcard col" style="gap:8px;border-color:${accentBorder};background:${isPlusSel?'linear-gradient(160deg,rgba(14,58,84,.28),rgba(13,20,34,.86))':'linear-gradient(160deg,rgba(66,50,14,.28),rgba(16,20,32,.86))'}">
+      <div class="h2" style="font-size:16px;color:${accentHex};margin-bottom:2px">Отличия ${esc(selTitleShort)} от Обычного</div>
+      <div class="sub-diff-row ${hlCls('tokens')}" data-sub-feat="tokens">
+        <span class="muted" style="font-size:13px">Лимит токенов/мес</span>
+        <b style="color:${accentHex};font-size:13.5px;text-align:right">${esc(noneTokLbl)} → ${esc(selTokLbl)}</b>
+      </div>
+      <div class="sub-diff-row ${hlCls('photos')}" data-sub-feat="photos">
+        <span class="muted" style="font-size:13px">Фото в день</span>
+        <b style="color:${accentHex};font-size:13.5px;text-align:right">${esc(nonePhoLbl)} → ${esc(selPhoLbl)}</b>
+      </div>
+      <div class="sub-diff-row ${hlCls('exchange')}" data-sub-feat="exchange">
+        <span class="muted" style="font-size:13px">Курс обмена монет</span>
+        <b style="color:${accentHex};font-size:13.5px;text-align:right">${esc(exDiffLbl)}</b>
+      </div>
+      <div class="sub-diff-row ${hlCls('modes')}" data-sub-feat="modes">
+        <span class="muted" style="font-size:13px">Режимы ответа</span>
+        <b style="color:${accentHex};font-size:13.5px;text-align:right">${esc(modesDiffLbl)}</b>
+      </div>
+      <div class="sub-diff-block col ${hlCls('models')}" data-sub-feat="models" style="gap:8px;margin-top:2px">
+        <div class="muted" style="font-size:13px;font-weight:700">Доступные модели ИИ</div>
+        ${tierModels.length ? `<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+          ${tierModels.map(m=>{
+            const mt = String(m.minTier||'ALL').toUpperCase();
+            const isTierExcl = mt==='PLUS' || mt==='ULTRA';
+            const pillBorder = isTierExcl ? accentBorder : 'rgba(255,255,255,.12)';
+            return `<div class="sub-model-pill" style="border-color:${pillBorder}">
+              <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(m.customName||m.id)}</span>
+              ${isTierExcl?`<span class="badge" style="font-size:9.5px;background:${isPlusSel?'rgba(34,211,238,.18)':'rgba(250,204,21,.2)'};color:${accentHex}">${esc(mt)}</span>`:''}
+            </div>`;
+          }).join('')}
+        </div>` : `<div class="muted" style="font-size:12px">Модели не настроены</div>`}
+      </div>
+    </div>
+
+    <div class="gcard col" style="gap:10px">
+      <div class="h2" style="font-size:16.5px">Оформление ${esc(selTitleShort)} • ${months} мес.</div>
+      ${activeOffer.rub > 0 ? `
+        <div style="font-size:13px;font-weight:700;color:#22D3EE">${fmtRubNum(activeOffer.rub)} ₽ • ${fmtGramNum(activeOffer.gram)} GRAM • ★ ${activeOffer.stars}</div>
+        <button class="btn ${gramOff?'is-unavail':'btn-cyan'}" style="width:100%" ${gramOff?'disabled':`onclick="openGramPaymentModal('PREMIUM',${activeOffer.days},0,0,0,'${selTier}',${months})"`}>
+          ${ic('swap',16,gramOff?'#94A3B8':'#04101B')}<span>${gramOff?'Оплата GRAM отключена':`Оплатить ${fmtGramNum(activeOffer.gram)} GRAM`}</span>
+        </button>
+        <button class="btn ${starsOff?'is-unavail':'btn-stars-soft'}" style="width:100%" ${starsOff?'disabled':`onclick="buyViaStars('${activeOffer.itemKind}',0,0)"`}>
+          ${ic('star',16,starsOff?'#94A3B8':'#FACC15')}<span>${starsOff?'Оплата Stars отключена':`Оплатить ★ ${activeOffer.stars} (Telegram Stars)`}</span>
+        </button>
+        ${(()=>{
+          const bal = Number(u.coins||0);
+          const enough = bal >= activeOffer.coins;
+          if (coinsOff) return `<button class="btn is-unavail" style="width:100%" disabled>${ic('ban',15,'#94A3B8')}<span>Оплата монетами отключена</span></button>`;
+          if (!enough) return `<button class="btn btn-ghost" style="width:100%;opacity:.58" disabled>${ic('coin',15,'#94A3B8')}<span>Нужно ${activeOffer.coins} монет (у вас ${bal})</span></button>`;
+          return `<button class="btn btn-gold" style="width:100%" onclick="buyPremCoins(${activeOffer.days},'${selTier}',${months})">${ic('coin',15,'#110D00')}<span>Оплатить ${activeOffer.coins} монет (у вас ${bal})</span></button>`;
+        })()}
+      ` : `<div class="muted">Цена этого тарифа не задана администратором</div>`}
+    </div>
+
+    <div class="gcard col" style="gap:10px;border-color:rgba(34,211,238,.4)">
+      <div class="row" style="gap:10px;align-items:flex-start">
+        <div style="padding-top:2px">${ic('swap',18,'#22D3EE')}</div>
+        <div style="min-width:0">
+          <div class="h2" style="font-size:15.5px">Обмен монет на доп. токены ИИ</div>
+          <div class="muted" style="font-size:12px">${curTpc>0?`Курс вашего тарифа: 1 монета = ${curTpc.toLocaleString('ru-RU')} токенов`:'Обмен монет отключён для вашего тарифа'}</div>
+        </div>
+      </div>
+      <div style="font-size:13px;font-weight:700;color:#22D3EE">Дополнительные токены в запасе: +${Number(u.aiTokensBonus||0).toLocaleString('ru-RU')}</div>
+      ${curTpc > 0 ? `
+        <div class="sub-chip-row">
+          ${[1,5,10,25].map(c=>`<button type="button" data-ex-chip="${c}" class="sub-qchip ${exVal===c?'act-cyan':''}" onclick="document.getElementById('subExCoinsInp').value='${c}';_updateSubExchangeDom(${curTpc})">${c} мон.</button>`).join('')}
+        </div>
+        <div class="sub-field-box">
+          <span class="sub-field-lbl">Сколько монет обменять</span>
+          <input id="subExCoinsInp" type="number" min="1" class="sub-field-inp" value="${exVal}" oninput="_updateSubExchangeDom(${curTpc})"/>
+        </div>
+        <button class="btn btn-cyan" id="subExBtn" style="width:100%" onclick="submitSubExchangeTokens()">
+          ${ic('swap',15,'#04101B')}<span>Обменять ${exVal} мон. → +${(exVal*curTpc).toLocaleString('ru-RU')} токенов</span>
+        </button>
+      ` : ''}
+    </div>
+
+    <div class="gcard col" style="gap:12px;border-color:rgba(255,193,7,.45)">
+      <div class="row" style="gap:10px;align-items:flex-start">
+        <div style="padding-top:2px">${ic('coin',19,'#FACC15')}</div>
+        <div style="min-width:0">
+          <div class="h2" style="font-size:16.5px">Магазин монет</div>
+          <div class="muted" style="font-size:12px">Пополняйте баланс монет через GRAM или Telegram Stars</div>
+        </div>
+      </div>
+
+      <div class="col" style="gap:8px">
+        <div class="sub-field-box">
+          <span class="sub-field-lbl">Пополнение через GRAM (сумма в ₽)</span>
+          <input id="subGramRubInp" type="number" min="1" class="sub-field-inp" value="${rubShopVal}" oninput="_updateSubGramCoinsDom(${cpr},${rateGram})"/>
+        </div>
+        <div class="sub-chip-row">
+          ${[10,50,100,250].map(r=>`<button type="button" data-gram-chip="${r}" class="sub-qchip ${rubShopVal===r?'act-gold':''}" onclick="document.getElementById('subGramRubInp').value='${r}';_updateSubGramCoinsDom(${cpr},${rateGram})">${r} ₽</button>`).join('')}
+        </div>
+        <button class="btn ${gramOff?'is-unavail':'btn-cyan'}" id="subGramCoinsBtn" style="width:100%" ${gramOff?'disabled':'onclick="buyCoinsViaGramSub()"'}>
+          ${gramOff?'Оплата GRAM временно недоступна':`Купить +${gramShopCoins} мон. за ${fmtGramExact(gramShopAmount)} GRAM`}
+        </button>
+      </div>
+
+      <div class="col" style="gap:8px;padding-top:4px;border-top:1px solid rgba(255,255,255,.08)">
+        <div class="sub-field-box">
+          <span class="sub-field-lbl">Пополнение через Telegram Stars (★)</span>
+          <input id="subStarsCoinsInp" type="number" min="1" class="sub-field-inp" value="${starsShopVal}" oninput="_updateSubStarsCoinsDom(${cps})"/>
+        </div>
+        <div class="sub-chip-row">
+          ${[10,25,50,100].map(s=>`<button type="button" data-stars-chip="${s}" class="sub-qchip ${starsShopVal===s?'act-stars':''}" onclick="document.getElementById('subStarsCoinsInp').value='${s}';_updateSubStarsCoinsDom(${cps})">★ ${s}</button>`).join('')}
+        </div>
+        <button class="btn ${starsOff?'is-unavail':'btn-stars-soft'}" id="subStarsCoinsBtn" style="width:100%" ${starsOff?'disabled':'onclick="buyCoinsViaStarsSub()"'}>
+          ${starsOff?'Оплата Stars временно недоступна':`Купить +${starsShopCoins} мон. за ★ ${starsShopVal}`}
+        </button>
+      </div>
+    </div>
+  </div>`;
+
+  if (hlKey){
+    if (S._subHlTimer) clearTimeout(S._subHlTimer);
+    setTimeout(()=>{
+      const el = container.querySelector(`[data-sub-feat="${hlKey}"]`);
+      if (el){ try{ el.scrollIntoView({ behavior:'smooth', block:'center' }); }catch(_){} }
+    }, 90);
+    const rem = Math.max(300, (S.subHighlightUntil || 0) - Date.now());
+    S._subHlTimer = setTimeout(()=>{
+      S.subHighlightKey = '';
+      S.subHighlightUntil = 0;
+      document.querySelectorAll('.sub-feat-glow').forEach(x=>x.classList.remove('sub-feat-glow'));
+    }, rem);
+  }
+}
 function openShopPremiumWindow(selMonths){
   const u = S.user, st = S.settings || {};
   const months = (selMonths === 3 || selMonths === 6) ? selMonths : (S._shopPremMonths || 1);
@@ -13424,18 +14040,39 @@ function openAiTokenExchangeModal(){
     }catch(e){ btn.disabled = false; toast(e.message, 'err'); }
   };
 }
+function onAiModelSelectClick(idx){
+  const models = _getAvailableAiModels(), uRank = _aiTierRank((S.user||{}).subscriptionTier);
+  const m = models[idx];
+  if (!m) return;
+  const locked = !(S.user?.isAdmin) && _aiTierRank(m.minTier) > uRank;
+  const mt = String(m.minTier||'ALL').toUpperCase();
+  const mtLbl = (mt==='ALL'||mt==='NONE') ? 'Все' : mt;
+  if (locked){
+    closeModal(true);
+    showTierLockBanner(
+      'models',
+      `Модель «${m.customName||m.id}» доступна с тарифом ${mtLbl}`,
+      'Нажмите, чтобы перейти в подписки и открыть доступ к моделям →',
+      mt==='ULTRA' ? 'ULTRA' : 'PLUS'
+    );
+    return;
+  }
+  S.aiCurrent.modelId = m.id;
+  closeModal(true);
+  render();
+}
 function openAiModelSelectModal(){
   const models = _getAvailableAiModels(), uRank = _aiTierRank((S.user||{}).subscriptionTier);
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
     <div class="modal-hdr"><b class="row" style="gap:6px">${ic('brain',16,'#22D3EE')}<span>Выбор модели ИИ</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col" style="gap:8px">
-      ${models.length ? models.map(m=>{
+      ${models.length ? models.map((m, idx)=>{
         const locked = !(S.user?.isAdmin) && _aiTierRank(m.minTier) > uRank;
         const active = S.aiCurrent.modelId === m.id;
         const mt = String(m.minTier||'ALL').toUpperCase();
         const mtLbl = (mt==='ALL'||mt==='NONE') ? 'Все' : mt;
-        return `<div class="gcard pressable between" style="cursor:${locked?'not-allowed':'pointer'};opacity:${locked?.6:1};border-color:${active?'var(--cyan)':'var(--border)'}" onclick="${locked?`toast('Нужен тариф ${esc(mtLbl)}')`:`S.aiCurrent.modelId='${esc(m.id)}';closeModal(true);render()`}">
+        return `<div class="gcard pressable between" style="cursor:pointer;opacity:${locked?.72:1};border-color:${active?'var(--cyan)':(locked?'rgba(255,193,7,.42)':'var(--border)')}" onclick="onAiModelSelectClick(${idx})">
           <div class="col" style="gap:2px;flex:1">
             <b>${esc(m.customName || m.id)}</b>
             <div class="muted" style="font-size:11px">Тариф: ${esc(mtLbl)}${m.supportsMedia===false?' • без фото':''}</div>
@@ -13446,10 +14083,280 @@ function openAiModelSelectModal(){
     </div>
   </div>`);
 }
+function onAiModeSwitchClick(targetMode){
+  const st = S.settings || {}, q = _getAiQuotaInfo();
+  const isBrief = targetMode === 'BRIEF';
+  const globalOff = isBrief ? !!st.aiBriefDisabled : !!st.aiDetailedDisabled;
+  const tierLocked = !S.user?.isAdmin && (isBrief ? q.tc.allowBriefMode === false : q.tc.allowDetailedMode === false);
+  if (globalOff && !S.user?.isAdmin){
+    toast(`Режим «${isBrief?'Краткий':'Развёрнутый'}» временно отключён администратором`, 'err');
+    render();
+    return;
+  }
+  if (tierLocked){
+    const unlockTier = _findUnlockingTier('modes', targetMode);
+    showTierLockBanner(
+      'modes',
+      `Режим «${isBrief?'Краткий':'Развёрнутый'}» недоступен на текущем тарифе`,
+      `Доступно в GDZai ${unlockTier==='ULTRA'?'Ultra':'Plus'}. Нажмите, чтобы перейти к подпискам →`,
+      unlockTier
+    );
+    render();
+    return;
+  }
+  S.aiCurrent.mode = targetMode;
+  render();
+}
+function openAiVoiceOverlay(sendFn){
+  const activeModel = _resolveActiveAiModel();
+  const root = document.getElementById('overlayRoot');
+  if (!root) return;
+  const baseText = (document.getElementById('aiTxtInp')?.value || S._aiDraftText || '').trim();
+  let finalText = baseText;
+  let interimText = '';
+  let listening = false;
+  let transcribing = false;
+  let recObj = null;
+  let mediaRec = null;
+  let mediaStream = null;
+  let audioChunks = [];
+  let closed = false;
+  let useMediaFallback = false;
+
+  const stopHardware = ()=>{
+    if (recObj){
+      try{ recObj.onresult = null; recObj.onerror = null; recObj.onend = null; recObj.stop(); }catch(_){}
+      recObj = null;
+    }
+    if (mediaRec && mediaRec.state !== 'inactive'){
+      try{ mediaRec.stop(); }catch(_){}
+    }
+    if (mediaStream){
+      try{ mediaStream.getTracks().forEach(t=>t.stop()); }catch(_){}
+      mediaStream = null;
+    }
+    listening = false;
+  };
+  const closeVoice = ()=>{
+    closed = true;
+    stopHardware();
+    root.innerHTML = '';
+  };
+  const fullRecognized = ()=> [finalText, interimText].filter(Boolean).join(' ').replace(/\s+/g,' ').trim();
+  const updateUi = (statusMsg)=>{
+    if (closed) return;
+    const orb = document.getElementById('voiceOrb');
+    const stLbl = document.getElementById('voiceStatusLbl');
+    const box = document.getElementById('voiceTextPreview');
+    const actRow = document.getElementById('voiceActRow');
+    const txt = fullRecognized();
+    if (orb){
+      orb.classList.toggle('listening', listening);
+      orb.classList.toggle('paused', !listening);
+    }
+    if (stLbl && statusMsg !== undefined) stLbl.textContent = statusMsg;
+    if (box){
+      if (transcribing){
+        box.innerHTML = `<span class="muted">Расшифровываю голос в текст...</span>`;
+      } else if (txt){
+        box.textContent = txt;
+        box.scrollTop = box.scrollHeight;
+      } else {
+        box.innerHTML = `<span class="muted">${listening?'Говорите чётко — текст появится здесь...':'Нажмите на микрофон, чтобы продиктовать задачу'}</span>`;
+      }
+    }
+    if (actRow){
+      if (transcribing){
+        actRow.innerHTML = `<button class="btn btn-ghost" style="flex:1" id="vCancelBtn">Отмена</button>`;
+      } else if (listening){
+        actRow.innerHTML = `
+          <button class="btn btn-ghost" style="flex:1" id="vCancelBtn">Отмена</button>
+          <button class="btn btn-gold" style="flex:1" id="vStopBtn">${ic('stop',15,'#110D00')}<span>Готово</span></button>
+          ${txt && !useMediaFallback ? `<button class="btn btn-cyan" style="flex:1.2" id="vSendNowBtn">${ic('send',15,'#04101B')}<span>Сразу отправить</span></button>` : ''}
+        `;
+      } else {
+        actRow.innerHTML = `
+          <button class="btn btn-ghost" style="min-width:46px;padding:0 12px" title="Записать заново" id="vRetryBtn">${ic('mic',17,'#22D3EE')}</button>
+          <button class="btn btn-ghost" style="flex:1" id="vEditBtn" ${!txt?'disabled':''}>${ic('edit',15)}<span>Отредактировать</span></button>
+          <button class="btn btn-cyan" style="flex:1.2" id="vSendNowBtn" ${!txt?'disabled':''}>${ic('send',15,'#04101B')}<span>Сразу отправить</span></button>
+        `;
+      }
+      const cBtn = document.getElementById('vCancelBtn'); if (cBtn) cBtn.onclick = closeVoice;
+      const stpBtn = document.getElementById('vStopBtn'); if (stpBtn) stpBtn.onclick = ()=> finishListening(false);
+      const rBtn = document.getElementById('vRetryBtn'); if (rBtn) rBtn.onclick = ()=>{ finalText=''; interimText=''; startRecognition(); };
+      const eBtn = document.getElementById('vEditBtn');
+      if (eBtn) eBtn.onclick = ()=>{
+        const out = fullRecognized();
+        closeVoice();
+        if (out){
+          S._aiDraftText = out;
+          const inp = document.getElementById('aiTxtInp');
+          if (inp){ inp.value = out; inp.focus(); try{ inp.setSelectionRange(out.length, out.length); }catch(_){} }
+        }
+      };
+      const sBtn = document.getElementById('vSendNowBtn');
+      if (sBtn) sBtn.onclick = async ()=>{
+        const out = fullRecognized();
+        if (!out) return;
+        closeVoice();
+        S._aiDraftText = out;
+        const inp = document.getElementById('aiTxtInp');
+        if (inp) inp.value = out;
+        await sendFn();
+      };
+    }
+  };
+
+  const finishListening = async (autoSend=false)=>{
+    if (useMediaFallback && mediaRec && mediaRec.state !== 'inactive'){
+      listening = false;
+      transcribing = true;
+      updateUi('Распознаю речь...');
+      try{
+        await new Promise(res=>{
+          mediaRec.onstop = res;
+          try{ mediaRec.stop(); }catch(_){ res(); }
+        });
+        if (mediaStream){ try{ mediaStream.getTracks().forEach(t=>t.stop()); }catch(_){} mediaStream = null; }
+        const blob = new Blob(audioChunks, { type: mediaRec.mimeType || 'audio/webm' });
+        if (blob.size < 200) throw new Error('Слишком короткая запись');
+        const b64 = await fileToBase64(blob);
+        const r = await api('/api/ai/transcribe', { method:'POST', body:JSON.stringify({ audioBase64: b64, mimeType: blob.type || 'audio/webm' }) });
+        finalText = [baseText, (r.text||'').trim()].filter(Boolean).join(' ').trim();
+      }catch(e){
+        toast(e.message || 'Не удалось распознать речь', 'err');
+      }finally{
+        transcribing = false;
+        if (closed) return;
+        if (autoSend && fullRecognized()){
+          const out = fullRecognized();
+          closeVoice();
+          S._aiDraftText = out;
+          const inp = document.getElementById('aiTxtInp');
+          if (inp) inp.value = out;
+          await sendFn();
+        } else {
+          updateUi(fullRecognized() ? 'Готово — проверьте текст или отправьте' : 'Не удалось расслышать, попробуйте снова');
+        }
+      }
+      return;
+    }
+    const merged = fullRecognized();
+    finalText = merged;
+    interimText = '';
+    stopHardware();
+    updateUi(merged ? 'Готово — проверьте текст или отправьте' : 'Речь не распознана, попробуйте ещё раз');
+  };
+
+  const startMediaFallback = async ()=>{
+    useMediaFallback = true;
+    try{
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('Микрофон не поддерживается в этом окне');
+      mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      audioChunks = [];
+      mediaRec = new MediaRecorder(mediaStream);
+      mediaRec.ondataavailable = ev => { if (ev.data && ev.data.size) audioChunks.push(ev.data); };
+      mediaRec.start();
+      listening = true;
+      updateUi('Запись голоса... Нажмите «Готово», когда закончите');
+    }catch(e){
+      listening = false;
+      updateUi('Нет доступа к микрофону: ' + (e.message || 'проверьте разрешения'));
+    }
+  };
+
+  const startRecognition = ()=>{
+    stopHardware();
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR){
+      startMediaFallback();
+      return;
+    }
+    useMediaFallback = false;
+    try{
+      recObj = new SR();
+      recObj.lang = 'ru-RU';
+      recObj.interimResults = true;
+      recObj.continuous = true;
+      listening = true;
+      updateUi('Слушаю вас... Говорите в микрофон');
+      let sessionFinal = finalText ? (finalText + ' ') : '';
+      recObj.onresult = (ev)=>{
+        let fin = '';
+        let intr = '';
+        for (let i = ev.resultIndex; i < ev.results.length; i++){
+          const tr = (ev.results[i][0]?.transcript || '').trim();
+          if (!tr) continue;
+          if (ev.results[i].isFinal) fin += (fin ? ' ' : '') + tr;
+          else intr += (intr ? ' ' : '') + tr;
+        }
+        if (fin) sessionFinal = (sessionFinal + ' ' + fin).replace(/\s+/g,' ').trim();
+        finalText = sessionFinal.trim();
+        interimText = intr;
+        updateUi('Слушаю вас... Распознавание в реальном времени');
+      };
+      recObj.onerror = (ev)=>{
+        const code = String(ev && ev.error || '');
+        if ((code === 'service-not-allowed' || code === 'network' || code === 'language-not-supported' || code === 'audio-capture') && !fullRecognized()){
+          stopHardware();
+          startMediaFallback();
+          return;
+        }
+        if (code === 'not-allowed'){
+          stopHardware();
+          updateUi('Доступ к микрофону запрещён. Разрешите микрофон в настройках.');
+        }
+      };
+      recObj.onend = ()=>{
+        if (closed || !listening) return;
+        listening = false;
+        finalText = fullRecognized();
+        interimText = '';
+        updateUi(finalText ? 'Готово — проверьте текст или отправьте' : 'Нажмите микрофон, чтобы продиктовать снова');
+      };
+      recObj.start();
+    }catch(_){
+      startMediaFallback();
+    }
+  };
+
+  root.innerHTML = `<div class="voice-backdrop" id="voiceBd">
+    <div class="voice-droplet-stage">
+      <div class="voice-droplet-orb listening" id="voiceOrb">
+        ${ic('mic',30,'#FFFFFF')}
+      </div>
+    </div>
+    <div class="voice-half-sheet">
+      <div class="between">
+        <div class="col" style="gap:2px">
+          <b class="row" style="gap:6px;font-size:15.5px">${ic('sparkles',15,'#22D3EE')}<span>Голосовой ввод ИИ</span></b>
+          <div class="muted" style="font-size:11.5px">Модель: ${esc(activeModel ? (activeModel.customName || activeModel.id) : 'GDZai ИИ')}</div>
+        </div>
+        <button class="btn btn-ghost btn-sm" id="vTopCloseBtn">${ic('close',14)}</button>
+      </div>
+      <div id="voiceStatusLbl" style="font-size:12.5px;font-weight:700;color:#22D3EE">Подключение микрофона...</div>
+      <div id="voiceTextPreview" class="voice-transcript-box"></div>
+      <div class="row" id="voiceActRow" style="gap:8px"></div>
+    </div>
+  </div>`;
+  const bd = document.getElementById('voiceBd');
+  if (bd) bd.addEventListener('click', e=>{ if (e.target === bd) closeVoice(); });
+  const tcb = document.getElementById('vTopCloseBtn');
+  if (tcb) tcb.onclick = closeVoice;
+  startRecognition();
+}
 function renderAiScreen(container){
   const cur = S.aiCurrent;
   const st = S.settings || {};
   const q = _getAiQuotaInfo();
+  const detGlobalOff = !!st.aiDetailedDisabled && !S.user.isAdmin;
+  const brfGlobalOff = !!st.aiBriefDisabled && !S.user.isAdmin;
+  const detTierLocked = !S.user.isAdmin && !detGlobalOff && q.tc.allowDetailedMode === false;
+  const brfTierLocked = !S.user.isAdmin && !brfGlobalOff && q.tc.allowBriefMode === false;
+  if (!S.user.isAdmin){
+    if (cur.mode === 'DETAILED' && (detGlobalOff || detTierLocked) && !brfGlobalOff && !brfTierLocked) cur.mode = 'BRIEF';
+    else if (cur.mode === 'BRIEF' && (brfGlobalOff || brfTierLocked) && !detGlobalOff && !detTierLocked) cur.mode = 'DETAILED';
+  }
   const activeModel = _resolveActiveAiModel();
   const disabled = (st.aiGlobalDisabled || q.tc.aiDisabledForTier) && !S.user.isAdmin;
   const isBrief = cur.mode === 'BRIEF';
@@ -13461,7 +14368,7 @@ function renderAiScreen(container){
         <div class="muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Формулы • Чертежи • Гео-Атлас • Русский</div>
       </div>
       <div class="row" style="flex-shrink:0">
-        <button class="chip" style="border-color:rgba(34,211,238,.45)" onclick="openAiTokenExchangeModal()">${ic('bolt',12,'#FACC15')}<span>${esc(quotaText)}</span></button>
+        <button class="chip" style="border-color:${(!q.unlim&&q.left<=0)?'rgba(255,193,7,.65)':'rgba(34,211,238,.45)'}" onclick="openAiTokenExchangeModal()">${ic('bolt',12,'#FACC15')}<span>${esc(quotaText)}</span></button>
         <button class="btn btn-ghost btn-sm" onclick="openAiHistoryModal()">${ic('history',14)}<span>(${S.aiChats.length})</span></button>
         <button class="btn btn-cyan btn-sm" title="Новый диалог" onclick="S._aiDraftText='';S.aiCurrent={id:'',title:'Новый диалог',mode:S.aiCurrent.mode,modelId:S.aiCurrent.modelId||'',messages:[],images:[],streaming:false,streamText:''};render()">${ic('plus',16)}</button>
       </div>
@@ -13469,12 +14376,12 @@ function renderAiScreen(container){
     <div class="row" style="padding:8px 12px;border-bottom:1px solid var(--border);background:var(--obsidian);gap:8px">
       <div class="seg-box" style="flex:1">
         <div class="seg-thumb" style="width:calc(50% - 4px);transform:translateX(${isBrief?'100%':'0%'})"></div>
-        <button class="seg-btn ${!isBrief?'active':''}" ${(st.aiDetailedDisabled||q.tc.allowDetailedMode===false)&&!S.user.isAdmin?'disabled':''} onclick="S.aiCurrent.mode='DETAILED';render()">Развёрнутый</button>
-        <button class="seg-btn ${isBrief?'active':''}" ${(st.aiBriefDisabled||q.tc.allowBriefMode===false)&&!S.user.isAdmin?'disabled':''} onclick="S.aiCurrent.mode='BRIEF';render()">Краткий</button>
+        <button class="seg-btn ${!isBrief?'active':''} ${detTierLocked?'is-locked':''}" ${detGlobalOff?'disabled':''} onclick="onAiModeSwitchClick('DETAILED')"><span>Развёрнутый</span>${detTierLocked?ic('lock',11,'#FACC15'):''}</button>
+        <button class="seg-btn ${isBrief?'active':''} ${brfTierLocked?'is-locked':''}" ${brfGlobalOff?'disabled':''} onclick="onAiModeSwitchClick('BRIEF')"><span>Краткий</span>${brfTierLocked?ic('lock',11,'#FACC15'):''}</button>
       </div>
       ${activeModel?`<button class="chip" style="flex-shrink:0;max-width:140px;overflow:hidden" onclick="openAiModelSelectModal()">${ic('brain',12,'#22D3EE')}<span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(activeModel.customName||activeModel.id)}</span></button>`:''}
     </div>
-    ${disabled ? `<div style="padding:32px;text-align:center" class="muted row"><span style="margin:auto" class="row">${ic('wrench',16,'#38BDF8')}<span>Нейросеть временно недоступна для вашего тарифа или отключена.</span></span></div>` : `
+    ${disabled ? `<div class="col" style="padding:32px;text-align:center;gap:10px;align-items:center"><div class="muted row" style="margin:auto">${ic('wrench',16,'#38BDF8')}<span>Нейросеть временно недоступна для вашего тарифа или отключена.</span></div>${q.tc.aiDisabledForTier&&!st.aiGlobalDisabled?`<button class="btn btn-gold btn-sm" style="margin:auto" onclick="openSubscriptionFeature('tokens','${_findUnlockingTier('tokens')}')">${ic('star',14,'#110D00')}<span>Выбрать подписку</span></button>`:''}</div>` : `
     <div class="chat-msgs" id="aiMsgList">
       ${!cur.messages.length && !cur.streaming ? `<div class="gcard col" style="margin:auto;max-width:420px;text-align:center;align-items:center">
         <div>${heroArt('ai')}</div>
@@ -13502,6 +14409,7 @@ function renderAiScreen(container){
       <div class="row">
         <div class="btn btn-ghost btn-sm ios-file-btn" title="Прикрепить фото (до 5)">${ic('camera',18,'#22D3EE')}<input type="file" accept="image/*" multiple id="aiPhotoInp" class="ios-file-inp"/></div>
         <input id="aiTxtInp" class="inp" placeholder="Напишите задачу или вопрос..." value="${esc(S._aiDraftText||'')}" style="flex:1" ${cur.streaming?'disabled':''}/>
+        <button class="btn btn-ghost btn-sm" id="aiMicBtn" title="Голосовой ввод" ${cur.streaming?'disabled':''}>${ic('mic',17,'#22D3EE')}</button>
         <button class="btn btn-cyan btn-sm" id="aiSendBtn" title="Отправить" ${cur.streaming?'disabled':''}>${ic('send',16,'#04101B')}</button>
       </div>
     </div>`}
@@ -13513,6 +14421,14 @@ function renderAiScreen(container){
     box.scrollTop = box.scrollHeight;
   }
   bindIosFileInput('aiPhotoInp', async files=>{
+    const qNow = _getAiQuotaInfo();
+    const phoUsed = Number(S.user?.aiPhotosToday || 0);
+    const phoLim = Number(qNow.tc.dailyPhotoLimit || 0);
+    const phoUnlim = !!qNow.tc.unlimitedPhotos || !!S.user?.isAdmin;
+    if (!phoUnlim && (phoUsed >= phoLim || phoLim <= 0)){
+      showTierLockBanner('photos', `Дневной лимит фото исчерпан (${phoUsed}/${phoLim})`, 'Нажмите, чтобы увеличить лимит фото в подписках →', _findUnlockingTier('photos'));
+      return;
+    }
     const slots = 5 - S.aiCurrent.images.length;
     if (slots <= 0){ toast('Максимум 5 фото', 'err'); return; }
     const tiNow = document.getElementById('aiTxtInp');
@@ -13525,8 +14441,22 @@ function renderAiScreen(container){
   });
   const sendFn = async ()=>{
     const inp = document.getElementById('aiTxtInp');
-    const txt = (inp ? inp.value : '').trim();
+    const txt = (inp ? inp.value : (S._aiDraftText||'')).trim();
     if ((!txt && !S.aiCurrent.images.length) || S.aiCurrent.streaming) return;
+    const qNow = _getAiQuotaInfo();
+    if (!S.user?.isAdmin){
+      if (!qNow.unlim && qNow.left <= 0){
+        showTierLockBanner('tokens', 'Исчерпан лимит токенов ИИ на месяц', 'Нажмите, чтобы выбрать подписку или обменять монеты →', _findUnlockingTier('tokens'));
+        return;
+      }
+      const phoUsed = Number(S.user?.aiPhotosToday || 0);
+      const phoLim = Number(qNow.tc.dailyPhotoLimit || 0);
+      const phoUnlim = !!qNow.tc.unlimitedPhotos;
+      if (S.aiCurrent.images.length > 0 && !phoUnlim && (phoUsed >= phoLim || phoLim <= 0)){
+        showTierLockBanner('photos', `Достигнут дневной лимит фото (${phoUsed}/${phoLim})`, 'Нажмите, чтобы увеличить лимит фото в подписках →', _findUnlockingTier('photos'));
+        return;
+      }
+    }
     S._aiDraftText = '';
     if (!S.aiCurrent.id) S.aiCurrent.id = 'ai_' + Date.now();
     if (S.aiCurrent.messages.length === 0) S.aiCurrent.title = (txt || 'Фото задачи').slice(0, 48);
@@ -13563,12 +14493,18 @@ function renderAiScreen(container){
       if (S.aiCurrent.id === lockedChatId && S.tab === 'ai') render();
     }, err => {
       targetChat.streaming = false;
-      toast(err, 'err');
+      const errStr = String(err || '');
+      if (/лимит токенов/i.test(errStr)) showTierLockBanner('tokens', 'Лимит токенов ИИ исчерпан', 'Нажмите, чтобы увеличить лимит в подписках →', _findUnlockingTier('tokens'));
+      else if (/лимит фото/i.test(errStr)) showTierLockBanner('photos', 'Дневной лимит фото исчерпан', 'Нажмите, чтобы увеличить лимит фото в подписках →', _findUnlockingTier('photos'));
+      else if (/режим|тариф/i.test(errStr)) showTierLockBanner('modes', errStr, 'Нажмите, чтобы открыть раздел «Подписки» →', _findUnlockingTier('modes', targetChat.mode));
+      else toast(err, 'err');
       if (S.aiCurrent.id === lockedChatId && S.tab === 'ai') render();
     });
   };
   const sb = document.getElementById('aiSendBtn');
   if (sb) sb.onclick = sendFn;
+  const mb = document.getElementById('aiMicBtn');
+  if (mb) mb.onclick = ()=> openAiVoiceOverlay(sendFn);
   const ti = document.getElementById('aiTxtInp');
   if (ti){
     ti.oninput = ()=>{ S._aiDraftText = ti.value; };
@@ -14739,9 +15675,9 @@ async function equipBg(bgId){
 async function buyBgCoins(bgId){
   try{ await api(`/api/shop/backgrounds/${bgId}/buy-coins`, { method:'POST' }); toast('Фон куплен и надет!','gold'); await loadSettingsData(); await bootstrapApp(); }catch(e){ toast(e.message,'err'); }
 }
-async function buyViaStars(itemKind, coinsAmount=100, targetBgId=0){
+async function buyViaStars(itemKind, coinsAmount=100, targetBgId=0, starsAmount=0){
   try{
-    const r = await api('/api/stars/create-order', { method:'POST', body:JSON.stringify({ itemKind, coinsAmount, targetBgId }) });
+    const r = await api('/api/stars/create-order', { method:'POST', body:JSON.stringify({ itemKind, coinsAmount, targetBgId, starsAmount }) });
     const ord = r.order;
     if (tgApp && ord.invoiceLink && typeof tgApp.openInvoice === 'function'){
       tgApp.openInvoice(ord.invoiceLink, async status => {
@@ -15834,9 +16770,9 @@ async function renderAdminSpecialSection(container){
           <b class="row" style="gap:6px">${ic('star',14,'#FFD54F')}<span>Настройки Telegram Stars & Оплаты</span></b>
           <input id="spBot" class="inp" placeholder="Username бота (без @)" value="${esc(st.starsBotUsername||'')}"/>
           <div class="row"><input id="sp10" type="number" class="inp" title="10д Stars" value="${st.stars10dPrice||50}"/><input id="sp30" type="number" class="inp" title="30д Stars" value="${st.stars30dPrice||100}"/><input id="spCps" type="number" step="0.5" class="inp" title="Монет за 1 Star" value="${st.coinsPerStar||5}"/></div>
-          <div class="row"><input id="spGram" type="number" step="0.1" class="inp" title="Курс Gram ₽" value="${st.gramRubRate||350}"/><input id="spTon" class="inp" placeholder="TON кошелёк" value="${esc(st.tonWalletAddress||'')}"/></div>
+          <div class="row"><input id="spCpr" type="number" step="0.1" class="inp" title="Монет за 1 ₽" value="${st.coinsPerRub||1.5}"/><input id="spGram" type="number" step="0.1" class="inp" title="Курс Gram ₽" value="${st.gramRubRate||350}"/><input id="spTon" class="inp" placeholder="TON кошелёк" value="${esc(st.tonWalletAddress||'')}"/></div>
           <label class="between" style="cursor:pointer"><span>Тестовый режим оплат (Sandbox)</span>${renderToggleHtml('id="spSbx"', st.paymentSandbox)}</label>
-          <button class="btn btn-cyan btn-sm" onclick="updSys({starsBotUsername:document.getElementById('spBot').value,stars10dPrice:Number(document.getElementById('sp10').value),stars30dPrice:Number(document.getElementById('sp30').value),coinsPerStar:Number(document.getElementById('spCps').value),gramRubRate:Number(document.getElementById('spGram').value),tonWalletAddress:document.getElementById('spTon').value,paymentSandbox:document.getElementById('spSbx').checked})">Сохранить тарифы и кошелёк</button>
+          <button class="btn btn-cyan btn-sm" onclick="updSys({starsBotUsername:document.getElementById('spBot').value,stars10dPrice:Number(document.getElementById('sp10').value),stars30dPrice:Number(document.getElementById('sp30').value),coinsPerStar:Number(document.getElementById('spCps').value),coinsPerRub:Number(document.getElementById('spCpr').value),gramRubRate:Number(document.getElementById('spGram').value),tonWalletAddress:document.getElementById('spTon').value,paymentSandbox:document.getElementById('spSbx').checked})">Сохранить тарифы и кошелёк</button>
         </div>
         <div class="gcard col" style="border-color:rgba(255,193,7,.45)">
           <b class="row" style="gap:6px">${ic('lock',14,'#FBBF24')}<span>Супер-Администратор панели /admin</span></b>
@@ -15896,6 +16832,7 @@ function _getNavTabs(){
   if (!S.user || (S.tab==='admin' && S.adminSection!=='menu')) return [];
   const tabs = [
     { id:'ai', lbl:'ИИ', svg:'<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.4 7.4H22l-6.2 4.5 2.4 7.4L12 16.8 5.8 21.3l2.4-7.4L2 9.4h7.6z"/></svg>' },
+    { id:'subscriptions', lbl:'Подписки', svg:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="9.5" r="6" fill="currentColor" fill-opacity=".16"/><polygon points="12 6.2 13 8.3 15.3 8.6 13.6 10.2 14 12.5 12 11.4 10 12.5 10.4 10.2 8.7 8.6 11 8.3 12 6.2" fill="currentColor" stroke="none"/><path d="M9.2 14.8L8 21l4-2 4 2-1.2-6.2"/></svg>' },
   ];
   if (S.user.hasAnyAdminHub) tabs.push({ id:'admin', lbl:'Админка', svg:'<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4z"/></svg>' });
   tabs.push({ id:'settings', lbl:'Настройки', svg:'<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z"/></svg>' });
@@ -15938,8 +16875,18 @@ function syncBottomBar(){
 
 function _tabDataSig(tabId){
   if (tabId === 'ai') return (S.aiChats||[]).map(c=>`${c.id}:${c.updatedAt}:${c.messagesCount}`).join('|') + ':' + (S.user?.aiTokensUsed||0);
+  if (tabId === 'subscriptions') return `${S.user?.coins}:${S.user?.isPremium}:${S.user?.subscriptionTier}:${S.user?.premiumUntilMs}:${S.user?.aiTokensUsed}:${S.user?.aiTokensBonus}:${S.user?.aiPhotosToday}:${S.settings?.gramRubRate}:${S.settings?.coinsPerRub}:${S.settings?.coinsPerStar}:${JSON.stringify(S.settings?.subscriptionConfig||{})}:${JSON.stringify(S.settings?.aiModels||[])}`;
   if (tabId === 'settings') return `${S.user?.coins}:${S.user?.isPremium}:${S.user?.subscriptionTier}:${S.user?.activeBgId}:${S.settings?.bgTabDisabled?1:0}:${(S.shopBgs||[]).length}:${S.referrals?.totalAllTimeEarned||0}:${S.unseenNoticeCount}`;
   return '';
+}
+
+async function refreshSubscriptionsTab(){
+  try{
+    const initData = tgApp ? tgApp.initData : '';
+    const r = await api('/api/bootstrap', { method:'POST', body:JSON.stringify({ initData, device:{ model:navigator.platform, os:'Telegram Mini App' } }) });
+    if (r.settings) S.settings = r.settings;
+    if (r.authenticated && r.user) S.user = r.user;
+  }catch(_){}
 }
 
 async function switchTab(tabId){
@@ -15967,6 +16914,7 @@ async function switchTab(tabId){
     }).catch(()=>{});
   };
   if (tabId === 'ai') safeRefresh(loadAiChats, 'ai');
+  if (tabId === 'subscriptions') safeRefresh(refreshSubscriptionsTab, 'subscriptions');
   if (tabId === 'settings') safeRefresh(loadSettingsData, 'settings');
 }
 
@@ -15989,6 +16937,7 @@ function render(){
   const stage = document.getElementById('tabStage');
   stage.classList.toggle('tab-enter', !!S._animateTab);
   if (S.tab === 'settings') renderSettingsScreen(stage);
+  else if (S.tab === 'subscriptions') renderSubscriptionsScreen(stage);
   else if (S.tab === 'admin' && S.user.hasAnyAdminHub) renderAdminHubScreen(stage);
   else { S.tab = 'ai'; renderAiScreen(stage); }
   syncBottomBar();
@@ -16604,6 +17553,7 @@ def create_app() -> web.Application:
     app.router.add_delete("/api/ai/chats/{chat_id}", api_ai_chat_delete)
     app.router.add_post("/api/ai/stream", api_ai_stream)
     app.router.add_post("/api/ai/exchange-tokens", api_ai_exchange_tokens)
+    app.router.add_post("/api/ai/transcribe", api_ai_transcribe)
 
     # Messenger
     app.router.add_get("/api/chats", api_chats_list)
