@@ -4455,16 +4455,22 @@ def parse_ad_layout(raw_json: Any) -> dict[str, Any]:
     ads_in = parsed.get("ads")
     ads_out: list[dict[str, Any]] = []
     if isinstance(ads_in, list):
-        for idx, a in enumerate(ads_in[:20]):
+        for idx, a in enumerate(ads_in[:40]):
             if not isinstance(a, dict):
                 continue
             aid = re.sub(r"[^a-zA-Z0-9_-]", "", str(a.get("id") or f"ad_{idx+1}"))[:40] or f"ad_{idx+1}"
             tab = str(a.get("tab") or "all").strip().lower()
-            if tab not in ("ai", "subscriptions", "settings", "all"):
+            if tab not in ("ai", "subscriptions", "settings", "admin", "all"):
                 tab = "all"
+            slot_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(a.get("slot") or ""))[:64]
+            kind = str(a.get("kind") or "custom").strip().lower()
+            if kind not in ("custom", "empty"):
+                kind = "custom"
             ad_obj: dict[str, Any] = {
                 "id": aid,
                 "tab": tab,
+                "slot": slot_id,
+                "kind": kind,
                 "title": str(a.get("title") or "").strip()[:140],
                 "text": str(a.get("text") or "").strip()[:500],
                 "imageUrl": str(a.get("imageUrl") or "").strip()[:120000],
@@ -11430,7 +11436,7 @@ body.light-theme .sub-qchip{background:#F1F5F9}
 .sub-qchip.act-stars{border-color:#8B5CF6;background:rgba(91,33,182,.26);color:#DDD6FE}
 .btn-stars-soft{background:linear-gradient(135deg,#431886,#5B21B6);color:#F5F3FF;border:1px solid rgba(167,139,250,.38);box-shadow:0 6px 18px rgba(91,33,182,.32)}
 
-/* Study-AI Logo Cutout + Admin Visual Ad & Block Layout Editor */
+/* Study-AI Logo Cutout + Prepared Ad Slots & Manager */
 .gdz-ai-logo-img{width:28px;height:28px;object-fit:contain;flex-shrink:0;display:block;filter:drop-shadow(0 0 8px rgba(56,189,248,.35))}
 .ad-slot-card{border-radius:18px;padding:12px 14px;background:rgba(6,9,17,.88);border:1px dashed rgba(139,92,246,.42);transition:transform .16s,border-color .2s;position:relative}
 .ad-placeholder-card{display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer}
@@ -11442,21 +11448,10 @@ body.light-theme .ad-slot-card{background:#FFFFFF;border-color:rgba(91,33,182,.3
   background:linear-gradient(135deg,#3B1877,#0D264D);color:#F5F3FF;border:1px solid rgba(167,139,250,.55);
   box-shadow:0 10px 28px rgba(0,0,0,.65);font-size:12px;font-weight:800;cursor:pointer;transition:transform .16s}
 .admin-ad-fab:active{transform:translateY(-50%) scale(.95)}
-.admin-ad-toolbar{position:fixed;top:calc(8px + var(--safe-t));left:10px;right:10px;z-index:85;border-radius:18px;padding:10px 12px;
-  background:rgba(5,7,14,.96);border:1.5px solid rgba(167,139,250,.65);box-shadow:0 16px 38px rgba(0,0,0,.78);
-  backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);display:flex;flex-direction:column;gap:8px}
-body.light-theme .admin-ad-toolbar{background:rgba(255,255,255,.97);color:#0F172A}
-[data-blk-id]{position:relative}
-[data-blk-id].ad-edit-blk{outline:1.5px dashed rgba(56,189,248,.58);outline-offset:2px;touch-action:none;user-select:none;-webkit-user-select:none;cursor:grab}
-[data-blk-id].ad-edit-blk.ad-edit-selected{outline:2px solid #A78BFA;box-shadow:0 0 0 3px rgba(167,139,250,.28),0 14px 30px rgba(0,0,0,.55)!important}
-.ad-resize-handle{position:absolute;right:4px;bottom:4px;width:22px;height:22px;border-radius:7px;z-index:30;
-  background:linear-gradient(135deg,#3B1877,#0D264D);border:1px solid rgba(224,242,254,.65);color:#E0F2FE;
-  display:flex;align-items:center;justify-content:center;font-size:12px;cursor:nwse-resize;touch-action:none}
-[data-blk-resized]{max-width:100%}
-[data-blk-resized] .row,[data-blk-resized] .between{flex-wrap:wrap}
-[data-blk-resized] .btn,[data-blk-resized] .chip,[data-blk-resized] .icon-circle,[data-blk-resized] .badge{flex-shrink:0;white-space:nowrap}
-body.ad-editing .screen-scroll{padding-top:calc(112px + var(--safe-t))}
+.ad-mgr-slot{border-radius:16px;padding:12px;background:rgba(5,7,14,.84);border:1px solid var(--border);display:flex;flex-direction:column;gap:8px}
+.ad-mgr-item{border-radius:12px;padding:9px 10px;background:rgba(13,20,38,.78);border:1px solid rgba(167,139,250,.28);display:flex;flex-direction:column;gap:6px}
 .ad-item-img{width:100%;max-height:140px;object-fit:cover;border-radius:12px}
+.ad-btn-row{display:flex;flex-wrap:wrap;gap:6px}
 
 /* Liquid Glass Voice Droplet Overlay */
 .voice-backdrop{position:fixed;inset:0;z-index:210;background:rgba(2,3,7,.68);display:flex;flex-direction:column;justify-content:flex-end;
@@ -11548,8 +11543,6 @@ const S = {
   subExCoins: 5,
   subCoinsRub: 50,
   subCoinsStars: 25,
-  adEditMode: false,
-  adSelectedBlk: '',
   _adDraft: null,
 };
 
@@ -16581,6 +16574,7 @@ function renderAdminHubScreen(container){
       ${(u.isAdmin||p.viewSecurityCode)?`<div class="gcard pressable between" data-blk-id="adm_menu_security" onclick="openAdminSection('security')"><div><b class="row" style="gap:6px">${ic('lock',16,'#22D3EE')}<span>Код безопасности</span></b><div class="muted">Поиск пользователя по маске 5-значного кода</div></div>${ic('arrowR',16,'var(--muted)')}</div>`:''}
       ${u.isAdmin?`<div class="gcard pressable between" data-blk-id="adm_menu_shop" onclick="openAdminSection('shop')"><div><b class="row" style="gap:6px">${ic('palette',16,'#A78BFA')}<span>Магазин фонов</span></b><div class="muted">Загрузка статичных, GIF и лимитированных фонов</div></div>${ic('arrowR',16,'var(--muted)')}</div>`:''}
       ${(u.isAdmin||p.answerSupportTickets||p.viewTechSupport)?`<div class="gcard pressable between" data-blk-id="adm_menu_support" onclick="openAdminSection('support')"><div><b class="row" style="gap:6px">${ic('headphones',16,'#38BDF8')}<span>Техподдержка</span></b><div class="muted">Жалобы, обжалования и тех. раздел</div></div>${ic('arrowR',16,'var(--muted)')}</div>`:''}
+      ${u.isAdmin?`<div class="gcard pressable between" data-blk-id="adm_menu_ads" style="border-color:rgba(167,139,250,.45)" onclick="openAdminAdsManagerModal()"><div><b class="row" style="gap:6px">${ic('sparkles',16,'#C4B5FD')}<span>Рекламные места</span></b><div class="muted">Заготовленные слоты, баннеры и пустые блоки рекламы</div></div>${ic('arrowR',16,'var(--muted)')}</div>`:''}
       <div class="gcard pressable between" data-blk-id="adm_menu_special" onclick="openAdminSection('special')"><div><b class="row" style="gap:6px">${ic('bolt',16,'#FACC15')}<span>Спец.действия</span></b><div class="muted">Тех.режим, модели ИИ, тарифы и токены, фоны, прайс, сброс Super-Admin</div></div>${ic('arrowR',16,'var(--muted)')}</div>
       ${renderAdSlotsHtml('admin', ['adm_ad_1'])}
     </div>`;
@@ -17443,18 +17437,26 @@ async function switchTab(tabId){
 }
 
 // ============================================================================
-// VISUAL AD SLOTS & ADMIN ARBITRARY BLOCK LAYOUT EDITOR
+// PREPARED AD SLOTS & ADMIN AD SLOTS MANAGER (NO ARBITRARY DRAG / SAFE TAPS)
 // ============================================================================
-function _getAdLayout(){
-  const raw = (S.adEditMode && S._adDraft) ? S._adDraft : ((S.settings && S.settings.adLayout) || {});
+const AD_SLOTS = [
+  { id:'ai_ad_1', tab:'ai', label:'Экран ИИ • Стартовый блок' },
+  { id:'sub_ad_top', tab:'subscriptions', label:'Подписки • Верх (под тарифом)' },
+  { id:'sub_ad_bottom', tab:'subscriptions', label:'Подписки • Низ экрана' },
+  { id:'set_ad_top', tab:'settings', label:'Настройки • Под профилем' },
+  { id:'set_ad_bottom', tab:'settings', label:'Настройки • Низ экрана' },
+  { id:'adm_ad_1', tab:'admin', label:'Админка • Низ меню' },
+];
+function _getAdLayout(useDraft=false){
+  const raw = (useDraft && S._adDraft) ? S._adDraft : ((S.settings && S.settings.adLayout) || {});
   return {
     placeholderEnabled: raw.placeholderEnabled !== false,
     blocks: (raw.blocks && typeof raw.blocks === 'object' && !Array.isArray(raw.blocks)) ? raw.blocks : {},
     ads: Array.isArray(raw.ads) ? raw.ads : [],
   };
 }
-function _ensureAdDraft(){
-  if (!S._adDraft){
+function _ensureAdDraft(reset=false){
+  if (reset || !S._adDraft){
     const cur = (S.settings && S.settings.adLayout) || { placeholderEnabled:true, blocks:{}, ads:[] };
     S._adDraft = JSON.parse(JSON.stringify(cur));
     if (!S._adDraft.blocks || typeof S._adDraft.blocks !== 'object') S._adDraft.blocks = {};
@@ -17463,12 +17465,18 @@ function _ensureAdDraft(){
   }
   return S._adDraft;
 }
+function _slotMatchAd(a, slotId, tab){
+  const sid = String(slotId || '');
+  const adSlot = String(a.slot || '');
+  if (adSlot) return adSlot === sid;
+  const t = String(a.tab || 'all').toLowerCase();
+  const normTab = String(tab || '').toLowerCase();
+  return (t === normTab && /top|ai_ad_1|adm_ad_1/.test(sid)) || (t === 'all' && /top|ai_ad_1|adm_ad_1/.test(sid));
+}
 function onAdPlaceholderClick(){
-  if (S.adEditMode) return;
   openSupportModal(null, 'Рекламное предложение', 'Здравствуйте! Хочу разместить рекламу в GDZai.');
 }
 function onCustomAdClick(adId, url){
-  if (S.adEditMode) return;
   const u = String(url || '').trim();
   if (!u) return openSupportModal(null, 'Рекламное предложение', 'Здравствуйте! Интересует рекламный блок в GDZai.');
   if (tgApp && typeof tgApp.openLink === 'function' && /^https?:/i.test(u)){
@@ -17476,159 +17484,230 @@ function onCustomAdClick(adId, url){
   }
   try{ window.open(u, '_blank', 'noopener'); }catch(_){ window.location.href = u; }
 }
+function _renderEmptyPlaceholderCardHtml(slotId, subText='', btnLbl=''){
+  const sub = subText || 'Нажмите, чтобы написать в поддержку по поводу размещения';
+  const btn = btnLbl || 'Разместить';
+  return `<div class="ad-slot-card ad-placeholder-card" data-blk-id="${esc(slotId)}" onclick="onAdPlaceholderClick()">
+    <div class="row" style="gap:10px;flex:1;min-width:0">
+      <div class="icon-circle" style="width:36px;height:36px;background:rgba(91,33,182,.28);border-color:rgba(167,139,250,.45)">${ic('sparkles',16,'#C4B5FD')}</div>
+      <div style="min-width:0">
+        <div style="font-size:13.5px;font-weight:800">Здесь может быть ваша реклама</div>
+        <div class="muted" style="font-size:11.5px">${esc(sub)}</div>
+      </div>
+    </div>
+    <span class="btn btn-purple btn-sm" style="min-height:30px;padding:0 10px;font-size:11.5px;flex-shrink:0">${esc(btn)}</span>
+  </div>`;
+}
 function renderAdSlotsHtml(tab, slotIds=[]){
-  const lay = _getAdLayout();
+  const lay = _getAdLayout(false);
   const normTab = String(tab || 'all').toLowerCase();
-  const customAds = lay.ads.filter(a => {
-    const t = String(a.tab || 'all').toLowerCase();
-    const matchTab = (t === normTab) || (t === 'all' && (!slotIds.length || /top|ai_ad_1|adm_ad_1/.test(slotIds[0]||'')));
-    return matchTab && (a.active !== false || S.adEditMode);
-  });
-  const activeCustom = customAds.filter(a => a.active !== false);
-  let html = customAds.map(a=>{
-    const bid = 'ad_' + String(a.id || '');
-    const safeUrl = /^https?:\/\//i.test(a.linkUrl||'') ? a.linkUrl : '';
-    const imgOk = /^(https?:\/\/|data:image\/|\/)/i.test(a.imageUrl||'');
-    return `<div class="ad-slot-card ad-custom-card col" data-blk-id="${esc(bid)}" style="gap:8px;${a.active===false?'opacity:.55;border-style:dashed':''}">
-      <div class="between" style="gap:6px">
-        <span class="badge" style="background:rgba(91,33,182,.35);color:#EDE9FE;border:1px solid rgba(167,139,250,.45)">${a.active===false?'Скрытая реклама':'Реклама'}</span>
-        ${S.adEditMode?`<button type="button" class="btn btn-purple btn-sm" style="min-height:26px;padding:0 9px;font-size:11px" onclick="event.stopPropagation();openAdItemModal('${esc(a.id)}','${esc(normTab)}')">Изм.</button>`:''}
-      </div>
-      ${imgOk?`<img src="${esc(a.imageUrl)}" class="ad-item-img" alt=""/>`:''}
-      ${a.title?`<div style="font-size:14.5px;font-weight:800;line-height:1.25">${esc(a.title)}</div>`:''}
-      ${a.text?`<div class="muted" style="font-size:12.5px;line-height:1.4;white-space:pre-line">${esc(a.text)}</div>`:''}
-      ${(safeUrl || a.btnText)?`<div class="ad-btn-row"><button type="button" class="btn btn-purple btn-sm" style="width:100%" onclick="onCustomAdClick('${esc(a.id)}','${esc(safeUrl)}')"><span>${esc(a.btnText||'Подробнее')}</span>${ic('arrowR',13,'#EDE9FE')}</button></div>`:''}
-    </div>`;
-  }).join('');
-
-  const showPlaceholder = lay.placeholderEnabled !== false && (activeCustom.length === 0 || S.adEditMode);
-  if (showPlaceholder){
-    const sid = slotIds[0] || (normTab + '_ad_slot');
-    html += `<div class="ad-slot-card ad-placeholder-card" data-blk-id="${esc(sid)}" onclick="onAdPlaceholderClick()">
-      <div class="row" style="gap:10px;flex:1;min-width:0">
-        <div class="icon-circle" style="width:36px;height:36px;background:rgba(91,33,182,.28);border-color:rgba(167,139,250,.45)">${ic('sparkles',16,'#C4B5FD')}</div>
-        <div style="min-width:0">
-          <div style="font-size:13.5px;font-weight:800">Здесь может быть ваша реклама</div>
-          <div class="muted" style="font-size:11.5px">Нажмите, чтобы написать в поддержку по поводу размещения</div>
-        </div>
-      </div>
-      <span class="btn btn-purple btn-sm" style="min-height:30px;padding:0 10px;font-size:11.5px">Разместить</span>
-    </div>`;
-  }
-  return html;
-}
-function toggleAdminAdEdit(on){
-  if (!S.user?.isAdmin) return;
-  if (on){
-    _ensureAdDraft();
-    S.adEditMode = true;
-    S.adSelectedBlk = '';
-    if (S.tab === 'admin' && S.adminSection !== 'menu') S.adminSection = 'menu';
-  } else {
-    S.adEditMode = false;
-    S.adSelectedBlk = '';
-    S._adDraft = null;
-  }
-  document.body.classList.toggle('ad-editing', !!S.adEditMode);
-  render();
-}
-function _getBlkCfgRef(bid, create=false){
-  const lay = _getAdLayout();
-  if (!bid) return null;
-  if (bid.startsWith('ad_')){
-    const aid = bid.slice(3);
-    const ad = (lay.ads || []).find(x=>String(x.id)===aid);
-    return ad || null;
-  }
-  if (!lay.blocks[bid] && create) lay.blocks[bid] = {};
-  return lay.blocks[bid] || null;
-}
-function adjSelectedBlkZ(delta){
-  const bid = S.adSelectedBlk;
-  if (!bid) return toast('Сначала выберите блок нажатием', 'err');
-  _ensureAdDraft();
-  const cfg = _getBlkCfgRef(bid, true);
-  if (!cfg) return;
-  cfg.z = Math.max(-5, Math.min(50, Number(cfg.z || 0) + delta));
-  const stage = document.getElementById('tabStage');
-  if (stage) applyBlockLayoutStyles(stage);
-  renderAdminAdUi();
-}
-function toggleSelectedBlkHidden(){
-  const bid = S.adSelectedBlk;
-  if (!bid) return toast('Сначала выберите блок нажатием', 'err');
-  _ensureAdDraft();
-  if (bid.startsWith('ad_')){
-    const ad = _getBlkCfgRef(bid, false);
-    if (ad) ad.active = !(ad.active !== false);
-  } else {
-    const cfg = _getBlkCfgRef(bid, true);
-    if (cfg) cfg.hidden = !cfg.hidden;
-  }
-  render();
-}
-function togglePlaceholderSlot(){
-  const d = _ensureAdDraft();
-  d.placeholderEnabled = !(d.placeholderEnabled !== false);
-  render();
-}
-function resetSelectedOrAllBlkLayout(){
-  const d = _ensureAdDraft();
-  if (S.adSelectedBlk){
-    const bid = S.adSelectedBlk;
-    if (bid.startsWith('ad_')){
-      const ad = _getBlkCfgRef(bid, false);
-      if (ad){ delete ad.dx; delete ad.dy; delete ad.w; delete ad.h; delete ad.z; }
-    } else if (d.blocks && d.blocks[bid]){
-      delete d.blocks[bid];
+  const list = (Array.isArray(slotIds) && slotIds.length) ? slotIds : [normTab + '_ad_slot'];
+  return list.map(sid=>{
+    const blkCfg = (lay.blocks || {})[sid] || {};
+    if (blkCfg.hidden) return '';
+    const matched = lay.ads.filter(a => _slotMatchAd(a, sid, normTab) && a.active !== false);
+    if (matched.length){
+      return matched.map(a=>{
+        const isEmptyKind = String(a.kind || 'custom') === 'empty' || (!a.title && !a.text && !a.imageUrl && !a.linkUrl);
+        if (isEmptyKind){
+          return _renderEmptyPlaceholderCardHtml('ad_' + a.id, a.text || '', a.btnText || '');
+        }
+        const safeUrl = /^https?:\/\//i.test(a.linkUrl||'') ? a.linkUrl : '';
+        const imgOk = /^(https?:\/\/|data:image\/|\/)/i.test(a.imageUrl||'');
+        return `<div class="ad-slot-card ad-custom-card col" data-blk-id="ad_${esc(a.id)}" style="gap:8px">
+          <div class="between" style="gap:6px">
+            <span class="badge" style="background:rgba(91,33,182,.35);color:#EDE9FE;border:1px solid rgba(167,139,250,.45)">Реклама</span>
+          </div>
+          ${imgOk?`<img src="${esc(a.imageUrl)}" class="ad-item-img" alt=""/>`:''}
+          ${a.title?`<div style="font-size:14.5px;font-weight:800;line-height:1.25">${esc(a.title)}</div>`:''}
+          ${a.text?`<div class="muted" style="font-size:12.5px;line-height:1.4;white-space:pre-line">${esc(a.text)}</div>`:''}
+          ${(safeUrl || a.btnText)?`<div class="ad-btn-row"><button type="button" class="btn btn-purple btn-sm" style="width:100%" onclick="onCustomAdClick('${esc(a.id)}','${esc(safeUrl)}')"><span>${esc(a.btnText||'Подробнее')}</span>${ic('arrowR',13,'#EDE9FE')}</button></div>`:''}
+        </div>`;
+      }).join('');
     }
-    toast('Позиция блока сброшена');
-  } else {
-    d.blocks = {};
-    (d.ads||[]).forEach(a=>{ delete a.dx; delete a.dy; delete a.w; delete a.h; delete a.z; });
-    d.placeholderEnabled = true;
-    toast('Макет сброшен к стандарту');
-  }
-  render();
+    if (lay.placeholderEnabled !== false){
+      return _renderEmptyPlaceholderCardHtml(sid);
+    }
+    return '';
+  }).join('');
+}
+
+function toggleAdSlotHidden(slotId){
+  const d = _ensureAdDraft();
+  if (!d.blocks[slotId]) d.blocks[slotId] = {};
+  d.blocks[slotId].hidden = !d.blocks[slotId].hidden;
+  renderAdminAdsManagerModal();
+}
+function addEmptyAdBlockToSlot(slotId){
+  const d = _ensureAdDraft();
+  const slotObj = AD_SLOTS.find(s=>s.id===slotId) || { id: slotId, tab: 'all' };
+  if (!d.blocks[slotId]) d.blocks[slotId] = {};
+  d.blocks[slotId].hidden = false;
+  d.ads.push({
+    id: 'empty_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2,5),
+    tab: slotObj.tab,
+    slot: slotId,
+    kind: 'empty',
+    title: '',
+    text: '',
+    imageUrl: '',
+    linkUrl: '',
+    btnText: 'Разместить',
+    active: true,
+  });
+  toast('Пустой рекламный блок добавлен');
+  renderAdminAdsManagerModal();
+}
+function clearAdSlotItems(slotId){
+  const d = _ensureAdDraft();
+  const slotObj = AD_SLOTS.find(s=>s.id===slotId) || { id: slotId, tab: 'all' };
+  d.ads = (d.ads || []).filter(a => !_slotMatchAd(a, slotId, slotObj.tab));
+  toast('Блоки убраны из слота');
+  renderAdminAdsManagerModal();
+}
+function toggleAdItemActive(adId){
+  const d = _ensureAdDraft();
+  const item = (d.ads || []).find(a=>String(a.id)===String(adId));
+  if (!item) return;
+  item.active = !(item.active !== false);
+  renderAdminAdsManagerModal();
+}
+function deleteAdItemFromDraft(adId){
+  const d = _ensureAdDraft();
+  d.ads = (d.ads || []).filter(a=>String(a.id)!==String(adId));
+  renderAdminAdsManagerModal();
+}
+function toggleGlobalAdPlaceholderDraft(checked){
+  const d = _ensureAdDraft();
+  d.placeholderEnabled = !!checked;
+  renderAdminAdsManagerModal();
 }
 async function saveAdminAdLayout(){
   const d = _ensureAdDraft();
   try{
     const r = await api('/api/mini-admin/settings', { method:'POST', body:JSON.stringify({ adLayout: d }) });
     if (r.settings) S.settings = r.settings;
-    S.adEditMode = false;
-    S.adSelectedBlk = '';
     S._adDraft = null;
-    document.body.classList.remove('ad-editing');
-    toast('Макет и реклама сохранены', 'gold');
+    closeModal(true);
+    toast('Настройки рекламы сохранены', 'gold');
     render();
   }catch(e){ toast(e.message || 'Ошибка сохранения', 'err'); }
 }
-function openAdItemModal(adId='', defaultTab='all'){
+function closeAdminAdsManagerDiscard(){
+  S._adDraft = null;
+  closeModal();
+}
+function openAdminAdsManagerModal(){
   if (!S.user?.isAdmin) return;
-  const d = _ensureAdDraft();
-  const existing = adId ? (d.ads||[]).find(a=>String(a.id)===String(adId)) : null;
-  const a = existing || { id: '', tab: defaultTab || 'all', title: '', text: '', imageUrl: '', linkUrl: '', btnText: 'Подробнее', active: true };
+  _ensureAdDraft(true);
+  renderAdminAdsManagerModal();
+}
+function renderAdminAdsManagerModal(){
+  if (!S.user?.isAdmin) return;
+  const d = _ensureAdDraft(false);
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
-    <div class="modal-hdr"><b class="row" style="gap:6px">${ic('sparkles',16,'#A78BFA')}<span>${existing?'Редактировать рекламу':'Добавить рекламу'}</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
+    <div class="modal-hdr"><b class="row" style="gap:6px">${ic('sparkles',16,'#C4B5FD')}<span>Рекламные места</span></b><button class="btn btn-ghost btn-sm" onclick="closeAdminAdsManagerDiscard()">${ic('close',14)}</button></div>
     <div class="modal-body col" style="gap:10px">
-      <div class="muted">Где показывать:</div>
-      <select id="adTabSel" class="sel">
-        <option value="all" ${a.tab==='all'?'selected':''}>На всех основных экранах</option>
-        <option value="subscriptions" ${a.tab==='subscriptions'?'selected':''}>Подписки</option>
-        <option value="settings" ${a.tab==='settings'?'selected':''}>Настройки</option>
-        <option value="ai" ${a.tab==='ai'?'selected':''}>Экран ИИ</option>
+      <div class="muted" style="font-size:12px;line-height:1.4">Выберите одно из заготовленных мест на экранах, чтобы показать/скрыть слот, добавить рекламный баннер или пустой блок «Здесь может быть ваша реклама». Обычные блоки интерфейса зафиксированы.</div>
+      <label class="gcard between" style="cursor:pointer;padding:10px 12px">
+        <div class="col" style="gap:2px;flex:1">
+          <b style="font-size:13px">Автозаглушка в пустых видимых местах</b>
+          <div class="muted" style="font-size:11px">Если включено — свободные видимые слоты автоматически показывают «Здесь может быть ваша реклама»</div>
+        </div>
+        ${renderToggleHtml('onchange="toggleGlobalAdPlaceholderDraft(this.checked)"', d.placeholderEnabled!==false)}
+      </label>
+
+      ${AD_SLOTS.map(slot=>{
+        const isHidden = !!(d.blocks && d.blocks[slot.id] && d.blocks[slot.id].hidden);
+        const slotAds = (d.ads || []).filter(a => _slotMatchAd(a, slot.id, slot.tab));
+        const activeCount = slotAds.filter(a => a.active !== false).length;
+        let statusLbl = 'Пусто';
+        let statusCol = '#94A3B8';
+        if (isHidden){ statusLbl = 'Место скрыто'; statusCol = '#FCA5A5'; }
+        else if (activeCount > 0){ statusLbl = `Блоков: ${activeCount}`; statusCol = '#6EE7B7'; }
+        else if (d.placeholderEnabled !== false){ statusLbl = 'Автозаглушка'; statusCol = '#C4B5FD'; }
+        return `<div class="ad-mgr-slot">
+          <div class="between" style="gap:6px">
+            <b style="font-size:13px">${esc(slot.label)}</b>
+            <span class="badge" style="color:${statusCol};border:1px solid rgba(255,255,255,.12)">${esc(statusLbl)}</span>
+          </div>
+          <div class="wrap" style="gap:6px">
+            <button type="button" class="btn btn-ghost btn-sm" style="min-height:30px;padding:0 9px;font-size:11.5px" onclick="toggleAdSlotHidden('${esc(slot.id)}')">${isHidden?'Показать место':'Скрыть место'}</button>
+            <button type="button" class="btn btn-purple btn-sm" style="min-height:30px;padding:0 9px;font-size:11.5px" onclick="addEmptyAdBlockToSlot('${esc(slot.id)}')">+ Пустой блок</button>
+            <button type="button" class="btn btn-cyan btn-sm" style="min-height:30px;padding:0 9px;font-size:11.5px" onclick="openAdItemModal('','${esc(slot.id)}')">+ Реклама</button>
+            ${slotAds.length?`<button type="button" class="btn btn-danger btn-sm" style="min-height:30px;padding:0 9px;font-size:11.5px" onclick="clearAdSlotItems('${esc(slot.id)}')">Убрать оттуда</button>`:''}
+          </div>
+          ${slotAds.length ? `<div class="col" style="gap:6px;margin-top:2px">
+            ${slotAds.map(a=>{
+              const isEmp = String(a.kind||'custom') === 'empty' || (!a.title && !a.text && !a.imageUrl && !a.linkUrl);
+              const act = a.active !== false;
+              const titleTxt = isEmp ? 'Пустой блок: «Здесь может быть ваша реклама»' : (a.title || a.text || 'Баннер');
+              return `<div class="ad-mgr-item" style="${act?'':'opacity:.62'}">
+                <div class="between" style="gap:6px">
+                  <div style="min-width:0;flex:1">
+                    <div style="font-size:12.5px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(titleTxt)}</div>
+                    <div class="muted" style="font-size:11px">${isEmp?'Заглушка':'Рекламный баннер'} • ${act?'Показан':'Скрыт'}</div>
+                  </div>
+                </div>
+                <div class="wrap" style="gap:6px">
+                  <button type="button" class="btn btn-ghost btn-sm" style="min-height:27px;padding:0 8px;font-size:11px" onclick="toggleAdItemActive('${esc(a.id)}')">${act?'Скрыть':'Показать'}</button>
+                  <button type="button" class="btn btn-purple btn-sm" style="min-height:27px;padding:0 8px;font-size:11px" onclick="openAdItemModal('${esc(a.id)}','${esc(slot.id)}')">Изм.</button>
+                  <button type="button" class="btn btn-danger btn-sm" style="min-height:27px;padding:0 8px;font-size:11px" onclick="deleteAdItemFromDraft('${esc(a.id)}')">Удалить</button>
+                </div>
+              </div>`;
+            }).join('')}
+          </div>` : ''}
+        </div>`;
+      }).join('')}
+
+      <div class="row" style="gap:8px;padding-top:4px">
+        <button type="button" class="btn btn-ghost" style="flex:1" onclick="closeAdminAdsManagerDiscard()">Отмена</button>
+        <button type="button" class="btn btn-cyan" style="flex:1.4" onclick="saveAdminAdLayout()">Сохранить</button>
+      </div>
+    </div>
+  </div>`);
+}
+
+function openAdItemModal(adId='', defaultSlot='sub_ad_top'){
+  if (!S.user?.isAdmin) return;
+  const d = _ensureAdDraft(false);
+  const existing = adId ? (d.ads||[]).find(a=>String(a.id)===String(adId)) : null;
+  const fallbackSlot = AD_SLOTS.find(s=>s.id===defaultSlot) ? defaultSlot : (AD_SLOTS.find(s=>s.tab===defaultSlot)?.id || 'sub_ad_top');
+  const a = existing || { id:'', slot:fallbackSlot, tab:(AD_SLOTS.find(s=>s.id===fallbackSlot)?.tab||'subscriptions'), kind:'custom', title:'', text:'', imageUrl:'', linkUrl:'', btnText:'Подробнее', active:true };
+  const curSlot = a.slot || (AD_SLOTS.find(s=>s.tab===a.tab)?.id || fallbackSlot);
+  const curKind = (String(a.kind||'custom') === 'empty' || (!a.title && !a.text && !a.imageUrl && !a.linkUrl && existing)) ? 'empty' : 'custom';
+
+  openModal(`<div class="modal-sheet">
+    <div class="sheet-handle"></div>
+    <div class="modal-hdr">
+      <div class="row" style="gap:6px">
+        <button type="button" class="btn btn-ghost btn-sm" style="min-height:30px;padding:0 8px" onclick="renderAdminAdsManagerModal()">${ic('arrowL',14)}</button>
+        <b class="row" style="gap:6px">${ic('sparkles',16,'#A78BFA')}<span>${existing?'Редактировать блок':'Добавить блок рекламы'}</span></b>
+      </div>
+      <button class="btn btn-ghost btn-sm" onclick="renderAdminAdsManagerModal()">${ic('close',14)}</button>
+    </div>
+    <div class="modal-body col" style="gap:10px">
+      <div class="muted">Заготовленное место:</div>
+      <select id="adSlotSel" class="sel">
+        ${AD_SLOTS.map(s=>`<option value="${esc(s.id)}" ${curSlot===s.id?'selected':''}>${esc(s.label)}</option>`).join('')}
       </select>
-      <input id="adTitleInp" class="inp" placeholder="Заголовок рекламы" value="${esc(a.title||'')}"/>
-      <textarea id="adTextInp" class="txtarea" rows="3" placeholder="Текст рекламного объявления...">${esc(a.text||'')}</textarea>
-      <input id="adImgInp" class="inp" placeholder="URL картинки (необязательно)" value="${esc(a.imageUrl||'')}"/>
-      <input id="adLinkInp" class="inp" placeholder="Ссылка https://... (необязательно)" value="${esc(a.linkUrl||'')}"/>
-      <input id="adBtnInp" class="inp" placeholder="Текст кнопки (напр. Перейти)" value="${esc(a.btnText||'')}"/>
-      <label class="between" style="cursor:pointer"><span>Активна (показывать пользователям)</span>${renderToggleHtml('id="adActiveChk"', a.active!==false)}</label>
+      <div class="muted">Тип блока:</div>
+      <select id="adKindSel" class="sel" onchange="const emp=this.value==='empty';document.getElementById('adBannerFields').style.display=emp?'none':'flex'">
+        <option value="custom" ${curKind==='custom'?'selected':''}>Рекламный баннер</option>
+        <option value="empty" ${curKind==='empty'?'selected':''}>Пустой блок («Здесь может быть ваша реклама»)</option>
+      </select>
+      <div id="adBannerFields" class="col" style="gap:10px;display:${curKind==='empty'?'none':'flex'}">
+        <input id="adTitleInp" class="inp" placeholder="Заголовок рекламы" value="${esc(a.title||'')}"/>
+        <textarea id="adTextInp" class="txtarea" rows="3" placeholder="Текст рекламного объявления...">${esc(a.text||'')}</textarea>
+        <input id="adImgInp" class="inp" placeholder="URL картинки (необязательно)" value="${esc(a.imageUrl||'')}"/>
+        <input id="adLinkInp" class="inp" placeholder="Ссылка https://... (необязательно)" value="${esc(a.linkUrl||'')}"/>
+        <input id="adBtnInp" class="inp" placeholder="Текст кнопки (напр. Перейти)" value="${esc(a.btnText||'')}"/>
+      </div>
+      <label class="between" style="cursor:pointer"><span>Показывать пользователям</span>${renderToggleHtml('id="adActiveChk"', a.active!==false)}</label>
       <div class="row" style="gap:8px">
         ${existing?`<button class="btn btn-danger btn-sm" id="adDelBtn">${ic('trash',14)}<span>Удалить</span></button>`:''}
-        <button class="btn btn-purple" style="flex:1" id="adSaveItemBtn">${existing?'Применить изменения':'Добавить баннер'}</button>
+        <button class="btn btn-purple" style="flex:1" id="adSaveItemBtn">${existing?'Применить':'Добавить в место'}</button>
       </div>
     </div>
   </div>`);
@@ -17636,183 +17715,37 @@ function openAdItemModal(adId='', defaultTab='all'){
   if (delBtn){
     delBtn.onclick = ()=>{
       d.ads = (d.ads||[]).filter(x=>String(x.id)!==String(adId));
-      if (S.adSelectedBlk === 'ad_' + adId) S.adSelectedBlk = '';
-      closeModal();
-      render();
+      renderAdminAdsManagerModal();
     };
   }
   document.getElementById('adSaveItemBtn').onclick = ()=>{
+    const slotId = document.getElementById('adSlotSel').value;
+    const slotObj = AD_SLOTS.find(s=>s.id===slotId) || { id:slotId, tab:'all' };
+    const kind = document.getElementById('adKindSel').value === 'empty' ? 'empty' : 'custom';
     const obj = {
       id: existing ? existing.id : ('ad_' + Date.now().toString(36)),
-      tab: document.getElementById('adTabSel').value,
-      title: document.getElementById('adTitleInp').value.trim(),
-      text: document.getElementById('adTextInp').value.trim(),
-      imageUrl: document.getElementById('adImgInp').value.trim(),
-      linkUrl: document.getElementById('adLinkInp').value.trim(),
-      btnText: document.getElementById('adBtnInp').value.trim() || 'Подробнее',
+      slot: slotId,
+      tab: slotObj.tab,
+      kind,
+      title: kind === 'empty' ? '' : document.getElementById('adTitleInp').value.trim(),
+      text: kind === 'empty' ? '' : document.getElementById('adTextInp').value.trim(),
+      imageUrl: kind === 'empty' ? '' : document.getElementById('adImgInp').value.trim(),
+      linkUrl: kind === 'empty' ? '' : document.getElementById('adLinkInp').value.trim(),
+      btnText: kind === 'empty' ? 'Разместить' : (document.getElementById('adBtnInp').value.trim() || 'Подробнее'),
       active: !!document.getElementById('adActiveChk')?.checked,
     };
-    if (!obj.title && !obj.text && !obj.imageUrl) return toast('Добавьте заголовок, текст или картинку', 'err');
+    if (kind === 'custom' && !obj.title && !obj.text && !obj.imageUrl) return toast('Добавьте заголовок, текст или картинку (либо выберите «Пустой блок»)', 'err');
+    if (!d.blocks[slotId]) d.blocks[slotId] = {};
+    d.blocks[slotId].hidden = false;
     if (existing){
       Object.assign(existing, obj);
     } else {
       d.ads.push(obj);
-      S.adSelectedBlk = 'ad_' + obj.id;
     }
-    closeModal();
-    S.adEditMode = true;
-    document.body.classList.add('ad-editing');
-    render();
+    renderAdminAdsManagerModal();
   };
 }
-function applyBlockLayoutStyles(stage){
-  if (!stage) return;
-  const lay = _getAdLayout();
-  stage.querySelectorAll('[data-blk-id]').forEach(el=>{
-    const bid = el.getAttribute('data-blk-id');
-    const cfg = bid.startsWith('ad_') ? (lay.ads||[]).find(a=>('ad_'+a.id)===bid) : (lay.blocks||{})[bid];
-    el.classList.toggle('ad-edit-blk', !!S.adEditMode);
-    el.classList.toggle('ad-edit-selected', !!S.adEditMode && S.adSelectedBlk === bid);
-    const prevRh = el.querySelector('.ad-resize-handle');
-    if (prevRh) prevRh.remove();
-    if (S.adEditMode && S.adSelectedBlk === bid){
-      const rh = document.createElement('div');
-      rh.className = 'ad-resize-handle';
-      rh.title = 'Изменить размер';
-      rh.innerHTML = '↘';
-      el.appendChild(rh);
-    }
-    if (!cfg) return;
-    if (cfg.hidden){
-      if (S.adEditMode){ el.style.opacity = '0.38'; el.style.filter = 'grayscale(0.65)'; }
-      else { el.style.display = 'none'; return; }
-    }
-    const dx = Number(cfg.dx || 0), dy = Number(cfg.dy || 0);
-    if (dx || dy){
-      el.style.position = 'relative';
-      el.style.transform = `translate3d(${dx}px, ${dy}px, 0)`;
-    }
-    if (cfg.z){
-      el.style.position = 'relative';
-      el.style.zIndex = String(20 + Number(cfg.z));
-    }
-    if (Number(cfg.w || 0) > 0){
-      el.style.width = Number(cfg.w) + 'px';
-      el.style.maxWidth = '100%';
-      el.style.boxSizing = 'border-box';
-      el.setAttribute('data-blk-resized', '1');
-    }
-    if (Number(cfg.h || 0) > 0){
-      el.style.minHeight = Number(cfg.h) + 'px';
-      el.style.overflow = 'visible';
-      el.setAttribute('data-blk-resized', '1');
-    }
-  });
-}
-function initAdminAdDragAndResize(stage){
-  if (!stage || !S.adEditMode || !S.user?.isAdmin) return;
-  stage.querySelectorAll('[data-blk-id]').forEach(el=>{
-    if (el.getAttribute('data-ad-bound') === '1') return;
-    el.setAttribute('data-ad-bound', '1');
-    const bid = el.getAttribute('data-blk-id');
-    el.addEventListener('click', e=>{
-      if (!S.adEditMode) return;
-      if (e.target.closest('button') && (e.target.closest('button').onclick || '').toString().includes('openAdItemModal')) return;
-      e.preventDefault();
-      e.stopPropagation();
-      if (S.adSelectedBlk !== bid){
-        S.adSelectedBlk = bid;
-        applyBlockLayoutStyles(stage);
-        renderAdminAdUi();
-      }
-    }, true);
 
-    let mode = '', pid = null, sx = 0, sy = 0, baseDx = 0, baseDy = 0, baseW = 0, baseH = 0, moved = false;
-    el.addEventListener('pointerdown', e=>{
-      if (!S.adEditMode || (e.button !== undefined && e.button !== 0 && e.pointerType === 'mouse')) return;
-      if (e.target.closest('button') && (e.target.closest('button').getAttribute('onclick')||'').includes('openAdItemModal')) return;
-      pid = e.pointerId;
-      moved = false;
-      S.adSelectedBlk = bid;
-      _ensureAdDraft();
-      const cfg = _getBlkCfgRef(bid, true) || {};
-      const rect = el.getBoundingClientRect();
-      sx = e.clientX; sy = e.clientY;
-      baseDx = Number(cfg.dx || 0); baseDy = Number(cfg.dy || 0);
-      baseW = Number(cfg.w || rect.width); baseH = Number(cfg.h || rect.height);
-      mode = e.target.closest('.ad-resize-handle') ? 'resize' : 'drag';
-      try{ el.setPointerCapture?.(pid); }catch(_){}
-    });
-    el.addEventListener('pointermove', e=>{
-      if (pid === null || e.pointerId !== pid || !S.adEditMode) return;
-      const ddx = e.clientX - sx, ddy = e.clientY - sy;
-      if (!moved && (Math.abs(ddx) > 4 || Math.abs(ddy) > 4)){
-        moved = true;
-        applyBlockLayoutStyles(stage);
-        renderAdminAdUi();
-      }
-      if (!moved) return;
-      e.preventDefault();
-      const cfg = _getBlkCfgRef(bid, true);
-      if (!cfg) return;
-      if (mode === 'drag'){
-        cfg.dx = Math.round((baseDx + ddx) * 10) / 10;
-        cfg.dy = Math.round((baseDy + ddy) * 10) / 10;
-        el.style.position = 'relative';
-        el.style.transform = `translate3d(${cfg.dx}px, ${cfg.dy}px, 0)`;
-      } else if (mode === 'resize'){
-        const maxW = Math.max(220, window.innerWidth - 16);
-        cfg.w = Math.round(Math.max(130, Math.min(maxW, baseW + ddx)) * 10) / 10;
-        cfg.h = Math.round(Math.max(54, Math.min(900, baseH + ddy)) * 10) / 10;
-        el.style.width = cfg.w + 'px';
-        el.style.maxWidth = '100%';
-        el.style.minHeight = cfg.h + 'px';
-        el.style.overflow = 'visible';
-        el.setAttribute('data-blk-resized', '1');
-      }
-    });
-    const endPtr = e=>{
-      if (pid === null || e.pointerId !== pid) return;
-      try{ if (el.hasPointerCapture?.(pid)) el.releasePointerCapture(pid); }catch(_){}
-      pid = null; mode = '';
-      if (moved){ renderAdminAdUi(); }
-    };
-    el.addEventListener('pointerup', endPtr);
-    el.addEventListener('pointercancel', endPtr);
-
-    let pDistX = 0, pDistY = 0, pBaseW = 0, pBaseH = 0, pinching = false;
-    el.addEventListener('touchstart', e=>{
-      if (!S.adEditMode || e.touches.length !== 2) return;
-      e.preventDefault();
-      pinching = true;
-      S.adSelectedBlk = bid;
-      _ensureAdDraft();
-      const cfg = _getBlkCfgRef(bid, true) || {};
-      const rect = el.getBoundingClientRect();
-      pDistX = Math.max(20, Math.abs(e.touches[0].clientX - e.touches[1].clientX));
-      pDistY = Math.max(20, Math.abs(e.touches[0].clientY - e.touches[1].clientY));
-      pBaseW = Number(cfg.w || rect.width);
-      pBaseH = Number(cfg.h || rect.height);
-    }, { passive:false });
-    el.addEventListener('touchmove', e=>{
-      if (!pinching || !S.adEditMode || e.touches.length !== 2) return;
-      e.preventDefault();
-      const cfg = _getBlkCfgRef(bid, true);
-      if (!cfg) return;
-      const nx = Math.max(20, Math.abs(e.touches[0].clientX - e.touches[1].clientX));
-      const ny = Math.max(20, Math.abs(e.touches[0].clientY - e.touches[1].clientY));
-      const maxW = Math.max(220, window.innerWidth - 16);
-      cfg.w = Math.round(Math.max(130, Math.min(maxW, pBaseW * (nx / pDistX))) * 10) / 10;
-      cfg.h = Math.round(Math.max(54, Math.min(900, pBaseH * (ny / pDistY))) * 10) / 10;
-      el.style.width = cfg.w + 'px';
-      el.style.maxWidth = '100%';
-      el.style.minHeight = cfg.h + 'px';
-      el.style.overflow = 'visible';
-      el.setAttribute('data-blk-resized', '1');
-    }, { passive:false });
-    el.addEventListener('touchend', ()=>{ pinching = false; });
-  });
-}
 function renderAdminAdUi(){
   let host = document.getElementById('adminAdRoot');
   if (!host){
@@ -17821,38 +17754,8 @@ function renderAdminAdUi(){
     document.body.appendChild(host);
   }
   if (!S.user?.isAdmin){ host.innerHTML = ''; return; }
-  if (!S.adEditMode){
-    if (S.tab === 'admin' && S.adminSection !== 'menu'){ host.innerHTML = ''; return; }
-    host.innerHTML = `<button type="button" class="admin-ad-fab" onclick="toggleAdminAdEdit(true)">${ic('sliders',14,'#EDE9FE')}<span>Ред. рекламу</span></button>`;
-    return;
-  }
-  const lay = _getAdLayout();
-  const sel = S.adSelectedBlk || '';
-  const selCfg = sel ? _getBlkCfgRef(sel, false) : null;
-  const isCustomAd = sel.startsWith('ad_');
-  const isHidden = isCustomAd ? (selCfg && selCfg.active === false) : !!(selCfg && selCfg.hidden);
-  host.innerHTML = `<div class="admin-ad-toolbar">
-    <div class="between" style="gap:6px">
-      <div class="row" style="gap:6px;min-width:0">
-        ${ic('sliders',15,'#A78BFA')}
-        <b style="font-size:12.5px">Макет и реклама</b>
-        ${sel?`<span class="badge" style="background:rgba(167,139,250,.22);color:#EDE9FE">${esc(sel)}</span>`:`<span class="muted" style="font-size:11px">Нажмите на любой блок</span>`}
-      </div>
-      <div class="row" style="gap:4px;flex-shrink:0">
-        <button type="button" class="btn btn-ghost btn-sm" style="min-height:28px;padding:0 8px" title="Слой выше" onclick="adjSelectedBlkZ(1)">▲</button>
-        <button type="button" class="btn btn-ghost btn-sm" style="min-height:28px;padding:0 8px" title="Слой ниже" onclick="adjSelectedBlkZ(-1)">▼</button>
-        <button type="button" class="btn btn-ghost btn-sm" style="min-height:28px;padding:0 8px" onclick="toggleSelectedBlkHidden()">${isHidden?'Показать':'Скрыть'}</button>
-        ${isCustomAd?`<button type="button" class="btn btn-purple btn-sm" style="min-height:28px;padding:0 9px" onclick="openAdItemModal('${esc(sel.slice(3))}','${esc(S.tab)}')">Изм.</button>`:''}
-      </div>
-    </div>
-    <div class="wrap" style="gap:6px">
-      <button type="button" class="btn btn-purple btn-sm" style="min-height:31px;padding:0 10px" onclick="openAdItemModal('','${esc(S.tab)}')">${ic('plus',13,'#EDE9FE')}<span>Реклама</span></button>
-      <button type="button" class="btn btn-ghost btn-sm" style="min-height:31px;padding:0 9px" onclick="togglePlaceholderSlot()">${lay.placeholderEnabled!==false?'Слот: Вкл':'Слот: Выкл'}</button>
-      <button type="button" class="btn btn-ghost btn-sm" style="min-height:31px;padding:0 9px" onclick="resetSelectedOrAllBlkLayout()">Сброс</button>
-      <button type="button" class="btn btn-cyan btn-sm" style="min-height:31px;padding:0 11px;margin-left:auto" onclick="saveAdminAdLayout()">Сохранить</button>
-      <button type="button" class="btn btn-ghost btn-sm" style="min-height:31px;padding:0 9px" onclick="toggleAdminAdEdit(false)">${ic('close',13)}</button>
-    </div>
-  </div>`;
+  if (S.tab === 'admin' && S.adminSection !== 'menu'){ host.innerHTML = ''; return; }
+  host.innerHTML = `<button type="button" class="admin-ad-fab" onclick="openAdminAdsManagerModal()">${ic('sliders',14,'#EDE9FE')}<span>Реклама</span></button>`;
 }
 
 function render(){
@@ -17861,7 +17764,6 @@ function render(){
   closeRoomAttachPop();
   applyThemeAndGlass();
   syncTgBackButton();
-  document.body.classList.toggle('ad-editing', !!(S.user?.isAdmin && S.adEditMode));
   const root = document.getElementById('appRoot');
   if (!S.user) return renderAuthGate();
   if (S.user.isBanned && !S.user.isAdmin) return renderBlockedGate('ban');
@@ -17878,8 +17780,6 @@ function render(){
   else if (S.tab === 'subscriptions') renderSubscriptionsScreen(stage);
   else if (S.tab === 'admin' && S.user.hasAnyAdminHub) renderAdminHubScreen(stage);
   else { S.tab = 'ai'; renderAiScreen(stage); }
-  applyBlockLayoutStyles(stage);
-  initAdminAdDragAndResize(stage);
   renderAdminAdUi();
   syncBottomBar();
   bindFloatingInteractiveControls();
