@@ -42,8 +42,10 @@
 #      остаток токенов ИИ на месяц и лимит фото в сутки.
 #    - Выбор тарифа `Plus` или `Ultra` и срока `1 месяц` (30 дн.), `3 месяца` (90 дн.), `6 месяцев` (180 дн.).
 #    - Все цены ₽/мес, скидки `-X%` за 3 и 6 мес., лимиты токенов/мес, лимиты фото/день, ежедневный бонус монет (`dailyCoins`),
-#      курс обмена монет (`tokensPerCoin`), допуск режимов (`allowDetailedMode`, `allowBriefMode`), модели ИИ (`minTier: ALL | PLUS | ULTRA`,
-#      `enabled`, `hidden`) и параметры Режима Конспекта берутся из `banka_system_config.subscription_config_json` и `ai_models_json`.
+#      курс обмена монет (`tokensPerCoin`), допуск режимов (`allowDetailedMode`, `allowBriefMode`), модели ИИ (`briefTier` для
+#      Краткого режима и `detailedTier` для Развёрнутого режима: `ALL | PLUS | ULTRA | OFF`, плюс обратная совместимость через
+#      `minTier`, `enabled`, `hidden`) и параметры Режима Конспекта берутся из `banka_system_config.subscription_config_json`
+#      и `ai_models_json`.
 #    - Округление цен в ₽ (`floorRub` / `floor_rub_val`): если цена >= 1 ₽ — отбрасывается дробная часть вниз (`Math.floor`);
 #      если < 1 ₽ — минимум `0.01 ₽` с точностью до 2 знаков. Для сроков 3 и 6 мес. под общей ценой выводится пересчёт `X ₽/мес`,
 #      а в карточках Plus и Ultra выводится `от Y ₽/мес` и `от ★ Z/мес`.
@@ -121,6 +123,18 @@
 #      заголовки `#..######`, списки, таблицы Markdown, цитаты `>`, кастомные теги/выделения, LaTeX/KaTeX (`$...$`, `$$...$$`,
 #      `\(...\)`, `\[...\]`, `\text{}`, `\angle`, матрицы/системы), встроенный рендер графиков Python и inline SVG,
 #      `geo_map` гео-атлас и разборы русского языка (`rus_syntax`, `rus_morpheme`, `rus_parse`).
+#    - Раздельный доступ моделей ИИ по режимам ответа (`briefTier` / `detailedTier`):
+#      * В `ai_models_json` для каждой модели задаются независимые права отдельно для Краткого (`briefTier`) и
+#        Развёрнутого (`detailedTier`) режима со значениями: `ALL` (все, включая FREE), `PLUS`, `ULTRA` или `OFF` (отключена в этом режиме).
+#      * Например, `GDZ 3 Lite` может быть доступна в `FREE` (`ALL`) для Краткого режима и одновременно отключена (`OFF`)
+#        либо открываться с `PLUS`/`ULTRA` для Развёрнутого режима.
+#      * Для старых версий APK автоматически рассчитывается и сохраняется совместимое поле `minTier` (минимальный активный тариф
+#        среди двух режимов, либо `ULTRA`, если оба `OFF`); старые конфиги без `briefTier`/`detailedTier` мигрируют из `minTier`.
+#      * На сервере (`POST /api/ai/stream`, `POST /api/conspect/generate`) строго проверяется доступность модели именно
+#        для выбранного `mode` (`BRIEF` / `DETAILED`); при явном запросе недоступной модели возвращается HTTP 403.
+#      * В Mini App переключатель моделей отображает права обоих режимов (`Кратк. / Развёрн.`), при смене режима автоматически
+#        подбирает доступную модель, а в «Админка -> Спец.действия» для каждой модели выведены 2 селектора: «Краткий режим»
+#        и «Развёрнутый режим».
 #
 # 7. РЕКЛАМНЫЕ БЛОКИ И ТЕХПОДДЕРЖКА:
 #    - Произвольное перетаскивание элементов полностью убрано; вместо него подготовленные фиксированные рекламные слоты
@@ -4566,10 +4580,10 @@ USER_COLS = (
 )
 
 DEFAULT_AI_MODELS: list[dict[str, Any]] = [
-    {"id": "nvidia/nemotron-3.5-super-vl:free", "customName": "GDZ 3.5 Ultra", "enabled": True, "hidden": False, "minTier": "ALL", "supportsText": True, "supportsMedia": True, "supportsVoice": True},
-    {"id": "nvidia/nemotron-3-ultra-550b-a55b:free", "customName": "GDZ 3 Ultra", "enabled": True, "hidden": False, "minTier": "ALL", "supportsText": True, "supportsMedia": False, "supportsVoice": False},
-    {"id": "nvidia/nemotron-3.5-lightning:free", "customName": "GDZ 3.5 Lite", "enabled": True, "hidden": False, "minTier": "ALL", "supportsText": True, "supportsMedia": False, "supportsVoice": False},
-    {"id": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", "customName": "GDZ 3 Lite", "enabled": True, "hidden": False, "minTier": "ALL", "supportsText": True, "supportsMedia": True, "supportsVoice": True},
+    {"id": "nvidia/nemotron-3.5-super-vl:free", "customName": "GDZ 3.5 Ultra", "enabled": True, "hidden": False, "minTier": "ALL", "briefTier": "ALL", "detailedTier": "ALL", "supportsText": True, "supportsMedia": True, "supportsVoice": True},
+    {"id": "nvidia/nemotron-3-ultra-550b-a55b:free", "customName": "GDZ 3 Ultra", "enabled": True, "hidden": False, "minTier": "ALL", "briefTier": "ALL", "detailedTier": "ALL", "supportsText": True, "supportsMedia": False, "supportsVoice": False},
+    {"id": "nvidia/nemotron-3.5-lightning:free", "customName": "GDZ 3.5 Lite", "enabled": True, "hidden": False, "minTier": "ALL", "briefTier": "ALL", "detailedTier": "ALL", "supportsText": True, "supportsMedia": False, "supportsVoice": False},
+    {"id": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", "customName": "GDZ 3 Lite", "enabled": True, "hidden": False, "minTier": "ALL", "briefTier": "ALL", "detailedTier": "ALL", "supportsText": True, "supportsMedia": True, "supportsVoice": True},
 ]
 
 DEFAULT_SUBSCRIPTION_CONFIG: dict[str, dict[str, Any]] = {
@@ -4610,6 +4624,40 @@ def current_msk_month() -> str:
     return (datetime.now(timezone.utc) + timedelta(hours=3)).strftime("%Y-%m")
 
 
+_MODEL_TIER_RANKS = {"ALL": 0, "PLUS": 1, "ULTRA": 2, "OFF": 99}
+
+
+def normalize_model_tier(val: Any, allow_off: bool = True, default: str = "ALL") -> str:
+    mt = str(val or "").strip().upper()
+    if mt in ("ALL", "NONE", "FREE"):
+        return "ALL"
+    if mt == "PLUS":
+        return "PLUS"
+    if mt in ("ULTRA", "PREMIUM"):
+        return "ULTRA"
+    if allow_off and mt in ("OFF", "DISABLED", "NONE_MODE"):
+        return "OFF"
+    return default
+
+
+def get_model_mode_tier(model: dict[str, Any], mode: str) -> str:
+    m_up = str(mode or "DETAILED").strip().upper()
+    key = "briefTier" if m_up == "BRIEF" else "detailedTier"
+    fb = normalize_model_tier(model.get("minTier"), allow_off=False, default="ALL")
+    return normalize_model_tier(model.get(key) or fb, allow_off=True, default=fb)
+
+
+def is_model_allowed_in_mode(model: dict[str, Any], mode: str, tier_rank: int, is_admin: bool = False) -> bool:
+    if not model.get("enabled", True):
+        return False
+    if is_admin:
+        return True
+    mt = get_model_mode_tier(model, mode)
+    if mt == "OFF":
+        return False
+    return tier_rank >= _MODEL_TIER_RANKS.get(mt, 99)
+
+
 def parse_ai_models(raw_json: Any) -> list[dict[str, Any]]:
     parsed = parse_json_safe(raw_json, [])
     by_id: dict[str, dict[str, Any]] = {}
@@ -4629,9 +4677,19 @@ def parse_ai_models(raw_json: Any) -> list[dict[str, Any]]:
                 cur["enabled"] = bool(ov["enabled"])
             if "hidden" in ov:
                 cur["hidden"] = bool(ov["hidden"])
-            if str(ov.get("minTier") or "").upper() in ("ALL", "NONE", "PLUS", "ULTRA", "PREMIUM"):
-                mt = str(ov["minTier"]).upper()
-                cur["minTier"] = "ALL" if mt in ("ALL", "NONE") else ("ULTRA" if mt == "PREMIUM" else mt)
+            legacy_min = normalize_model_tier(ov.get("minTier"), allow_off=False, default=cur.get("minTier", "ALL"))
+            cur["briefTier"] = normalize_model_tier(ov.get("briefTier"), allow_off=True, default=legacy_min)
+            cur["detailedTier"] = normalize_model_tier(ov.get("detailedTier"), allow_off=True, default=legacy_min)
+            active_ranks = [
+                _MODEL_TIER_RANKS[t]
+                for t in (cur["briefTier"], cur["detailedTier"])
+                if _MODEL_TIER_RANKS.get(t, 99) < 99
+            ]
+            if active_ranks:
+                best_r = min(active_ranks)
+                cur["minTier"] = "ALL" if best_r == 0 else ("PLUS" if best_r == 1 else "ULTRA")
+            else:
+                cur["minTier"] = "ULTRA"
             for k in ("supportsText", "supportsMedia", "supportsVoice"):
                 if k in ov:
                     cur[k] = bool(ov[k])
@@ -5555,7 +5613,7 @@ def build_ai_system_prompt(
         "- Верхнее кликабельное предупреждение при ограничениях: если пользователь на бесплатном тарифе FREE или Plus пытается выбрать закрытый режим ответа, закрытую модель ИИ, режим конспекта или исчерпал лимит токенов/фото — сверху появляется кликабельное уведомление; нажатие на него сразу открывает вкладку «Подписки» и мягко подсвечивает нужный пункт отличий.\n"
         "- Вкладка «Подписки»: карточка текущего тарифа (`FREE`, `Plus` или `Ultra`), срока действия и остатков токенов/фото (любое название тарифа кликабельно и открывает его полное описание); кнопка подарка (рядом с заголовком «Выберите подписку») для ПОДАРКА подписки Plus/Ultra другу на 1/3/6 мес. (за монеты, Telegram Stars или GRAM) и покупки дополнительных токенов ИИ другому пользователю за монеты; выбор тарифа **Plus** или **Ultra** на срок **1, 3 или 6 месяцев** (все цены, скидки за 3/6 мес., лимиты токенов/фото, ежедневный бонус монет [+1 Plus / +3 Ultra по умолчанию], курсы обмена монет, настройки режима конспекта и доступные модели/режимы берутся в реальном времени из настроек админа); сравнение «Отличия Plus/Ultra от Обычного»; оплата подписки через **GRAM** (`TON / Gram Wallet / @wallet`, цены округлены до `0.00`), **Telegram Stars** или **монеты**; блок «Обмен монет на доп. токены ИИ». Прямая покупка монет отключена — монеты приходят только с подписок, ежедневных бонусов, серии активности и рефералов.\n"
         "- Вкладка «Настройки»: Профиль (аватар и цветовой акцент, редактирование имени, класса обучения [1–11] и био, градиентный ник для подписчиков, закрепление/открепление Telegram-аккаунта и код безопасности, смена пароля, выход); «Серия активности ⚡» (180 сек/день, этапы молнии и награды); «Фоны» и «Кадрирование фона» по 4 зонам (если вкладка фонов не скрыта админом); «Оформление и ИИ» (Тёмная/Светлая тема, Расширенное ИИ, Жидкое стекло, Плавающие тумблеры и слайдеры, Сезонные эффекты — снег, хеллоуин, лето, весна, осень); «Магазин» (ежедневный бонус монет по тарифу — например +1 на Plus / +3 на Ultra при активности 3+ мин/сутки, окно подписок, магазин фонов, реферальная программа с 7-значным кодом: +4 дня подписки, +1..3 монеты/день с серии друга и 20% кешбэк); «Уведомления 🔔» (ответы поддержки и письма администрации); «Техподдержка 🎧» (создание и отслеживание обращений и обжалований; жалобы подписчиков помечаются красной меткой `!` и идут первыми).\n"
-        "- Вкладка «Админка» (для админов и модераторов): Пользователи (аудит, выдача/снятие Plus и Ultra, монеты, серия, сброс токенов ИИ, кастомные права, предупреждения, бан), lip-аккаунты, Код безопасности, Магазин фонов, Техподдержка, Спец.действия (управление моделями ИИ и их minTier/видимостью, настройка тарифов FREE/PLUS/ULTRA: цены ₽, скидки 3/6 мес., лимиты токенов/фото, курс токенов за монету, допуск режимов и параметры режима конспекта — доступ, лимит минут, шкала 1–10; Kill-Switch жидкого стекла и плавающих тумблеров для Mini App и APK; отключение способов оплаты Coins/GRAM/Stars и Telegram-входа; курсы Telegram Stars / GRAM и TON-кошелёк; тех.режим; сезонные эффекты; скрытие вкладки «Фоны»).\n"
+        "- Вкладка «Админка» (для админов и модераторов): Пользователи (аудит, выдача/снятие Plus и Ultra, монеты, серия, сброс токенов ИИ, кастомные права, предупреждения, бан), lip-аккаунты, Код безопасности, Магазин фонов, Техподдержка, Спец.действия (управление моделями ИИ с раздельной настройкой прав для Краткого и Развёрнутого режимов [ALL/FREE, PLUS, ULTRA или Откл.] и видимостью, настройка тарифов FREE/PLUS/ULTRA: цены ₽, скидки 3/6 мес., лимиты токенов/фото, курс токенов за монету, допуск режимов и параметры режима конспекта — доступ, лимит минут, шкала 1–10; Kill-Switch жидкого стекла и плавающих тумблеров для Mini App и APK; отключение способов оплаты Coins/GRAM/Stars и Telegram-входа; курсы Telegram Stars / GRAM и TON-кошелёк; тех.режим; сезонные эффекты; скрытие вкладки «Фоны»).\n"
         "- Команды Telegram-бота: `/start` (открыть Mini App и меню), `/shop` (магазин подписок/монет/фонов), `/gram` (оплата GRAM / `@wallet`), `/notify` (настройки уведомлений о жалобах в ТГ), `/link логин пароль` и `/unlink` (привязка/отвязка аккаунта к Telegram для входа без пароля), `/pay КОД` (оплата счёта Stars).\n"
         "- Типовые подсказки по проблемам: если не работает голосовой ввод в Telegram Mini App — проверить разрешение на микрофон для Telegram на устройстве; если распознавание в реальном времени недоступно, продиктовать запись и нажать «Готово» (распознается автоматически). При нехватке токенов — обменять монеты во вкладке «Подписки» (или нажать на счётчик токенов сверху чата).\n\n"
         "ПОМОЩЬ ПО ОШИБКАМ GDZai И АВТО-ОБРАЩЕНИЕ В ПОДДЕРЖКУ:\n"
@@ -7060,6 +7118,27 @@ async def api_ai_stream(request: web.Request) -> web.Response:
     if not OPENROUTER_API_KEY:
         return web.json_response({"error": "OPENROUTER_API_KEY не задан на сервере"}, status=503)
 
+    tier_rank = {"NONE": 0, "PLUS": 1, "ULTRA": 2}.get(quota_ctx.get("tier", "NONE"), 0)
+    models_cfg = quota_ctx.get("models") or DEFAULT_AI_MODELS
+    enabled_models = [
+        m for m in models_cfg
+        if is_model_allowed_in_mode(m, mode, tier_rank, bool(user["isAdmin"]))
+    ]
+    mode_lbl = "кратком" if mode == "BRIEF" else "развёрнутом"
+    if requested_model and not user["isAdmin"]:
+        req_cfg = next((m for m in models_cfg if m.get("id") == requested_model), None)
+        if req_cfg and not is_model_allowed_in_mode(req_cfg, mode, tier_rank, False):
+            m_name = req_cfg.get("customName") or requested_model
+            if not req_cfg.get("enabled", True):
+                return web.json_response({"error": f"Модель «{m_name}» временно отключена администратором."}, status=403)
+            mt = get_model_mode_tier(req_cfg, mode)
+            if mt == "OFF":
+                return web.json_response({"error": f"Модель «{m_name}» недоступна в {mode_lbl} режиме."}, status=403)
+            t_lbl = "FREE" if mt == "ALL" else mt
+            return web.json_response({"error": f"Модель «{m_name}» в {mode_lbl} режиме доступна с тарифом {t_lbl}."}, status=403)
+    if not user["isAdmin"] and not enabled_models:
+        return web.json_response({"error": f"В {mode_lbl} режиме на вашем тарифе пока нет доступных моделей ИИ."}, status=403)
+
     sys_prompt = build_ai_system_prompt(history, mode, enhanced_ai, platform=platform, school_class=user.get("schoolClass") or "")
     or_msgs = _openrouter_messages(history, sys_prompt)
 
@@ -7072,14 +7151,6 @@ async def api_ai_stream(request: web.Request) -> web.Response:
     await resp.prepare(request)
 
     full_answer: list[str] = []
-    tier_rank = {"NONE": 0, "PLUS": 1, "ULTRA": 2}.get(quota_ctx.get("tier", "NONE"), 0)
-    models_cfg = quota_ctx.get("models") or DEFAULT_AI_MODELS
-    enabled_models = [
-        m for m in models_cfg
-        if m.get("enabled", True) and (
-            user["isAdmin"] or tier_rank >= {"ALL": 0, "PLUS": 1, "ULTRA": 2}.get(str(m.get("minTier") or "ALL").upper(), 0)
-        )
-    ]
     preferred_list: list[str] = []
     if requested_model and (user["isAdmin"] or any(m["id"] == requested_model for m in enabled_models)):
         preferred_list.append(requested_model)
@@ -7442,6 +7513,21 @@ async def api_conspect_generate(request: web.Request) -> web.Response:
     if not OPENROUTER_API_KEY:
         return web.json_response({"error": "OPENROUTER_API_KEY не задан на сервере"}, status=503)
 
+    tier_rank = {"NONE": 0, "PLUS": 1, "ULTRA": 2}.get(ctx.get("tier", "NONE"), 0)
+    models_cfg = ctx.get("models") or DEFAULT_AI_MODELS
+    enabled_models = [
+        m for m in models_cfg
+        if is_model_allowed_in_mode(m, ctype, tier_rank, bool(user["isAdmin"]))
+    ]
+    if not user["isAdmin"] and not enabled_models:
+        # Fallback: allow any model unlocked for this tier in either BRIEF or DETAILED for conspectus
+        enabled_models = [
+            m for m in models_cfg
+            if is_model_allowed_in_mode(m, "BRIEF", tier_rank, False) or is_model_allowed_in_mode(m, "DETAILED", tier_rank, False)
+        ]
+    if not user["isAdmin"] and not enabled_models:
+        return web.json_response({"error": "На вашем тарифе сейчас нет доступных моделей ИИ для составления конспекта."}, status=403)
+
     sys_prompt = build_conspect_system_prompt(ctype, scale, duration_sec, school_class=user.get("schoolClass") or "")
     or_msgs = [
         {"role": "system", "content": sys_prompt},
@@ -7457,14 +7543,6 @@ async def api_conspect_generate(request: web.Request) -> web.Response:
     await resp.prepare(request)
 
     full_answer: list[str] = []
-    tier_rank = {"NONE": 0, "PLUS": 1, "ULTRA": 2}.get(ctx.get("tier", "NONE"), 0)
-    models_cfg = ctx.get("models") or DEFAULT_AI_MODELS
-    enabled_models = [
-        m for m in models_cfg
-        if m.get("enabled", True) and (
-            user["isAdmin"] or tier_rank >= {"ALL": 0, "PLUS": 1, "ULTRA": 2}.get(str(m.get("minTier") or "ALL").upper(), 0)
-        )
-    ]
     preferred_list: list[str] = []
     if requested_model and (user["isAdmin"] or any(m["id"] == requested_model for m in enabled_models)):
         preferred_list.append(requested_model)
@@ -11461,7 +11539,7 @@ async def api_ma_admin_settings(request: web.Request) -> web.Response:
                 cur_cfg["bg_tab_disabled"] = bool(body["bgTabDisabled"])
             if ("aiModels" in body or "aiModelsJson" in body) and (user["isAdmin"] or has_perm(user, "manageAiModels")):
                 raw_m = body.get("aiModelsJson") if "aiModelsJson" in body else body.get("aiModels")
-                cur_cfg["ai_models_json"] = raw_m if isinstance(raw_m, str) else json.dumps(raw_m, ensure_ascii=False)
+                cur_cfg["ai_models_json"] = json.dumps(parse_ai_models(raw_m), ensure_ascii=False)
             if ("subscriptionConfig" in body or "subscriptionConfigJson" in body) and (user["isAdmin"] or has_perm(user, "manageSubscriptions")):
                 raw_sc = body.get("subscriptionConfigJson") if "subscriptionConfigJson" in body else body.get("subscriptionConfig")
                 cur_cfg["subscription_config_json"] = raw_sc if isinstance(raw_sc, str) else json.dumps(raw_sc, ensure_ascii=False)
@@ -14740,7 +14818,7 @@ function renderSubscriptionsScreen(container){
 
   const allVisModels = _getAvailableAiModels();
   const selTierRank = _aiTierRank(selTier);
-  const tierModels = allVisModels.filter(m => u.isAdmin || _aiTierRank(m.minTier) <= selTierRank);
+  const tierModels = allVisModels.filter(m => _isModelAllowedForTierRank(m, selTierRank, false));
 
   const hlKey = (S.subHighlightKey && Date.now() < (S.subHighlightUntil || 0)) ? S.subHighlightKey : '';
   const hlCls = k => (hlKey === k ? 'sub-feat-glow' : '');
@@ -14856,12 +14934,14 @@ function renderSubscriptionsScreen(container){
         <div class="muted" style="font-size:13px;font-weight:700">Доступные модели ИИ</div>
         ${tierModels.length ? `<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
           ${tierModels.map(m=>{
-            const mt = String(m.minTier||'ALL').toUpperCase();
+            const mt = _getModelEffectiveMinTierForRank(m, selTierRank);
+            const modeTag = _getModelModeScopeBadge(m, selTierRank, false);
             const isTierExcl = mt==='PLUS' || mt==='ULTRA';
             const pillBorder = isTierExcl ? accentBorder : 'rgba(255,255,255,.12)';
             return `<div class="sub-model-pill" style="border-color:${pillBorder}">
               <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(m.customName||m.id)}</span>
-              ${isTierExcl?`<span class="badge" style="font-size:9.5px;background:${isPlusSel?'rgba(34,211,238,.18)':'rgba(250,204,21,.2)'};color:${accentHex}">${_tierTapHtml(mt, false, mt)}</span>`:''}
+              ${modeTag?`<span class="badge" style="font-size:9px;background:rgba(148,163,184,.16);color:#CBD5E1;flex-shrink:0">${esc(modeTag)}</span>`:''}
+              ${isTierExcl?`<span class="badge" style="font-size:9.5px;background:${isPlusSel?'rgba(34,211,238,.18)':'rgba(250,204,21,.2)'};color:${accentHex};flex-shrink:0">${_tierTapHtml(mt, false, mt)}</span>`:''}
             </div>`;
           }).join('')}
         </div>` : `<div class="muted" style="font-size:12px">Модели не настроены</div>`}
@@ -15452,7 +15532,7 @@ function openTierInfoModal(tierKey){
       </div>` : `<div class="gcard muted">Цена тарифа не настроена администратором</div>`);
 
   const rnk = _aiTierRank(norm);
-  const models = _getAvailableAiModels().filter(m => u.isAdmin || _aiTierRank(m.minTier) <= rnk);
+  const models = _getAvailableAiModels().filter(m => _isModelAllowedForTierRank(m, rnk, false));
 
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
@@ -15478,7 +15558,10 @@ function openTierInfoModal(tierKey){
       </div>
       <div class="gcard col" style="gap:7px">
         <b style="font-size:13.5px">Доступные модели ИИ (${models.length})</b>
-        ${models.length ? `<div style="display:grid;grid-template-columns:1fr 1fr;gap:7px">${models.map(m=>`<div class="sub-model-pill"><span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(m.customName||m.id)}</span></div>`).join('')}</div>` : '<div class="muted" style="font-size:12px">Нет доступных моделей</div>'}
+        ${models.length ? `<div style="display:grid;grid-template-columns:1fr 1fr;gap:7px">${models.map(m=>{
+          const mTag = _getModelModeScopeBadge(m, rnk, false);
+          return `<div class="sub-model-pill"><span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(m.customName||m.id)}</span>${mTag?`<span class="badge" style="font-size:9px;background:rgba(148,163,184,.16);color:#CBD5E1;flex-shrink:0">${esc(mTag)}</span>`:''}</div>`;
+        }).join('')}</div>` : '<div class="muted" style="font-size:12px">Нет доступных моделей</div>'}
       </div>
       ${norm!=='NONE' ? `<div class="row" style="gap:8px">
         <button class="btn ${norm==='ULTRA'?'btn-gold':'btn-cyan'}" style="flex:1" onclick="openSubscriptionFeature('tokens','${norm}')">${isCurrent?'Продлить тариф':'Выбрать тариф'}</button>
@@ -15487,21 +15570,94 @@ function openTierInfoModal(tierKey){
     </div>
   </div>`);
 }
-function _aiTierRank(t){ const k = String(t||'NONE').toUpperCase(); return k==='ULTRA'?2:(k==='PLUS'?1:0); }
+function _aiTierRank(t){ const k = String(t||'NONE').toUpperCase(); return k==='OFF'?99:(k==='ULTRA'?2:(k==='PLUS'?1:0)); }
+function _normModelModeTier(v, allowOff=true, defVal='ALL'){
+  const s = String(v||'').trim().toUpperCase();
+  if (s==='ALL'||s==='NONE'||s==='FREE') return 'ALL';
+  if (s==='PLUS') return 'PLUS';
+  if (s==='ULTRA'||s==='PREMIUM') return 'ULTRA';
+  if (allowOff && (s==='OFF'||s==='DISABLED'||s==='NONE_MODE')) return 'OFF';
+  return defVal;
+}
+function _getModelModeTier(m, mode){
+  if (!m) return 'ALL';
+  const isBrf = String(mode || S.aiCurrent?.mode || 'DETAILED').toUpperCase() === 'BRIEF';
+  const fb = _normModelModeTier(m.minTier, false, 'ALL');
+  return _normModelModeTier(isBrf ? (m.briefTier ?? m.minTier) : (m.detailedTier ?? m.minTier), true, fb);
+}
+function _isModelAllowedInMode(m, mode, userObj){
+  const u = userObj || S.user || {};
+  if (!m || m.enabled === false) return false;
+  if (u.isAdmin) return true;
+  const mt = _getModelModeTier(m, mode);
+  if (mt === 'OFF') return false;
+  return _aiTierRank(u.subscriptionTier) >= _aiTierRank(mt);
+}
+function _isModelAllowedForTierRank(m, tierRank, isAdmin){
+  if (!m || m.enabled === false) return false;
+  if (isAdmin) return true;
+  const bt = _getModelModeTier(m, 'BRIEF');
+  const dt = _getModelModeTier(m, 'DETAILED');
+  return (bt !== 'OFF' && _aiTierRank(bt) <= tierRank) || (dt !== 'OFF' && _aiTierRank(dt) <= tierRank);
+}
+function _getModelEffectiveMinTierForRank(m, tierRank){
+  const bt = _getModelModeTier(m, 'BRIEF');
+  const dt = _getModelModeTier(m, 'DETAILED');
+  const cands = [bt, dt].filter(t => t !== 'OFF' && _aiTierRank(t) <= tierRank);
+  if (!cands.length) return _normModelModeTier(m?.minTier, false, 'ALL');
+  cands.sort((a,b) => _aiTierRank(a) - _aiTierRank(b));
+  return cands[0];
+}
+function _getModelModeScopeBadge(m, tierRank, isAdmin){
+  if (isAdmin) return '';
+  const bt = _getModelModeTier(m, 'BRIEF');
+  const dt = _getModelModeTier(m, 'DETAILED');
+  const bOk = bt !== 'OFF' && _aiTierRank(bt) <= tierRank;
+  const dOk = dt !== 'OFF' && _aiTierRank(dt) <= tierRank;
+  if (bOk && !dOk) return 'кратк.';
+  if (!bOk && dOk) return 'развёрн.';
+  return '';
+}
+function _modelModesTapHtml(m){
+  const fmt = t => {
+    if (t === 'OFF') return '<span style="color:#F87171">Откл.</span>';
+    const k = t === 'ALL' ? 'NONE' : t;
+    const lbl = t === 'ALL' ? 'FREE' : t;
+    return _tierTapHtml(k, false, lbl);
+  };
+  return `Кратк.: ${fmt(_getModelModeTier(m, 'BRIEF'))} • Развёрн.: ${fmt(_getModelModeTier(m, 'DETAILED'))}`;
+}
+function _findUnlockingTierForModeModels(mode){
+  const models = _getAvailableAiModels();
+  const uRank = _aiTierRank((S.user||{}).subscriptionTier);
+  let bestRank = 99;
+  models.forEach(m=>{
+    const mt = _getModelModeTier(m, mode);
+    if (mt === 'OFF') return;
+    const r = _aiTierRank(mt);
+    if (r > uRank && r < bestRank) bestRank = r;
+  });
+  if (bestRank === 1) return 'PLUS';
+  if (bestRank === 2) return 'ULTRA';
+  return '';
+}
 function _getAvailableAiModels(){
   const u = S.user || {}, st = S.settings || {};
   const list = Array.isArray(st.aiModels) ? st.aiModels : [];
   return list.filter(m => m && m.enabled !== false && (u.isAdmin || m.hidden !== true));
 }
-function _resolveActiveAiModel(){
+function _resolveActiveAiModel(modeOverride){
   const models = _getAvailableAiModels();
   if (!models.length) return null;
-  const uRank = _aiTierRank((S.user||{}).subscriptionTier);
+  const mode = String(modeOverride || S.aiCurrent?.mode || 'DETAILED').toUpperCase();
   let cur = models.find(m => m.id === S.aiCurrent.modelId);
-  if (cur && ((S.user||{}).isAdmin || _aiTierRank(cur.minTier) <= uRank)) return cur;
-  cur = models.find(m => (S.user||{}).isAdmin || _aiTierRank(m.minTier) <= uRank) || models[0];
-  S.aiCurrent.modelId = cur.id;
-  return cur;
+  if (cur && _isModelAllowedInMode(cur, mode, S.user)) return cur;
+  cur = models.find(m => _isModelAllowedInMode(m, mode, S.user));
+  if (cur){
+    S.aiCurrent.modelId = cur.id;
+    return cur;
+  }
+  return null;
 }
 function _getAiQuotaInfo(){
   const u = S.user || {}, st = S.settings || {};
@@ -15551,17 +15707,26 @@ function openAiTokenExchangeModal(){
   };
 }
 function onAiModelSelectClick(idx){
-  const models = _getAvailableAiModels(), uRank = _aiTierRank((S.user||{}).subscriptionTier);
+  const models = _getAvailableAiModels();
   const m = models[idx];
   if (!m) return;
-  const locked = !(S.user?.isAdmin) && _aiTierRank(m.minTier) > uRank;
-  const mt = String(m.minTier||'ALL').toUpperCase();
-  const mtLbl = (mt==='ALL'||mt==='NONE') ? 'FREE' : mt;
+  const mode = String(S.aiCurrent?.mode || 'DETAILED').toUpperCase();
+  const isBrf = mode === 'BRIEF';
+  const modeName = isBrf ? 'кратком' : 'развёрнутом';
+  const mt = _getModelModeTier(m, mode);
+  if (!(S.user?.isAdmin) && mt === 'OFF'){
+    closeModal(true);
+    toast(`Модель «${m.customName||m.id}» недоступна в ${modeName} режиме`, 'err');
+    return;
+  }
+  const uRank = _aiTierRank((S.user||{}).subscriptionTier);
+  const locked = !(S.user?.isAdmin) && _aiTierRank(mt) > uRank;
+  const mtLbl = mt === 'ALL' ? 'FREE' : mt;
   if (locked){
     closeModal(true);
     showTierLockBanner(
       'models',
-      `Модель «${m.customName||m.id}» доступна с тарифом ${mtLbl}`,
+      `Модель «${m.customName||m.id}» в ${modeName} режиме доступна с тарифом ${mtLbl}`,
       'Нажмите, чтобы перейти в подписки и открыть доступ к моделям →',
       mt==='ULTRA' ? 'ULTRA' : 'PLUS'
     );
@@ -15572,23 +15737,26 @@ function onAiModelSelectClick(idx){
   render();
 }
 function openAiModelSelectModal(){
-  const models = _getAvailableAiModels(), uRank = _aiTierRank((S.user||{}).subscriptionTier);
+  const models = _getAvailableAiModels();
+  const mode = String(S.aiCurrent?.mode || 'DETAILED').toUpperCase();
+  const isBrf = mode === 'BRIEF';
+  const uRank = _aiTierRank((S.user||{}).subscriptionTier);
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
-    <div class="modal-hdr"><b class="row" style="gap:6px">${ic('brain',16,'#22D3EE')}<span>Выбор модели ИИ</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
+    <div class="modal-hdr"><b class="row" style="gap:6px">${ic('brain',16,'#22D3EE')}<span>Модель ИИ • ${isBrf?'Краткий':'Развёрнутый'}</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col" style="gap:8px">
       ${models.length ? models.map((m, idx)=>{
-        const locked = !(S.user?.isAdmin) && _aiTierRank(m.minTier) > uRank;
-        const active = S.aiCurrent.modelId === m.id;
-        const mt = String(m.minTier||'ALL').toUpperCase();
-        const mtKey = (mt==='ALL'||mt==='NONE') ? 'NONE' : mt;
-        const mtLbl = (mt==='ALL'||mt==='NONE') ? 'FREE' : mt;
-        return `<div class="gcard pressable between" style="cursor:pointer;opacity:${locked?.72:1};border-color:${active?'var(--cyan)':(locked?'rgba(255,193,7,.42)':'var(--border)')}" onclick="onAiModelSelectClick(${idx})">
+        const mt = _getModelModeTier(m, mode);
+        const modeOff = !(S.user?.isAdmin) && mt === 'OFF';
+        const lockedTier = !(S.user?.isAdmin) && !modeOff && _aiTierRank(mt) > uRank;
+        const locked = modeOff || lockedTier;
+        const active = !locked && S.aiCurrent.modelId === m.id;
+        return `<div class="gcard pressable between" style="cursor:pointer;opacity:${locked?.72:1};border-color:${active?'var(--cyan)':(lockedTier?'rgba(255,193,7,.42)':(modeOff?'rgba(248,113,113,.32)':'var(--border)'))}" onclick="onAiModelSelectClick(${idx})">
           <div class="col" style="gap:2px;flex:1">
             <b>${esc(m.customName || m.id)}</b>
-            <div class="muted" style="font-size:11px">Тариф: ${_tierTapHtml(mtKey, false, mtLbl)}${m.supportsMedia===false?' • без фото':''}</div>
+            <div class="muted" style="font-size:11px">${_modelModesTapHtml(m)}${m.supportsMedia===false?' • без фото':''}</div>
           </div>
-          ${locked?ic('lock',15,'#FBBF24'):(active?ic('check',16,'#22D3EE'):'')}
+          ${modeOff?ic('ban',15,'#F87171'):(lockedTier?ic('lock',15,'#FBBF24'):(active?ic('check',16,'#22D3EE'):''))}
         </div>`;
       }).join('') : '<div class="muted" style="text-align:center;padding:18px">Модели настраиваются администратором</div>'}
     </div>
@@ -15615,7 +15783,31 @@ function onAiModeSwitchClick(targetMode){
     render();
     return;
   }
+  const models = _getAvailableAiModels();
+  if (!S.user?.isAdmin && models.length){
+    const allowedInTarget = models.filter(m => _isModelAllowedInMode(m, targetMode, S.user));
+    if (!allowedInTarget.length){
+      const unlockTier = _findUnlockingTierForModeModels(targetMode);
+      if (unlockTier){
+        showTierLockBanner(
+          'models',
+          `В ${isBrief?'кратком':'развёрнутом'} режиме модели доступны с тарифом ${unlockTier==='ULTRA'?'Ultra':'Plus'}`,
+          'Нажмите, чтобы перейти к подпискам →',
+          unlockTier
+        );
+      } else {
+        toast(`В ${isBrief?'кратком':'развёрнутом'} режиме нет включённых моделей ИИ`, 'err');
+      }
+      render();
+      return;
+    }
+  }
+  const prevId = S.aiCurrent.modelId;
   S.aiCurrent.mode = targetMode;
+  const resolved = _resolveActiveAiModel(targetMode);
+  if (resolved && prevId && resolved.id !== prevId){
+    toast(`Модель для ${isBrief?'краткого':'развёрнутого'} режима: ${resolved.customName || resolved.id}`, '');
+  }
   render();
 }
 function openAiVoiceOverlay(sendFn){
@@ -15862,13 +16054,17 @@ function renderAiScreen(container){
   const q = _getAiQuotaInfo();
   const detGlobalOff = !!st.aiDetailedDisabled && !S.user.isAdmin;
   const brfGlobalOff = !!st.aiBriefDisabled && !S.user.isAdmin;
-  const detTierLocked = !S.user.isAdmin && !detGlobalOff && q.tc.allowDetailedMode === false;
-  const brfTierLocked = !S.user.isAdmin && !brfGlobalOff && q.tc.allowBriefMode === false;
+  const visModels = _getAvailableAiModels();
+  const detHasModel = S.user.isAdmin || !visModels.length || visModels.some(m => _isModelAllowedInMode(m, 'DETAILED', S.user));
+  const brfHasModel = S.user.isAdmin || !visModels.length || visModels.some(m => _isModelAllowedInMode(m, 'BRIEF', S.user));
+  const detTierLocked = !S.user.isAdmin && !detGlobalOff && (q.tc.allowDetailedMode === false || !detHasModel);
+  const brfTierLocked = !S.user.isAdmin && !brfGlobalOff && (q.tc.allowBriefMode === false || !brfHasModel);
   if (!S.user.isAdmin){
     if (cur.mode === 'DETAILED' && (detGlobalOff || detTierLocked) && !brfGlobalOff && !brfTierLocked) cur.mode = 'BRIEF';
     else if (cur.mode === 'BRIEF' && (brfGlobalOff || brfTierLocked) && !detGlobalOff && !detTierLocked) cur.mode = 'DETAILED';
   }
-  const activeModel = _resolveActiveAiModel();
+  const activeModel = _resolveActiveAiModel(cur.mode);
+  const chipModel = activeModel || visModels[0] || null;
   const disabled = (st.aiGlobalDisabled || q.tc.aiDisabledForTier) && !S.user.isAdmin;
   const isBrief = cur.mode === 'BRIEF';
   const quotaText = q.unlim ? 'Безлимит ток.' : `${q.left.toLocaleString('ru-RU')} / ${q.totalLimit.toLocaleString('ru-RU')}`;
@@ -15890,7 +16086,7 @@ function renderAiScreen(container){
         <button class="seg-btn ${!isBrief?'active':''} ${detTierLocked?'is-locked':''}" ${detGlobalOff?'disabled':''} onclick="onAiModeSwitchClick('DETAILED')"><span>Развёрнутый</span>${detTierLocked?ic('lock',11,'#FACC15'):''}</button>
         <button class="seg-btn ${isBrief?'active':''} ${brfTierLocked?'is-locked':''}" ${brfGlobalOff?'disabled':''} onclick="onAiModeSwitchClick('BRIEF')"><span>Краткий</span>${brfTierLocked?ic('lock',11,'#FACC15'):''}</button>
       </div>
-      ${activeModel?`<button class="chip" style="flex-shrink:0;max-width:140px;overflow:hidden" onclick="openAiModelSelectModal()">${ic('brain',12,'#22D3EE')}<span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(activeModel.customName||activeModel.id)}</span></button>`:''}
+      ${chipModel?`<button class="chip" style="flex-shrink:0;max-width:140px;overflow:hidden" onclick="openAiModelSelectModal()">${ic('brain',12,activeModel?'#22D3EE':'#FACC15')}<span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(activeModel?(activeModel.customName||activeModel.id):'Нет модели')}</span></button>`:''}
     </div>
     ${disabled ? `<div class="col" style="padding:32px;text-align:center;gap:10px;align-items:center"><div class="muted row" style="margin:auto">${ic('wrench',16,'#38BDF8')}<span>Нейросеть временно недоступна для вашего тарифа или отключена.</span></div>${q.tc.aiDisabledForTier&&!st.aiGlobalDisabled?`<button class="btn btn-gold btn-sm" style="margin:auto" onclick="openSubscriptionFeature('tokens','${_findUnlockingTier('tokens')}')">${ic('star',14,'#110D00')}<span>Выбрать подписку</span></button>`:''}</div>` : `
     <div class="chat-msgs" id="aiMsgList">
@@ -15968,6 +16164,16 @@ function renderAiScreen(container){
     if ((!txt && !S.aiCurrent.images.length) || S.aiCurrent.streaming) return;
     const qNow = _getAiQuotaInfo();
     if (!S.user?.isAdmin){
+      const resolvedModel = _resolveActiveAiModel(S.aiCurrent.mode);
+      if (!resolvedModel && _getAvailableAiModels().length){
+        const unlockT = _findUnlockingTierForModeModels(S.aiCurrent.mode);
+        if (unlockT){
+          showTierLockBanner('models', `В ${S.aiCurrent.mode==='BRIEF'?'кратком':'развёрнутом'} режиме модели открыты с ${unlockT==='ULTRA'?'Ultra':'Plus'}`, 'Нажмите, чтобы перейти к подпискам →', unlockT);
+        } else {
+          toast('Для выбранного режима нет доступных моделей ИИ', 'err');
+        }
+        return;
+      }
       if (!qNow.unlim && qNow.left <= 0){
         showTierLockBanner('tokens', 'Исчерпан лимит токенов ИИ на месяц', 'Нажмите, чтобы выбрать подписку или обменять монеты →', _findUnlockingTier('tokens'));
         return;
@@ -16019,6 +16225,7 @@ function renderAiScreen(container){
       const errStr = String(err || '');
       if (/лимит токенов/i.test(errStr)) showTierLockBanner('tokens', 'Лимит токенов ИИ исчерпан', 'Нажмите, чтобы увеличить лимит в подписках →', _findUnlockingTier('tokens'));
       else if (/лимит фото/i.test(errStr)) showTierLockBanner('photos', 'Дневной лимит фото исчерпан', 'Нажмите, чтобы увеличить лимит фото в подписках →', _findUnlockingTier('photos'));
+      else if (/модел/i.test(errStr)) showTierLockBanner('models', errStr, 'Нажмите, чтобы открыть доступные модели в подписках →', /ULTRA/i.test(errStr)?'ULTRA':'PLUS');
       else if (/режим|тариф/i.test(errStr)) showTierLockBanner('modes', errStr, 'Нажмите, чтобы открыть раздел «Подписки» →', _findUnlockingTier('modes', targetChat.mode));
       else toast(err, 'err');
       if (S.aiCurrent.id === lockedChatId && S.tab === 'ai') render();
@@ -19139,14 +19346,33 @@ async function renderAdminSpecialSection(container){
       ${(u.isAdmin || p.manageAiModels) && models.length ? `
         <div class="gcard col" style="border-color:rgba(34,211,238,.45);gap:8px">
           <b class="row" style="gap:6px">${ic('brain',14,'#22D3EE')}<span>Модели ИИ (${models.length})</span></b>
-          ${models.map((m,idx)=>`<div class="gcard col" style="gap:6px;padding:10px">
-            <div class="between"><b>${esc(m.customName||m.id)}</b><span class="muted" style="font-size:11px">${esc(m.id)}</span></div>
-            <div class="row">
-              <label class="row" style="flex:1;cursor:pointer"><span>Вкл</span>${renderToggleHtml(`id="amEn_${idx}"`, m.enabled!==false)}</label>
-              <label class="row" style="flex:1;cursor:pointer"><span>Скрыть</span>${renderToggleHtml(`id="amHid_${idx}"`, !!m.hidden)}</label>
-              <select id="amTier_${idx}" class="sel" style="flex:1"><option value="ALL" ${(m.minTier==='ALL'||m.minTier==='NONE'||!m.minTier)?'selected':''}>Все (FREE)</option><option value="PLUS" ${m.minTier==='PLUS'?'selected':''}>PLUS</option><option value="ULTRA" ${m.minTier==='ULTRA'?'selected':''}>ULTRA</option></select>
-            </div>
-          </div>`).join('')}
+          <div class="muted" style="font-size:11.5px">Для каждой модели отдельно задаётся доступ в Кратком и Развёрнутом режимах (или «Откл.» для одного из режимов).</div>
+          ${models.map((m,idx)=>{
+            const bt = _getModelModeTier(m, 'BRIEF');
+            const dt = _getModelModeTier(m, 'DETAILED');
+            const optHtml = val => `
+              <option value="ALL" ${val==='ALL'?'selected':''}>Все (FREE)</option>
+              <option value="PLUS" ${val==='PLUS'?'selected':''}>PLUS</option>
+              <option value="ULTRA" ${val==='ULTRA'?'selected':''}>ULTRA</option>
+              <option value="OFF" ${val==='OFF'?'selected':''}>Откл. в этом режиме</option>`;
+            return `<div class="gcard col" style="gap:8px;padding:10px">
+              <div class="between"><b>${esc(m.customName||m.id)}</b><span class="muted" style="font-size:11px">${esc(m.id)}</span></div>
+              <div class="row">
+                <label class="row" style="flex:1;cursor:pointer"><span>Вкл</span>${renderToggleHtml(`id="amEn_${idx}"`, m.enabled!==false)}</label>
+                <label class="row" style="flex:1;cursor:pointer"><span>Скрыть</span>${renderToggleHtml(`id="amHid_${idx}"`, !!m.hidden)}</label>
+              </div>
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+                <div class="col" style="gap:3px">
+                  <span class="muted" style="font-size:11px">Краткий режим</span>
+                  <select id="amBrfTier_${idx}" class="sel">${optHtml(bt)}</select>
+                </div>
+                <div class="col" style="gap:3px">
+                  <span class="muted" style="font-size:11px">Развёрнутый режим</span>
+                  <select id="amDetTier_${idx}" class="sel">${optHtml(dt)}</select>
+                </div>
+              </div>
+            </div>`;
+          }).join('')}
           <button class="btn btn-cyan btn-sm" onclick="saveAdmAiModels()">Сохранить модели ИИ</button>
         </div>
       ` : ''}
@@ -19251,7 +19477,11 @@ function saveAdmAiModels(){
   models.forEach((m, idx)=>{
     const en = document.getElementById('amEn_'+idx); if (en) m.enabled = !!en.checked;
     const hd = document.getElementById('amHid_'+idx); if (hd) m.hidden = !!hd.checked;
-    const tr = document.getElementById('amTier_'+idx); if (tr) m.minTier = tr.value;
+    const bt = document.getElementById('amBrfTier_'+idx); if (bt) m.briefTier = _normModelModeTier(bt.value, true, 'ALL');
+    const dt = document.getElementById('amDetTier_'+idx); if (dt) m.detailedTier = _normModelModeTier(dt.value, true, 'ALL');
+    const ranks = [_getModelModeTier(m, 'BRIEF'), _getModelModeTier(m, 'DETAILED')].map(t => _aiTierRank(t)).filter(r => r < 99);
+    const minR = ranks.length ? Math.min(...ranks) : 2;
+    m.minTier = minR === 0 ? 'ALL' : (minR === 1 ? 'PLUS' : 'ULTRA');
   });
   updSys({ aiModels: models }, true);
 }
