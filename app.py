@@ -1,14 +1,117 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+# ==============================================================================
+# ПОЛНОЕ ОПИСАНИЕ ВСЕХ ИЗМЕНЕНИЙ И ФУНКЦИЙ PYTHON-СЕРВЕРА / MINI APP GDZai ДЛЯ ИИ-РАЗРАБОТЧИКА APK
+# (Ниже максимально подробно и буквально зафиксировано всё, что было добавлено, изменено и исправлено
+#  в Python-версии, чтобы в Android APK можно было 1:1 повторить логику, БД, API, тексты ИИ и UI/UX.)
+# ==============================================================================
+#
+# 1. ОБЩАЯ ТЕМА, ЛОГОТИП, ЦВЕТА И ВЁРСТКА (UI/UX):
+#    - Тёмная тема переведена в более глубокие почти чёрные тона (Void/Obsidian #03050A..#070A11 с мягким
+#      тёмно-синим/фиолетовым переливом):
+#      * Обычные голубые кнопки `.btn-cyan` заменены на насыщенный тёмно-синий градиент (#0D264D -> #112D60).
+#      * Акцентные/фиолетовые кнопки `.btn-purple` используют глубокий фиолетовый градиент (#3B1877 -> #5B21B6).
+#      * Карточки/блоки подписок, полей, рекламы, чатов и оверлеев используют более тёмные полупрозрачные фоны.
+#    - Шапка вкладки «Подписки»: исправлено обрезание верхней карточки «Тариф: ...» (`.sub-status-card` с `flex-shrink:0`
+#      и корректным `overflow` / отступами сверху экрана с учётом `--safe-t`).
+#    - Логотип GDZai ИИ в шапке экрана ИИ:
+#      * Вместо двух звёздочек рядом с надписью «GDZai ИИ» используется вырезанный PNG-логотип с прозрачным фоном
+#        (без наложения фоновых прямоугольников), гармонирующий с тёмно-синей/голубой/фиолетовой палитрой.
+#      * В Python отдаётся по `GET /api/assets/gdz-ai-logo.png` (и встраивается как data URL в HTML Mini App).
+#    - Нижняя панель навигации: плавающий слайдер вкладок `ИИ`, `Подписки`, `Админка` (только персонал), `Настройки`.
+#
+# 2. ПОДПИСКИ, ТАРИФЫ И НАСТРОЙКИ АДМИНА:
+#    - Если у пользователя нет активной подписки (`NONE`), везде в интерфейсе и подсказках отображается «FREE» (НЕ «NONE»).
+#    - Карточка текущего тарифа показывает: `Тариф: FREE / Plus / Ultra`, срок действия (`Активна до ...` / `Активна бессрочно`),
+#      остаток токенов ИИ на месяц и лимит фото в сутки.
+#    - Выбор тарифа `Plus` или `Ultra` и срока `1 месяц` (30 дн.), `3 месяца` (90 дн.), `6 месяцев` (180 дн.).
+#    - Все цены ₽/мес, скидки `-X%` за 3 и 6 мес., лимиты токенов/мес, лимиты фото/день, курс обмена монет (`tokensPerCoin`),
+#      допуск режимов (`allowDetailedMode`, `allowBriefMode`), модели ИИ (`minTier: ALL | PLUS | ULTRA`, `enabled`, `hidden`)
+#      и параметры Режима Конспекта берутся из `banka_system_config.subscription_config_json` и `ai_models_json`.
+#    - Округление цен в ₽ (`floorRub` / `floor_rub_val`): если цена >= 1 ₽ — отбрасывается дробная часть вниз (`Math.floor`);
+#      если < 1 ₽ — минимум `0.01 ₽` с точностью до 2 знаков. Для сроков 3 и 6 мес. под общей ценой выводится пересчёт `X ₽/мес`,
+#      а в карточках Plus и Ultra выводится `от Y ₽/мес` и `от ★ Z/мес`.
+#    - Блок «Отличия Plus/Ultra от Обычного»: сравнение лимита токенов/мес, фото/день, курса обмена монет, режимов ответа,
+#      режима конспекта и списка доступных моделей.
+#    - Кликабельные верхние предупреждения об ограничениях (`showTierLockBanner`): при попытке выбрать закрытую модель,
+#      закрытый режим ответа, закрытый режим конспекта (или шкалу/длительность), либо при исчерпании токенов/фото сверху
+#      появляется баннер; нажатие по нему сразу открывает «Подписки», выбирает нужный открывающий тариф (`PLUS`/`ULTRA`)
+#      и подсвечивает нужную строку (`data-sub-feat="tokens|photos|exchange|modes|models|conspect"`).
+#
+# 3. ПОДАРКИ ПОДПИСОК И ДОКУПКА ТОКЕНОВ ИИ ДРУГУ ЗА МОНЕТЫ:
+#    - Во вкладке «Подписки» на месте кнопки `?` рядом с заголовком «Выберите подписку» размещена кнопка подарка (иконка `gift`),
+#      открывающая окно «Подарок другу» (`openGiftModal()`).
+#    - В окне подарка пользователь ищет/выбирает получателя по логину/нику (`GET /api/gift/find-user?q=...`; нельзя подарить себе
+#      или заблокированному аккаунту, видны имя, `@логин` и текущий тариф получателя).
+#    - Режим 1 — Подарить подписку: выбор тарифа (`PLUS` / `ULTRA`) и срока (`1 / 3 / 6 мес.`) по ценам из админки; оплата:
+#      1) Монетами: `POST /api/gift/subscription/coins` (проверяет `pay_coins_disabled_tg`, списывает монеты у отправителя,
+#         активирует/продлевает тариф и `premium_until_ms` у получателя).
+#      2) Telegram Stars: `POST /api/stars/create-order` с `targetUserId` -> пишет `beneficiary_uid` в `banka_stars_orders`,
+#         и при оплате `fulfill_stars_order_sync` начисляет подписку `target_uid = beneficiary_uid`.
+#      3) GRAM (TON): `POST /api/crypto/orders/create` с `targetUserId` -> пишет `beneficiary_uid` в `banka_crypto_orders`,
+#         и `fulfill_crypto_order_sync` начисляет подписку получателю.
+#    - Режим 2 — Докупить токены ИИ другу за монеты: `POST /api/gift/tokens/coins`
+#      * Списывает указанное число монет у отправителя, пересчитывает по курсу `tokensPerCoin` тарифа получателя (или если на
+#        тарифе получателя обмен отключён, но больше 0 у отправителя — уточняется/запрещается при безлимите токенов у получателя)
+#        и начисляет получателю `ai_tokens_bonus = COALESCE(ai_tokens_bonus,0) + add_tokens`.
+#    - При любом подарке получателю создаётся уведомление в `banka_user_notices` и при наличии привязанного Telegram-аккаунта
+#      отправляется сообщение в Telegram-бота.
+#
+# 4. ГОЛОСОВОЙ ВВОД В ИИ (LIQUID GLASS КАПЕЛЬКА):
+#    - Рядом с полем ввода ИИ-чата есть кнопка микрофона (`#aiMicBtn`).
+#    - При нажатии плавно выплывает стеклянная капелька (`.voice-backdrop` + `.voice-droplet-orb`) с анимацией пульсации
+#      и нижний лист на пол-экрана (`.voice-half-sheet`), где в реальном времени показывается распознанный текст.
+#    - Использует `SpeechRecognition`/`webkitSpeechRecognition` (`ru-RU`) с автоматическим fallback на запись `MediaRecorder`
+#      и серверную расшифровку `POST /api/ai/transcribe` (через OpenRouter `input_audio` на моделях с `supportsVoice`),
+#      чтобы голосовой ввод работал даже для моделей ИИ без нативной поддержки аудио.
+#    - В конце распознавания доступны кнопки «Сразу отправить» (отправляет выбранной модели) и «В поле ввода» (для правки).
+#
+# 5. РЕЖИМ КОНСПЕКТА УРОКА И 12-ЧАСОВОЕ УДАЛЕНИЕ СЫРЫХ ЗАПИСЕЙ ИЗ БД:
+#    - На главном экране нового ИИ-чата (когда нет сообщений, строго МЕЖДУ карточкой приветствия «Готов решить любую задачу!»
+#      и рекламным слотом `ai_ad_1`) размещена панель «Режим конспекта» с серой кнопкой `?` справа (справка о работе режима).
+#    - Запись урока:
+#      * Работает в непрерывном режиме до лимита тарифа (вплоть до 60 минут: автоматический авто-рестарт `SpeechRecognition`
+#        при обрыве WebView-сессии + сегментная запись через `MediaRecorder` по ~25–30 сек с фоновой отправкой на `/api/ai/transcribe`).
+#      * Внутри режима записи и предпросмотра ПОЛНОСТЬЮ УБРАН режим ручного редактирования текста (нет `<textarea>`/правок).
+#      * Есть кнопка «Свернуть (в фон)» — запись и таймер продолжают идти в фоне, пользователь может свободно переключаться
+#        между вкладками/функциями, а слева сбоку появляется плавающая кнопка возврата (`.conspect-float-fab`) с таймером.
+#    - По завершении записи (или по достижении лимита минут) открывается экран выбора параметров конспекта:
+#      * Формат: `Краткий` (подпись: «Без мелких нюансов, основные аспекты») или `Развёрнутый` (подпись: «Со всеми деталями и тонкостями»).
+#      * Шкала объёма и детализации от 1 до 10 (`1` — максимальное сжатие и только главные тезисы, `10` — максимальный объём и все детали).
+#      * Настройки конспекта по тарифам (`NONE`/`PLUS`/`ULTRA`) редактируются в Админке -> Спец.действия:
+#        `conspectEnabled` (вкл/выкл), `conspectMaxMinutes` (макс. минут, напр. 60), `conspectAllowBrief`, `conspectAllowDetailed`,
+#        `conspectMinScale` (1..10), `conspectMaxScale` (1..10).
+#    - Сервер (`POST /api/conspect/generate`):
+#      * Проверяет права тарифа (`conspectEnabled`, `durationSec`, `conspectType`, `conspectScale`).
+#      * Сохраняет тяжёлый сырой текст распознанной речи во временную таблицу `banka_conspect_transcripts`
+#        со сроком жизни `expires_ms = created_ms + 12 * 3600 * 1000` (ровно 12 часов).
+#      * Фоновый воркер и триггеры при обращении автоматически удаляют строки старше 12 часов (`WHERE expires_ms <= now_ms()`).
+#      * В постоянной таблице `banka_ai_chats` сохраняется `chat_kind = 'CONSPECT'`, короткий заголовок-метка запроса
+#        (без тяжёлого сырого текста речи) и сгенерированный ИИ конспект, чтобы не забивать БД.
+#    - В списке диалогов ИИ (`openAiHistoryModal`) чаты с `chatKind === 'CONSPECT'` (`chat_kind = 'CONSPECT'`) мягко выделяются
+#      ненавязчивым светло-жёлтым оттенком (`.ai-chat-conspect-card`) и компактной меткой «Конспект».
+#
+# 6. ИНСТРУКЦИИ ИИ, КЛАСС УЧЕНИКА, ЗАПРЕТ НА ОПИСАНИЕ КОДА И ИНТЕРПРЕТАТОРЫ ОТВЕТОВ:
+#    - В `build_ai_system_prompt` передаются `platform`, `school_class` (1–11 класс из профиля ученика) и актуальный
+#      справочник всех функций GDZai (включая подписки, подарки, голосовой ввод и режим конспекта).
+#    - ИИ обязан подбирать уровень объяснения и допустимые формулы/теоремы строго под класс ученика и объяснять максимально
+#      просто и понятно, человеческим языком.
+#    - Строго запрещено описывать в тексте ответа код графиков/чертежей (`python`, `matplotlib`, `plt`, функции, массивы точек и т.д.) —
+#      блок ```python ... ``` автоматически рендерится сервером в картинку и скрывается от ученика.
+#    - Фронтенд Mini App (`renderRichAiHtml` + `formatInlineMarkdownAndMath`) поддерживает все форматы ответов ИИ:
+#      заголовки `#..######`, списки, таблицы Markdown, цитаты `>`, кастомные теги/выделения, LaTeX/KaTeX (`$...$`, `$$...$$`,
+#      `\(...\)`, `\[...\]`, `\text{}`, `\angle`, матрицы/системы), встроенный рендер графиков Python и inline SVG,
+#      `geo_map` гео-атлас и разборы русского языка (`rus_syntax`, `rus_morpheme`, `rus_parse`).
+#
+# 7. РЕКЛАМНЫЕ БЛОКИ И ТЕХПОДДЕРЖКА:
+#    - Произвольное перетаскивание элементов полностью убрано; вместо него подготовленные фиксированные рекламные слоты
+#      (`ai_ad_1`, `sub_ad_top`, `sub_ad_bottom`, `set_ad_top`, `set_ad_bottom`, `adm_ad_1`), которыми админ управляет через
+#      панель «Реклама» (`openAdminAdsManagerModal()`): показать/скрыть слот, добавить свою рекламу или пустой рекламный блок
+#      («Здесь может быть ваша реклама»), удалить или скрыть объявление.
+#    - Клик по пустому рекламному блоку открывает форму техподдержки с предвыбранной категорией «Рекламное предложение».
+# ==============================================================================
 """
 GDZai — Full-Stack Single-File Render Server (Python 3.13.2)
-1:1 Feature Parity Port for Telegram Mini App + Telegram Bot + /admin Portal:
-  - Shared Aiven PostgreSQL (banka_* tables & schemas, 100% compatible with Android app)
-  - Exact GDZai Void/Obsidian/Cyan/Gold Palette, Spring Bubble Animations & Liquid Glass Toggles
-  - AI Tutor (4-domain AiPromptRouter, Multi-photo Vision, Model Selector, Token Budget & Coin Exchange, SSE Streaming, KaTeX Math, Russian Syntax/Morpheme/Parse, AST-Sandboxed Python Matplotlib/SVG Compiler, 7 Embedded Vector Geo Maps)
-  - Profile & Settings (StreakAvatarView rotating lightning, EditNameDialog w/ NickGradient, Background Crop Editor, Stars native openInvoice, PaymentSuccess & StreakMilestone overlays, 5 Seasonal Overlays, 7-digit Referrals, Support & Admin Notices)
-  - Full In-App Admin Hub (Users, lip-accounts, Security Code, Background Shop, Support Tickets, Special Actions w/ Models & Subscription Tiers, User Audit, Custom Permissions, Super-Admin cred reset)
-  - /admin Web Portal (Revenue Day/7d/30d/All, User spend & Stars history, Bot Chat Transcripts, Direct DM & Photo Broadcast, Moderator RBAC)
 """
 
 from __future__ import annotations
@@ -116,6 +219,7 @@ HTTP_SESSION: Optional[aiohttp.ClientSession] = None
 BOT_POLL_TASK: Optional[asyncio.Task] = None
 LOGIN_ALERTS_TASK: Optional[asyncio.Task] = None
 REALTIME_NOTIFY_TASK: Optional[asyncio.Task] = None
+CONSPECT_CLEANUP_TASK: Optional[asyncio.Task] = None
 BOT_ME_USERNAME: str = BOT_USERNAME
 
 # Embedded zlib+base64 compressed geo/world_vector.json (populated for 100% single-file portability)
@@ -412,9 +516,22 @@ def init_bot_tables() -> None:
                     owner_uid INT NOT NULL,
                     title_txt VARCHAR(255) NOT NULL,
                     mode_tag VARCHAR(30) NOT NULL DEFAULT 'DETAILED',
+                    chat_kind VARCHAR(24) NOT NULL DEFAULT 'CHAT',
                     payload_json TEXT NOT NULL,
                     updated_stamp VARCHAR(40) NOT NULL
                 );
+                ALTER TABLE banka_ai_chats ADD COLUMN IF NOT EXISTS chat_kind VARCHAR(24) DEFAULT 'CHAT';
+
+                CREATE TABLE IF NOT EXISTS banka_conspect_transcripts (
+                    transcript_uid SERIAL PRIMARY KEY,
+                    chat_uid VARCHAR(64) NOT NULL,
+                    owner_uid INT NOT NULL,
+                    raw_text TEXT NOT NULL,
+                    duration_sec INT DEFAULT 0,
+                    created_ms BIGINT NOT NULL,
+                    expires_ms BIGINT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_conspect_transcripts_expires ON banka_conspect_transcripts (expires_ms);
 
                 CREATE TABLE IF NOT EXISTS banka_profile_changes (
                     chg_uid SERIAL PRIMARY KEY,
@@ -657,6 +774,7 @@ def init_bot_tables() -> None:
                     created_stamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 );
                 ALTER TABLE banka_stars_orders ADD COLUMN IF NOT EXISTS plan_tier VARCHAR(16) DEFAULT 'ULTRA';
+                ALTER TABLE banka_stars_orders ADD COLUMN IF NOT EXISTS beneficiary_uid INT DEFAULT 0;
 
                 CREATE TABLE IF NOT EXISTS banka_bot_users (
                     tg_user_id BIGINT PRIMARY KEY,
@@ -3019,34 +3137,43 @@ def fulfill_stars_order_sync(conn: psycopg.Connection, pay_code: str, tg_uid: in
             return {"ok": True, "already": True, "order": order}
 
         buyer_uid = int(order["buyer_uid"])
+        beneficiary = int(order.get("beneficiary_uid") or 0)
+        target_uid = beneficiary if beneficiary > 0 else buyer_uid
+        is_gift = target_uid != buyer_uid
         kind = (order.get("item_kind") or "").upper()
         stars_amt = int(order.get("stars_amount") or 0)
         ms_now = now_ms()
 
-        cur.execute("SELECT rec_uid, premium_until_ms, vip_flag, subscription_tier FROM banka_profiles_vault WHERE rec_uid=%s FOR UPDATE", (buyer_uid,))
+        cur.execute("SELECT rec_uid, entry_tag, tg_user_id, vip_flag, subscription_tier, premium_until_ms FROM banka_profiles_vault WHERE rec_uid=%s FOR UPDATE", (target_uid,))
         u = cur.fetchone()
         if not u:
             return {"ok": False, "reason": "buyer_not_found"}
+
+        buyer_login = str(order.get("buyer_login") or "")
+        if is_gift and not buyer_login:
+            cur.execute("SELECT entry_tag FROM banka_profiles_vault WHERE rec_uid=%s", (buyer_uid,))
+            br = cur.fetchone()
+            buyer_login = str((br or {}).get("entry_tag") or f"user{buyer_uid}")
 
         if kind == "BACKGROUND":
             bg_id = int(order.get("target_bg_id") or 0)
             cur.execute(
                 "INSERT INTO banka_user_backgrounds (owner_uid, bg_uid, granted_via) VALUES (%s,%s,'STARS') ON CONFLICT DO NOTHING",
-                (buyer_uid, bg_id),
+                (target_uid, bg_id),
             )
-            cur.execute("UPDATE banka_profiles_vault SET active_bg_id=%s WHERE rec_uid=%s", (bg_id, buyer_uid))
+            cur.execute("UPDATE banka_profiles_vault SET active_bg_id=%s WHERE rec_uid=%s", (bg_id, target_uid))
             cur.execute(
                 "UPDATE banka_shop_backgrounds SET sold_count = COALESCE(sold_count,0)+1, earned_stars = COALESCE(earned_stars,0)+%s WHERE bg_uid=%s",
                 (stars_amt, bg_id),
             )
-            _reward_referral_on_stars_purchase(conn, buyer_uid, stars_amt * 5, f"Покупка фона за {stars_amt} Stars")
+            _reward_referral_on_stars_purchase(conn, target_uid, stars_amt * 5, f"Покупка фона за {stars_amt} Stars")
         elif kind == "COINS":
             coins = max(1, int(order.get("coins_amount") or 0))
             cur.execute(
                 "UPDATE banka_profiles_vault SET vault_tokens = COALESCE(vault_tokens,0)+%s WHERE rec_uid=%s",
-                (coins, buyer_uid),
+                (coins, target_uid),
             )
-            _reward_referral_on_stars_purchase(conn, buyer_uid, coins, f"Покупка {coins} монет за {stars_amt} Stars")
+            _reward_referral_on_stars_purchase(conn, target_uid, coins, f"Покупка {coins} монет за {stars_amt} Stars")
         else:
             days = max(1, int(order.get("plan_days") or 30))
             tier = resolve_plan_tier(kind, order.get("plan_tier"))
@@ -3060,16 +3187,21 @@ def fulfill_stars_order_sync(conn: psycopg.Connection, pay_code: str, tg_uid: in
                 next_until = base_ms + days * 86_400_000
             cur.execute(
                 "UPDATE banka_profiles_vault SET vip_flag=TRUE, subscription_tier=%s, premium_until_ms=%s WHERE rec_uid=%s",
-                (tier, next_until, buyer_uid),
+                (tier, next_until, target_uid),
             )
-            cur.execute("SELECT referred_by_uid FROM banka_profiles_vault WHERE rec_uid=%s", (buyer_uid,))
+            if is_gift:
+                cur.execute(
+                    "INSERT INTO banka_user_notices (target_uid, kind_tag, title_txt, body_txt, reason_txt, issuer_label) VALUES (%s,'PREMIUM_GRANTED',%s,%s,'',%s)",
+                    (target_uid, f"🎁 Подарок от @{buyer_login}!", f"Пользователь @{buyer_login} подарил вам подписку GDZai {tier_lbl} на {days} дн.!", f"@{buyer_login}"),
+                )
+            cur.execute("SELECT referred_by_uid FROM banka_profiles_vault WHERE rec_uid=%s", (target_uid,))
             ref_row = cur.fetchone()
             if ref_row and ref_row.get("referred_by_uid"):
                 inv_uid = int(ref_row["referred_by_uid"])
                 cur.execute("UPDATE banka_profiles_vault SET vault_tokens=COALESCE(vault_tokens,0)+30, referral_earned_coins=COALESCE(referral_earned_coins,0)+30 WHERE rec_uid=%s", (inv_uid,))
                 cur.execute(
                     "INSERT INTO banka_referral_ledger (inviter_uid, referral_uid, reward_type, coins_delta, payout_date, note_txt) VALUES (%s,%s,'PREMIUM_BONUS',30,%s,%s)",
-                    (inv_uid, buyer_uid, today_msk_str(), f"Бонус за {tier_lbl} {days} дн. (Stars)"),
+                    (inv_uid, target_uid, today_msk_str(), f"Бонус за {tier_lbl} {days} дн. (Stars)"),
                 )
 
         cur.execute(
@@ -3078,7 +3210,7 @@ def fulfill_stars_order_sync(conn: psycopg.Connection, pay_code: str, tg_uid: in
         )
         cur.execute("SELECT * FROM banka_stars_orders WHERE order_uid=%s", (order["order_uid"],))
         updated_order = cur.fetchone()
-        return {"ok": True, "already": False, "order": updated_order}
+        return {"ok": True, "already": False, "order": updated_order, "is_gift": is_gift, "target_tg_id": int(u.get("tg_user_id") or 0), "buyer_login": buyer_login}
 
 
 BOT2_STATES: dict[int, dict[str, Any]] = {}
@@ -4073,6 +4205,16 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
 
         res = await run_db(_paid)
         if res.get("ok"):
+            if res.get("is_gift") and not res.get("already") and int(res.get("target_tg_id") or 0) > 0:
+                ord_p = res.get("order") or {}
+                days_p = int(ord_p.get("plan_days") or 30)
+                t_lbl = "Plus" if resolve_plan_tier(ord_p.get("item_kind") or "", ord_p.get("plan_tier")) == "PLUS" else "Ultra"
+                b_log = html_lib.escape(str(res.get("buyer_login") or ""))
+                await tg_send_text(
+                    int(res["target_tg_id"]),
+                    f"🎁 <b>Вам подарили подписку GDZai {t_lbl}!</b>\nОтправитель: <code>@{b_log}</code>\nСрок: <b>{days_p} дн.</b>",
+                    reply_markup=_miniapp_keyboard(),
+                )
             await tg_send_text(chat_id, f"✅ <b>Оплата прошла успешно!</b>\nЗаказ <b>{html_lib.escape(pay_code)}</b> активирован. Откройте приложение GDZai!", reply_markup=_miniapp_keyboard())
         else:
             await tg_send_text(chat_id, "⚠️ Платёж получен, но возникла ошибка активации. Напишите в поддержку в приложении.")
@@ -4363,9 +4505,33 @@ DEFAULT_AI_MODELS: list[dict[str, Any]] = [
 ]
 
 DEFAULT_SUBSCRIPTION_CONFIG: dict[str, dict[str, Any]] = {
-    "NONE": {"monthlyRubPrice": 0.0, "discount3mPercent": 0, "discount6mPercent": 0, "tokenLimit": 50000, "unlimitedTokens": False, "aiDisabledForTier": False, "dailyPhotoLimit": 10, "unlimitedPhotos": False, "tokensPerCoin": 500, "allowDetailedMode": True, "allowBriefMode": True},
-    "PLUS": {"monthlyRubPrice": 129.0, "discount3mPercent": 10, "discount6mPercent": 20, "tokenLimit": 350000, "unlimitedTokens": False, "aiDisabledForTier": False, "dailyPhotoLimit": 50, "unlimitedPhotos": False, "tokensPerCoin": 1000, "allowDetailedMode": True, "allowBriefMode": True},
-    "ULTRA": {"monthlyRubPrice": 249.0, "discount3mPercent": 15, "discount6mPercent": 25, "tokenLimit": 1500000, "unlimitedTokens": False, "aiDisabledForTier": False, "dailyPhotoLimit": 0, "unlimitedPhotos": True, "tokensPerCoin": 2000, "allowDetailedMode": True, "allowBriefMode": True},
+    "NONE": {
+        "monthlyRubPrice": 0.0, "discount3mPercent": 0, "discount6mPercent": 0,
+        "tokenLimit": 50000, "unlimitedTokens": False, "aiDisabledForTier": False,
+        "dailyPhotoLimit": 10, "unlimitedPhotos": False, "tokensPerCoin": 500,
+        "allowDetailedMode": True, "allowBriefMode": True,
+        "conspectEnabled": False, "conspectMaxMinutes": 15,
+        "conspectAllowBrief": True, "conspectAllowDetailed": False,
+        "conspectMinScale": 1, "conspectMaxScale": 5,
+    },
+    "PLUS": {
+        "monthlyRubPrice": 129.0, "discount3mPercent": 10, "discount6mPercent": 20,
+        "tokenLimit": 350000, "unlimitedTokens": False, "aiDisabledForTier": False,
+        "dailyPhotoLimit": 50, "unlimitedPhotos": False, "tokensPerCoin": 1000,
+        "allowDetailedMode": True, "allowBriefMode": True,
+        "conspectEnabled": True, "conspectMaxMinutes": 45,
+        "conspectAllowBrief": True, "conspectAllowDetailed": True,
+        "conspectMinScale": 1, "conspectMaxScale": 8,
+    },
+    "ULTRA": {
+        "monthlyRubPrice": 249.0, "discount3mPercent": 15, "discount6mPercent": 25,
+        "tokenLimit": 1500000, "unlimitedTokens": False, "aiDisabledForTier": False,
+        "dailyPhotoLimit": 0, "unlimitedPhotos": True, "tokensPerCoin": 2000,
+        "allowDetailedMode": True, "allowBriefMode": True,
+        "conspectEnabled": True, "conspectMaxMinutes": 60,
+        "conspectAllowBrief": True, "conspectAllowDetailed": True,
+        "conspectMinScale": 1, "conspectMaxScale": 10,
+    },
 }
 
 
@@ -4417,6 +4583,11 @@ def parse_subscription_config(raw_json: Any) -> dict[str, dict[str, Any]]:
                         cur[k] = max(0, int(ov[k]))
                     elif isinstance(dv, float):
                         cur[k] = max(0.0, float(ov[k]))
+        cur["conspectMaxMinutes"] = max(1, min(180, int(cur.get("conspectMaxMinutes") or 60)))
+        s_min = max(1, min(10, int(cur.get("conspectMinScale") or 1)))
+        s_max = max(s_min, min(10, int(cur.get("conspectMaxScale") or 10)))
+        cur["conspectMinScale"] = s_min
+        cur["conspectMaxScale"] = s_max
         out[tier_key] = cur
     return out
 
@@ -4440,14 +4611,6 @@ def parse_ad_layout(raw_json: Any) -> dict[str, Any]:
             if not bid or not isinstance(v, dict):
                 continue
             item: dict[str, Any] = {}
-            for num_k in ("dx", "dy", "w", "h", "z"):
-                if num_k in v and v[num_k] is not None:
-                    try:
-                        val = float(v[num_k])
-                        if math.isfinite(val):
-                            item[num_k] = int(round(val)) if num_k == "z" else round(val, 1)
-                    except Exception:
-                        pass
             if "hidden" in v:
                 item["hidden"] = bool(v["hidden"])
             if item:
@@ -5317,11 +5480,11 @@ def build_ai_system_prompt(
     app_guide = (
         "АКТУАЛЬНАЯ СТРУКТУРА И ТЕХНИЧЕСКИЙ СПРАВОЧНИК GDZai:\n"
         "- Нижняя панель навигации (плавающий слайдер вкладок): «ИИ», «Подписки», «Админка» (видна админам и модераторам с правами), «Настройки».\n"
-        "- Вкладка «ИИ» (ИИ-Репетитор): выбор модели ИИ (с разграничением по тарифам FREE / Plus / Ultra), переключение режима ответа («Развёрнутый» / «Краткий»), прикрепление до 5 фото задачи (в пределах дневного лимита фото), ГОЛОСОВОЙ ВВОД через кнопку микрофона рядом с полем ввода (всплывающая капля в стиле жидкого стекла, распознавание речи на русском языке + серверный fallback для WebView, просмотр текста на пол-экрана с возможностью сразу отправить любой выбранной модели или сначала отредактировать), счётчик оставшихся токенов на месяц + быстрый обмен монет на токены, «История диалогов», кнопка «Повторить ответ» (стрелка ▾), копирование ответа, авто-рендер формул (KaTeX), графиков/чертежей, гео-атласа (`geo_map`) и разборов русского языка (`rus_syntax`, `rus_morpheme`, `rus_parse`).\n"
-        "- Верхнее кликабельное предупреждение при ограничениях: если пользователь на бесплатном тарифе FREE или Plus пытается выбрать закрытый режим ответа, закрытую модель ИИ, либо исчерпал лимит токенов/фото — сверху появляется кликабельное уведомление; нажатие на него сразу открывает вкладку «Подписки» и мягко подсвечивает нужный пункт отличий.\n"
-        "- Вкладка «Подписки»: карточка текущего тарифа (`FREE`, `Plus` или `Ultra`), срока действия и остатков токенов/фото; выбор тарифа **Plus** или **Ultra** на срок **1, 3 или 6 месяцев** (все цены, скидки за 3/6 мес., лимиты токенов/фото, курсы обмена монет и доступные модели/режимы берутся в реальном времени из настроек админа); сравнение «Отличия Plus/Ultra от Обычного»; оплата подписки через **GRAM** (`TON / Gram Wallet / @wallet`), **Telegram Stars** или **монеты**; блок «Обмен монет на доп. токены ИИ»; блок «Магазин монет» (пополнение баланса монет через GRAM или Telegram Stars).\n"
-        "- Вкладка «Настройки»: Профиль (аватар и цветовой акцент, редактирование имени, класса обучения [1–11] и био, градиентный ник для подписчиков, закрепление/открепление Telegram-аккаунта и код безопасности, смена пароля, выход); «Серия активности ⚡» (180 сек/день, этапы молнии и награды); «Фоны» и «Кадрирование фона» по 4 зонам (если вкладка фонов не скрыта админом); «Оформление и ИИ» (Тёмная/Светлая тема, Расширенное ИИ, Жидкое стекло, Плавающие тумблеры и слайдеры, Сезонные эффекты — снег, хеллоуин, лето, весна, осень); «Магазин» (ежедневный бонус +3 монеты для подписчиков при активности 3+ мин/сутки, окно подписок со знаком `?`, пополнение монет, магазин фонов, реферальная программа с 7-значным кодом: +4 дня подписки, +1..3 монеты/день с серии друга и 20% кешбэк); «Уведомления 🔔» (ответы поддержки и письма администрации); «Техподдержка 🎧» (создание и отслеживание обращений и обжалований; жалобы подписчиков помечаются красной меткой `!` и идут первыми).\n"
-        "- Вкладка «Админка» (для админов и модераторов): Пользователи (аудит, выдача/снятие Plus и Ultra, монеты, серия, сброс токенов ИИ, кастомные права, предупреждения, бан), lip-аккаунты, Код безопасности, Магазин фонов, Техподдержка, Спец.действия (управление моделями ИИ и их minTier/видимостью, настройка тарифов FREE/PLUS/ULTRA: цены ₽, скидки 3/6 мес., лимиты токенов/фото, курс токенов за монету, допуск режимов; Kill-Switch жидкого стекла и плавающих тумблеров для Mini App и APK; отключение способов оплаты Coins/GRAM/Stars и Telegram-входа; курсы Telegram Stars / GRAM и TON-кошелёк; тех.режим; сезонные эффекты; скрытие вкладки «Фоны»).\n"
+        "- Вкладка «ИИ» (ИИ-Репетитор): выбор модели ИИ (с разграничением по тарифам FREE / Plus / Ultra), переключение режима ответа («Развёрнутый» / «Краткий»), прикрепление до 5 фото задачи (в пределах дневного лимита фото), ГОЛОСОВОЙ ВВОД через кнопку микрофона рядом с полем ввода (всплывающая капля в стиле жидкого стекла, распознавание речи на русском языке + серверный fallback для WebView, просмотр текста на пол-экрана с возможностью сразу отправить любой выбранной модели или сначала отредактировать), РЕЖИМ КОНСПЕКТА на экране нового чата между окном «Готов решить любую задачу!» и рекламой (непрерывная запись урока до лимита времени [до 60 мин.], свёртывание в фон с кнопкой возврата слева, без ручного редактирования речи; по завершении — выбор стиля «Краткий»/«Развёрнутый», шкала подробности 1–10; исходная запись слов автоматически удаляется из БД через 12 часов, а в истории чатов остаётся только готовый конспект, мягко подсвеченный жёлтым оттенком), счётчик оставшихся токенов на месяц + быстрый обмен монет на токены, «История диалогов», кнопка «Повторить ответ» (стрелка ▾), копирование ответа, авто-рендер формул (KaTeX), графиков/чертежей, гео-атласа (`geo_map`) и разборов русского языка (`rus_syntax`, `rus_morpheme`, `rus_parse`).\n"
+        "- Верхнее кликабельное предупреждение при ограничениях: если пользователь на бесплатном тарифе FREE или Plus пытается выбрать закрытый режим ответа, закрытую модель ИИ, режим конспекта или исчерпал лимит токенов/фото — сверху появляется кликабельное уведомление; нажатие на него сразу открывает вкладку «Подписки» и мягко подсвечивает нужный пункт отличий.\n"
+        "- Вкладка «Подписки»: карточка текущего тарифа (`FREE`, `Plus` или `Ultra`), срока действия и остатков токенов/фото; кнопка подарка (рядом с заголовком «Выберите подписку») для ПОДАРКА подписки Plus/Ultra другу на 1/3/6 мес. (за монеты, Telegram Stars или GRAM) и покупки дополнительных токенов ИИ другому пользователю за монеты; выбор тарифа **Plus** или **Ultra** на срок **1, 3 или 6 месяцев** (все цены, скидки за 3/6 мес., лимиты токенов/фото, курсы обмена монет, настройки режима конспекта и доступные модели/режимы берутся в реальном времени из настроек админа); сравнение «Отличия Plus/Ultra от Обычного»; оплата подписки через **GRAM** (`TON / Gram Wallet / @wallet`), **Telegram Stars** или **монеты**; блок «Обмен монет на доп. токены ИИ»; блок «Магазин монет» (пополнение баланса монет через GRAM или Telegram Stars).\n"
+        "- Вкладка «Настройки»: Профиль (аватар и цветовой акцент, редактирование имени, класса обучения [1–11] и био, градиентный ник для подписчиков, закрепление/открепление Telegram-аккаунта и код безопасности, смена пароля, выход); «Серия активности ⚡» (180 сек/день, этапы молнии и награды); «Фоны» и «Кадрирование фона» по 4 зонам (если вкладка фонов не скрыта админом); «Оформление и ИИ» (Тёмная/Светлая тема, Расширенное ИИ, Жидкое стекло, Плавающие тумблеры и слайдеры, Сезонные эффекты — снег, хеллоуин, лето, весна, осень); «Магазин» (ежедневный бонус +3 монеты для подписчиков при активности 3+ мин/сутки, окно подписок, пополнение монет, магазин фонов, реферальная программа с 7-значным кодом: +4 дня подписки, +1..3 монеты/день с серии друга и 20% кешбэк); «Уведомления 🔔» (ответы поддержки и письма администрации); «Техподдержка 🎧» (создание и отслеживание обращений и обжалований; жалобы подписчиков помечаются красной меткой `!` и идут первыми).\n"
+        "- Вкладка «Админка» (для админов и модераторов): Пользователи (аудит, выдача/снятие Plus и Ultra, монеты, серия, сброс токенов ИИ, кастомные права, предупреждения, бан), lip-аккаунты, Код безопасности, Магазин фонов, Техподдержка, Спец.действия (управление моделями ИИ и их minTier/видимостью, настройка тарифов FREE/PLUS/ULTRA: цены ₽, скидки 3/6 мес., лимиты токенов/фото, курс токенов за монету, допуск режимов и параметры режима конспекта — доступ, лимит минут, шкала 1–10; Kill-Switch жидкого стекла и плавающих тумблеров для Mini App и APK; отключение способов оплаты Coins/GRAM/Stars и Telegram-входа; курсы Telegram Stars / GRAM и TON-кошелёк; тех.режим; сезонные эффекты; скрытие вкладки «Фоны»).\n"
         "- Команды Telegram-бота: `/start` (открыть Mini App и меню), `/shop` (магазин подписок/монет/фонов), `/gram` (оплата GRAM / `@wallet`), `/notify` (настройки уведомлений о жалобах в ТГ), `/link логин пароль` и `/unlink` (привязка/отвязка аккаунта к Telegram для входа без пароля), `/pay КОД` (оплата счёта Stars).\n"
         "- Типовые подсказки по проблемам: если не работает голосовой ввод в Telegram Mini App — проверить разрешение на микрофон для Telegram на устройстве; если распознавание в реальном времени недоступно, продиктовать запись и нажать «Готово» (распознается автоматически). При нехватке токенов — обменять монеты во вкладке «Подписки» (или нажать на счётчик токенов сверху чата).\n\n"
         "ПОМОЩЬ ПО ОШИБКАМ GDZai И АВТО-ОБРАЩЕНИЕ В ПОДДЕРЖКУ:\n"
@@ -5390,6 +5553,50 @@ def build_ai_system_prompt(
     if domains == ["GENERAL"]:
         parts.append("МОДУЛЬ ОБЩИЕ ПРЕДМЕТЫ: дай точный, простой и понятный структурированный ответ на русском языке под класс ученика (при необходимости статистики — график ```python ... ``` + `plt.show()`, без описания кода в тексте).")
     return "\n\n".join(parts)
+
+
+def build_conspect_system_prompt(
+    conspect_type: str = "DETAILED",
+    scale: int = 5,
+    duration_sec: int = 0,
+    school_class: str = "",
+) -> str:
+    ctype = "BRIEF" if str(conspect_type or "DETAILED").upper() == "BRIEF" else "DETAILED"
+    sc = max(1, min(10, int(scale or 5)))
+    mins = max(1, round(max(1, int(duration_sec or 0)) / 60)) if duration_sec >= 45 else 1
+    sc_raw = (school_class or "").strip()
+    m_grade = re.search(r"\b(1[01]|[1-9])\b", sc_raw) or re.search(r"(1[01]|[1-9])", sc_raw)
+    grade_str = f"{m_grade.group(1)} класс" if m_grade else "школьный уровень"
+    if ctype == "BRIEF":
+        mode_desc = (
+            "СТИЛЬ КОНСПЕКТА: КРАТКИЙ — «Без мелких нюансов, основные аспекты».\n"
+            "- Выдели главную тему урока, ключевые определения, основные формулы/правила и короткие итоги.\n"
+            "- Опускай второстепенные отступления, организационные реплики и мелкие повторы учителя."
+        )
+    else:
+        mode_desc = (
+            "СТИЛЬ КОНСПЕКТА: РАЗВЁРНУТЫЙ — «Со всеми деталями и тонкостями».\n"
+            "- Бережно сохрани ВСЕ смысловые блоки, объяснения учителя, доказательства, примеры задач, исключения, даты, термины и практические нюансы.\n"
+            "- Очисти только разговорный мусор и оговорки, но не выбрасывай учебные подробности."
+        )
+    scale_desc = (
+        f"ШКАЛА СЖАТИЯ И ПОДРОБНОСТИ: {sc} из 10 "
+        + ("(1–3: сверхсжато — главные тезисы и опорные пункты)." if sc <= 3 else
+           ("(4–7: сбалансированный структурированный конспект по всем темам урока)." if sc <= 7 else
+            "(8–10: максимально полный и подробный конспект с разбором примеров и пояснений)."))
+    )
+    return (
+        "Ты — интеллектуальный составитель учебных конспектов GDZai.\n"
+        f"Твоя задача — превратить живую расшифровку аудиозаписи урока (~{mins} мин., уровень: {grade_str}) в чистый, идеально структурированный и лёгкий для повторения конспект СТРОГО НА РУССКОМ ЯЗЫКЕ.\n\n"
+        f"{mode_desc}\n"
+        f"{scale_desc}\n\n"
+        "ПРАВИЛА ОФОРМЛЕНИЯ КОНСПЕКТА:\n"
+        "1. ЯЗЫК — СТРОГО РУССКИЙ. Запрещены иероглифы и случайные английские слова-паразиты.\n"
+        "2. Очисти устную речь: убери фразы вроде «к доске идёт Иванов», «откройте тетради», паузы, повторы и бытовой шум, восстанови орфографию и термины по контексту урока.\n"
+        "3. Используй аккуратное оформление GDZai: заголовки `### Тема урока`, `### 1. ...`, выделение ключевых понятий, списки, формулы в `$...$` / `$$...$$`, при необходимости таблицы `| ... |` и финальный блок `**Главное из урока:**`.\n"
+        "4. Если в речи упоминались математические выражения, законы физики, химические уравнения или даты — аккуратно запиши их в правильном виде.\n"
+        "5. Объясняй ясно и понятно под уровень ученика (" + grade_str + ")."
+    )
 
 
 # ==============================================================================
@@ -6559,7 +6766,7 @@ def _fetch_ai_chats_meta_sync(conn: psycopg.Connection, owner_uid: int, limit: i
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT chat_uid, title_txt, mode_tag, updated_stamp,
+                SELECT chat_uid, title_txt, mode_tag, COALESCE(chat_kind,'CHAT') AS chat_kind, updated_stamp,
                        CASE WHEN COALESCE(TRIM(payload_json),'') ~ '^\\[' THEN jsonb_array_length(payload_json::jsonb) ELSE 0 END AS msg_cnt
                 FROM banka_ai_chats
                 WHERE owner_uid=%s
@@ -6574,6 +6781,8 @@ def _fetch_ai_chats_meta_sync(conn: psycopg.Connection, owner_uid: int, limit: i
                     "id": r["chat_uid"],
                     "title": r["title_txt"],
                     "mode": r["mode_tag"],
+                    "chatKind": str(r.get("chat_kind") or "CHAT").upper(),
+                    "isConspect": str(r.get("chat_kind") or "").upper() == "CONSPECT",
                     "messages": [],
                     "messagesCount": int(r.get("msg_cnt") or 0),
                     "updatedAt": r["updated_stamp"],
@@ -6583,16 +6792,19 @@ def _fetch_ai_chats_meta_sync(conn: psycopg.Connection, owner_uid: int, limit: i
     except Exception:
         conn.rollback()
         with conn.cursor() as cur:
-            cur.execute("SELECT chat_uid, title_txt, mode_tag, payload_json, updated_stamp FROM banka_ai_chats WHERE owner_uid=%s ORDER BY updated_stamp DESC LIMIT %s", (owner_uid, limit))
+            cur.execute("SELECT chat_uid, title_txt, mode_tag, COALESCE(chat_kind,'CHAT') AS chat_kind, payload_json, updated_stamp FROM banka_ai_chats WHERE owner_uid=%s ORDER BY updated_stamp DESC LIMIT %s", (owner_uid, limit))
             rows = cur.fetchall()
             out = []
             for r in rows:
                 raw_msgs = parse_json_safe(r.get("payload_json"), [])
                 cnt = len(raw_msgs) if isinstance(raw_msgs, list) else 0
+                ck = str(r.get("chat_kind") or "CHAT").upper()
                 out.append({
                     "id": r["chat_uid"],
                     "title": r["title_txt"],
                     "mode": r["mode_tag"],
+                    "chatKind": ck,
+                    "isConspect": ck == "CONSPECT",
                     "messages": [],
                     "messagesCount": cnt,
                     "updatedAt": r["updated_stamp"],
@@ -6616,16 +6828,19 @@ async def api_ai_chat_detail(request: web.Request) -> web.Response:
 
     def _load(conn):
         with conn.cursor() as cur:
-            cur.execute("SELECT chat_uid, title_txt, mode_tag, payload_json, updated_stamp FROM banka_ai_chats WHERE chat_uid=%s AND owner_uid=%s", (cid, user["id"]))
+            cur.execute("SELECT chat_uid, title_txt, mode_tag, COALESCE(chat_kind,'CHAT') AS chat_kind, payload_json, updated_stamp FROM banka_ai_chats WHERE chat_uid=%s AND owner_uid=%s", (cid, user["id"]))
             r = cur.fetchone()
             if not r:
                 return None
             raw_msgs = parse_json_safe(r.get("payload_json"), [])
             norm = _normalize_ai_messages(raw_msgs if isinstance(raw_msgs, list) else [], str(r.get("mode_tag") or "DETAILED"))
+            ck = str(r.get("chat_kind") or "CHAT").upper()
             return {
                 "id": r["chat_uid"],
                 "title": r["title_txt"],
                 "mode": r["mode_tag"],
+                "chatKind": ck,
+                "isConspect": ck == "CONSPECT",
                 "messages": norm,
                 "messagesCount": len(norm),
                 "updatedAt": r["updated_stamp"],
@@ -6651,19 +6866,21 @@ async def api_ai_chat_delete(request: web.Request) -> web.Response:
     return web.json_response({"ok": True})
 
 
-def _save_ai_chat_sync(conn: psycopg.Connection, chat_id: str, owner_uid: int, title: str, mode: str, msgs: list[dict[str, Any]]) -> None:
+def _save_ai_chat_sync(conn: psycopg.Connection, chat_id: str, owner_uid: int, title: str, mode: str, msgs: list[dict[str, Any]], chat_kind: str = "CHAT") -> None:
     compact_msgs = _normalize_ai_messages(msgs[-30:], mode)
     ts = datetime.now(timezone.utc).isoformat()
+    safe_kind = "CONSPECT" if str(chat_kind or "CHAT").upper() == "CONSPECT" else "CHAT"
     with conn.cursor() as cur:
         cur.execute(
             """
-            INSERT INTO banka_ai_chats (chat_uid, owner_uid, title_txt, mode_tag, payload_json, updated_stamp)
-            VALUES (%s,%s,%s,%s,%s,%s)
+            INSERT INTO banka_ai_chats (chat_uid, owner_uid, title_txt, mode_tag, chat_kind, payload_json, updated_stamp)
+            VALUES (%s,%s,%s,%s,%s,%s,%s)
             ON CONFLICT (chat_uid) DO UPDATE SET
                 title_txt=EXCLUDED.title_txt, mode_tag=EXCLUDED.mode_tag,
+                chat_kind=CASE WHEN banka_ai_chats.chat_kind='CONSPECT' THEN 'CONSPECT' ELSE EXCLUDED.chat_kind END,
                 payload_json=EXCLUDED.payload_json, updated_stamp=EXCLUDED.updated_stamp
             """,
-            (chat_id, owner_uid, title[:240], mode[:24], json.dumps(compact_msgs, ensure_ascii=False), ts),
+            (chat_id, owner_uid, title[:240], mode[:24], safe_kind, json.dumps(compact_msgs, ensure_ascii=False), ts),
         )
 
 
@@ -7033,6 +7250,493 @@ async def api_ai_transcribe(request: web.Request) -> web.Response:
             last_err = str(e)
             continue
     return web.json_response({"error": last_err or "Не удалось распознать речь"}, status=502)
+
+
+CONSPECT_TTL_MS = 12 * 3600 * 1000
+
+
+def purge_expired_conspect_transcripts_sync(conn: psycopg.Connection) -> int:
+    ms_now = now_ms()
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM banka_conspect_transcripts WHERE expires_ms <= %s", (ms_now,))
+        return int(cur.rowcount or 0)
+
+
+async def conspect_cleanup_worker() -> None:
+    while True:
+        try:
+            deleted = await run_db(purge_expired_conspect_transcripts_sync)
+            if deleted > 0:
+                log.info("Purged %s expired conspectus raw transcripts (>12h)", deleted)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.debug("Conspect cleanup tick error: %s", e)
+        await asyncio.sleep(300)
+
+
+def _resolve_tg_uid_for_gdz(conn: psycopg.Connection, gdz_uid: int) -> int:
+    if gdz_uid <= 0:
+        return 0
+    with conn.cursor() as cur:
+        cur.execute("SELECT COALESCE(tg_user_id,0) AS tid FROM banka_profiles_vault WHERE rec_uid=%s LIMIT 1", (gdz_uid,))
+        r = cur.fetchone()
+        if r and int(r.get("tid") or 0) > 0:
+            return int(r["tid"])
+        cur.execute("SELECT tg_user_id FROM banka_bot_users WHERE linked_gdz_uid=%s OR gdz_user_id=%s ORDER BY last_active_at DESC NULLS LAST LIMIT 1", (gdz_uid, gdz_uid))
+        br = cur.fetchone()
+        return int((br or {}).get("tg_user_id") or 0)
+
+
+async def api_conspect_generate(request: web.Request) -> web.Response:
+    user = await get_current_miniapp_user(request)
+    if not user:
+        return web.json_response({"error": "Unauthorized"}, status=401)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+
+    chat_id = (str(body.get("chatId") or "").strip() or ("con_" + secrets.token_hex(7)))[:60]
+    transcript = str(body.get("transcript") or "").strip()
+    if len(transcript) < 3:
+        return web.json_response({"error": "Запись пуста — ничего не распознано"}, status=400)
+    transcript = transcript[:160000]
+    ctype = "BRIEF" if str(body.get("conspectType") or "DETAILED").strip().upper() == "BRIEF" else "DETAILED"
+    scale = max(1, min(10, int(body.get("scale") or 5)))
+    duration_sec = max(1, min(3 * 3600, int(body.get("durationSec") or 1)))
+    requested_model = str(body.get("modelId") or "").strip()
+
+    cur_month = current_msk_month()
+
+    def _check_and_stage(conn):
+        purge_expired_conspect_transcripts_sync(conn)
+        with conn.cursor() as cur:
+            cur.execute("SELECT ai_off_flag, ai_models_json, subscription_config_json FROM banka_system_config WHERE cfg_uid=1")
+            cfg = cur.fetchone() or {}
+            cur.execute(
+                "SELECT vip_flag, subscription_tier, premium_until_ms, ai_tokens_used, ai_tokens_bonus, ai_tokens_period FROM banka_profiles_vault WHERE rec_uid=%s",
+                (user["id"],),
+            )
+            u_row = cur.fetchone() or {}
+        models = parse_ai_models(cfg.get("ai_models_json"))
+        sub_cfg = parse_subscription_config(cfg.get("subscription_config_json"))
+        tier = effective_subscription_tier(u_row) if u_row else str(user.get("subscriptionTier") or "NONE").upper()
+        tc = sub_cfg.get(tier, DEFAULT_SUBSCRIPTION_CONFIG["NONE"])
+
+        if not user["isAdmin"]:
+            if cfg.get("ai_off_flag"):
+                return None, "Нейросеть временно отключена на технические работы."
+            if tc.get("aiDisabledForTier"):
+                t_lbl = "FREE" if tier == "NONE" else tier
+                return None, f"ИИ временно отключён для тарифа {t_lbl}."
+            if not tc.get("conspectEnabled", True):
+                return None, "Режим конспекта закрыт для вашего тарифа."
+            max_min = max(1, int(tc.get("conspectMaxMinutes") or 60))
+            if duration_sec > (max_min * 60 + 45):
+                return None, f"Превышен лимит записи конспекта ({max_min} мин.) для вашего тарифа."
+            if ctype == "BRIEF" and not tc.get("conspectAllowBrief", True):
+                return None, "Краткий тип конспекта недоступен на вашем тарифе."
+            if ctype == "DETAILED" and not tc.get("conspectAllowDetailed", True):
+                return None, "Развёрнутый тип конспекта недоступен на вашем тарифе."
+            s_min = max(1, min(10, int(tc.get("conspectMinScale") or 1)))
+            s_max = max(s_min, min(10, int(tc.get("conspectMaxScale") or 10)))
+            if scale < s_min or scale > s_max:
+                return None, f"Масштаб {scale}/10 недоступен для вашего тарифа (доступно {s_min}–{s_max})."
+            used_tokens = int(u_row.get("ai_tokens_used") or 0) if (u_row.get("ai_tokens_period") or "") in ("", cur_month) else 0
+            bonus_tokens = int(u_row.get("ai_tokens_bonus") or 0)
+            if not tc.get("unlimitedTokens", False):
+                budget = int(tc.get("tokenLimit") or 0) + max(0, bonus_tokens)
+                if used_tokens >= budget:
+                    return None, f"Исчерпан лимит токенов ИИ на месяц ({used_tokens}/{budget}). Обменяйте монеты на токены или обновите подписку."
+
+        ms_now = now_ms()
+        exp_ms = ms_now + CONSPECT_TTL_MS
+        rec_uid = "cr_" + secrets.token_hex(10)
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO banka_conspect_transcripts (rec_uid, owner_uid, chat_uid, transcript_txt, duration_sec, created_ms, expires_ms)
+                VALUES (%s,%s,%s,%s,%s,%s,%s)
+                """,
+                (rec_uid, user["id"], chat_id, transcript, duration_sec, ms_now, exp_ms),
+            )
+        return {"models": models, "tier": tier, "tc": tc, "tempId": rec_uid, "expiresMs": exp_ms}, None
+
+    ctx, err = await run_db(_check_and_stage)
+    if err:
+        return web.json_response({"error": err}, status=403)
+    if not OPENROUTER_API_KEY:
+        return web.json_response({"error": "OPENROUTER_API_KEY не задан на сервере"}, status=503)
+
+    sys_prompt = build_conspect_system_prompt(ctype, scale, duration_sec, school_class=user.get("schoolClass") or "")
+    or_msgs = [
+        {"role": "system", "content": sys_prompt},
+        {"role": "user", "content": f"Вот расшифровка прослушанного урока (сделай конспект, тип: {'Краткий' if ctype=='BRIEF' else 'Развёрнутый'}, масштаб {scale}/10):\n\n{transcript}"},
+    ]
+
+    resp = web.StreamResponse(status=200, headers={
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache",
+        "Connection": "keep-alive",
+        "X-Accel-Buffering": "no",
+    })
+    await resp.prepare(request)
+
+    full_answer: list[str] = []
+    tier_rank = {"NONE": 0, "PLUS": 1, "ULTRA": 2}.get(ctx.get("tier", "NONE"), 0)
+    models_cfg = ctx.get("models") or DEFAULT_AI_MODELS
+    enabled_models = [
+        m for m in models_cfg
+        if m.get("enabled", True) and (
+            user["isAdmin"] or tier_rank >= {"ALL": 0, "PLUS": 1, "ULTRA": 2}.get(str(m.get("minTier") or "ALL").upper(), 0)
+        )
+    ]
+    preferred_list: list[str] = []
+    if requested_model and (user["isAdmin"] or any(m["id"] == requested_model for m in enabled_models)):
+        preferred_list.append(requested_model)
+    for m in enabled_models:
+        preferred_list.append(m["id"])
+    raw_candidates = preferred_list + [OPENROUTER_MODEL] + [m.strip() for m in OPENROUTER_FALLBACK_MODELS.split(",") if m.strip()]
+    candidate_models: list[str] = []
+    for m_id in raw_candidates:
+        if m_id and m_id not in candidate_models:
+            candidate_models.append(m_id)
+    if not candidate_models:
+        candidate_models = ["google/gemma-4-31b-it:free", "google/gemma-4-26b-a4b-it:free", "openrouter/free"]
+
+    headers = {
+        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+        "Content-Type": "application/json",
+        "HTTP-Referer": PUBLIC_URL or "https://gdzai.app",
+        "X-Title": "GDZai Conspectus",
+    }
+
+    last_error = ""
+    reported_tokens = 0
+    for model_id in candidate_models:
+        payload = {"model": model_id, "messages": or_msgs, "stream": True, "stream_options": {"include_usage": True}, "temperature": 0.15, "top_p": 0.85}
+        stream_err = ""
+        try:
+            async with HTTP_SESSION.post(
+                "https://openrouter.ai/api/v1/chat/completions",
+                headers=headers,
+                json=payload,
+                timeout=aiohttp.ClientTimeout(total=180),
+            ) as up:
+                if up.status != 200:
+                    err_txt = await up.text()
+                    last_error = f"OpenRouter {up.status}: {err_txt[:220]}"
+                    if up.status in (401, 403):
+                        break
+                    continue
+                buf = b""
+                last_ka = time.monotonic()
+                async for chunk in up.content.iter_any():
+                    buf += chunk
+                    while b"\n" in buf:
+                        line_b, buf = buf.split(b"\n", 1)
+                        line = line_b.decode("utf-8", errors="ignore").strip()
+                        if not line.startswith("data:"):
+                            continue
+                        payload_s = line[5:].strip()
+                        if payload_s == "[DONE]":
+                            break
+                        try:
+                            obj = json.loads(payload_s)
+                        except Exception:
+                            continue
+                        usage_obj = obj.get("usage")
+                        if isinstance(usage_obj, dict):
+                            tot_t = int(usage_obj.get("total_tokens") or (int(usage_obj.get("prompt_tokens") or 0) + int(usage_obj.get("completion_tokens") or 0)))
+                            if tot_t > reported_tokens:
+                                reported_tokens = tot_t
+                        err_obj = obj.get("error")
+                        if err_obj:
+                            err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+                            stream_err = f"OpenRouter error ({model_id}): {str(err_msg)[:220]}"
+                            break
+                        delta_obj = (((obj.get("choices") or [{}])[0]).get("delta") or {})
+                        delta = delta_obj.get("content") or ""
+                        clean = sanitize_ai_output(delta)
+                        if clean:
+                            full_answer.append(clean)
+                            await resp.write(f"data: {json.dumps({'delta': clean}, ensure_ascii=False)}\n\n".encode("utf-8"))
+                        elif (delta_obj.get("reasoning") or delta_obj.get("reasoning_content")) and (time.monotonic() - last_ka) >= 3.0:
+                            last_ka = time.monotonic()
+                            await resp.write(b": thinking\n\n")
+                    if stream_err:
+                        break
+        except Exception as e:
+            last_error = str(e)
+            if full_answer:
+                break
+            continue
+        if full_answer:
+            break
+        if stream_err:
+            last_error = stream_err
+            continue
+        last_error = f"Модель {model_id} вернула пустой ответ"
+
+    final_txt = "".join(full_answer).strip()
+    if final_txt:
+        tokens_charged = reported_tokens if reported_tokens > 0 else max(1, (len(transcript) + len(final_txt)) // 3)
+        dur_m, dur_s = divmod(duration_sec, 60)
+        dur_lbl = f"{dur_m} мин {dur_s:02d} сек" if dur_m > 0 else f"{dur_s} сек"
+        type_lbl = "Краткий" if ctype == "BRIEF" else "Развёрнутый"
+        compact_user_msg = f"🎙 Конспект урока ({dur_lbl} • {type_lbl} • {scale}/10)"
+        req_title = str(body.get("title") or "").strip()
+        if not req_title:
+            first_h = ""
+            for ln in final_txt.splitlines():
+                clean_ln = re.sub(r"^[#*\-\s]+", "", ln).strip()
+                if len(clean_ln) >= 4:
+                    first_h = clean_ln
+                    break
+            req_title = f"Конспект: {first_h[:38]}" if first_h else f"Конспект урока ({dur_lbl})"
+        saved_hist = [
+            {"role": "user", "content": compact_user_msg},
+            {"role": "assistant", "content": final_txt},
+        ]
+
+        def _save_conspect(conn):
+            _save_ai_chat_sync(conn, chat_id, user["id"], req_title, ctype, saved_hist, chat_kind="CONSPECT")
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"""
+                    UPDATE banka_profiles_vault
+                    SET ai_tokens_used = CASE WHEN COALESCE(ai_tokens_period,'')=%s THEN COALESCE(ai_tokens_used,0)+%s ELSE %s END,
+                        ai_tokens_period = %s
+                    WHERE rec_uid = %s
+                    RETURNING {USER_SELECT_SQL}
+                    """,
+                    (cur_month, tokens_charged, tokens_charged, cur_month, user["id"]),
+                )
+                return cur.fetchone()
+
+        u_upd = await run_db(_save_conspect)
+        u_ser = serialize_user(u_upd, viewer_is_admin=user["isAdmin"], viewer_is_self=True) if u_upd else None
+        await resp.write(f"data: {json.dumps({'done': True, 'chatId': chat_id, 'title': req_title, 'userPrompt': compact_user_msg, 'chatKind': 'CONSPECT', 'isConspect': True, 'tokensCharged': tokens_charged, 'expiresMs': ctx['expiresMs'], 'user': u_ser}, ensure_ascii=False)}\n\n".encode("utf-8"))
+    else:
+        await resp.write(
+            f"data: {json.dumps({'error': last_error or 'Сервис ИИ временно недоступен. Попробуйте позже.'}, ensure_ascii=False)}\n\n".encode("utf-8")
+        )
+    return resp
+
+
+async def api_gift_find_user(request: web.Request) -> web.Response:
+    user = await get_current_miniapp_user(request)
+    if not user:
+        return web.json_response({"error": "Unauthorized"}, status=401)
+    q = (request.query.get("q") or "").strip().lstrip("@")
+    if len(q) < 2:
+        return web.json_response({"users": []})
+
+    def _find(conn):
+        with conn.cursor() as cur:
+            pat = f"%{q}%"
+            cur.execute(
+                """
+                SELECT rec_uid, entry_tag, title_first, title_last, vip_flag, subscription_tier, premium_until_ms, banned_flag, nick_col_1, nick_col_2, avatar_accent
+                FROM banka_profiles_vault
+                WHERE rec_uid <> %s
+                  AND NOT COALESCE(banned_flag, FALSE)
+                  AND (
+                    LOWER(entry_tag) = LOWER(%s)
+                    OR LOWER(entry_tag) LIKE LOWER(%s)
+                    OR LOWER(TRIM(COALESCE(title_first,'') || ' ' || COALESCE(title_last,''))) LIKE LOWER(%s)
+                  )
+                ORDER BY CASE WHEN LOWER(entry_tag)=LOWER(%s) THEN 0 WHEN LOWER(entry_tag) LIKE LOWER(%s) THEN 1 ELSE 2 END, rec_uid ASC
+                LIMIT 10
+                """,
+                (user["id"], q, pat, pat, q, f"{q}%"),
+            )
+            out = []
+            for r in cur.fetchall():
+                t_eff = effective_subscription_tier(r)
+                fn = f"{(r.get('title_first') or '').strip()} {(r.get('title_last') or '').strip()}".strip() or r.get("entry_tag") or f"User #{r['rec_uid']}"
+                out.append({
+                    "id": int(r["rec_uid"]),
+                    "login": r.get("entry_tag") or "",
+                    "fullName": fn,
+                    "subscriptionTier": t_eff,
+                    "isPremium": t_eff != "NONE",
+                    "nickColor1": r.get("nick_col_1") or "",
+                    "nickColor2": r.get("nick_col_2") or "",
+                    "avatarAccent": r.get("avatar_accent") or "cyan",
+                })
+            return out
+
+    return web.json_response({"users": await run_db(_find)})
+
+
+async def api_gift_subscription_coins(request: web.Request) -> web.Response:
+    user = await get_current_miniapp_user(request)
+    if not user:
+        return web.json_response({"error": "Unauthorized"}, status=401)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    target_uid = int(body.get("targetUserId") or 0)
+    req_tier = str(body.get("tier") or body.get("planTier") or "PLUS").strip().upper()
+    months = int(body.get("months") or 1)
+    if target_uid <= 0 or target_uid == user["id"]:
+        return web.json_response({"error": "Укажите другого пользователя для подарка"}, status=400)
+    if req_tier not in ("PLUS", "ULTRA"):
+        return web.json_response({"error": "Некорректный тариф"}, status=400)
+    if months not in (1, 3, 6):
+        months = 1
+
+    def _gift(conn):
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM banka_system_config WHERE cfg_uid=1")
+            cfg = cur.fetchone() or {}
+            if bool(cfg.get("pay_coins_disabled_tg")):
+                return None, "Оплата монетами в Telegram отключена администратором"
+            _, days, rub_price, _, cost, _ = resolve_subscription_plan_offer(cfg, req_tier, months)
+            if rub_price <= 0 or cost <= 0:
+                return None, f"Цена подписки {req_tier} не настроена"
+            ids_sorted = sorted([user["id"], target_uid])
+            cur.execute(f"SELECT {USER_SELECT_SQL} FROM banka_profiles_vault WHERE rec_uid = ANY(%s) FOR UPDATE", (ids_sorted,))
+            rows = {int(r["rec_uid"]): r for r in cur.fetchall()}
+            buyer = rows.get(user["id"])
+            recip = rows.get(target_uid)
+            if not buyer or not recip:
+                return None, "Пользователь не найден"
+            if bool(recip.get("banned_flag")):
+                return None, "Этому пользователю нельзя подарить подписку (заблокирован)"
+            bal = int(buyer.get("vault_tokens") or 0)
+            if bal < cost:
+                return None, f"Недостаточно монет ({bal}/{cost})"
+
+            ms_now = now_ms()
+            is_perm_vip = bool(recip.get("vip_flag")) and recip.get("premium_until_ms") is None
+            if is_perm_vip:
+                next_until = None
+            else:
+                cur_u = int(recip.get("premium_until_ms") or 0)
+                base_ms = cur_u if cur_u > ms_now else ms_now
+                next_until = base_ms + days * 86_400_000
+
+            cur.execute("UPDATE banka_profiles_vault SET vault_tokens = vault_tokens - %s WHERE rec_uid=%s", (cost, user["id"]))
+            cur.execute("UPDATE banka_profiles_vault SET vip_flag=TRUE, subscription_tier=%s, premium_until_ms=%s WHERE rec_uid=%s", (req_tier, next_until, target_uid))
+            tier_lbl = "Plus" if req_tier == "PLUS" else "Ultra"
+            b_login = buyer.get("entry_tag") or user["login"]
+            r_login = recip.get("entry_tag") or f"user{target_uid}"
+            cur.execute(
+                "INSERT INTO banka_user_notices (target_uid, kind_tag, title_txt, body_txt, reason_txt, issuer_label) VALUES (%s,'PREMIUM_GRANTED',%s,%s,'',%s)",
+                (target_uid, f"🎁 Подарок от @{b_login}!", f"Пользователь @{b_login} подарил вам подписку GDZai {tier_lbl} на {days} дн.!", f"@{b_login}"),
+            )
+            _reward_referral_on_stars_purchase(conn, target_uid, cost, f"Подарок {tier_lbl} {days} дн. от @{b_login}")
+            cur.execute(f"SELECT {USER_SELECT_SQL} FROM banka_profiles_vault WHERE rec_uid=%s", (user["id"],))
+            b_after = cur.fetchone()
+            r_tg = _resolve_tg_uid_for_gdz(conn, target_uid)
+            return {
+                "user": serialize_user(b_after, viewer_is_admin=user["isAdmin"], viewer_is_self=True) if b_after else None,
+                "targetLogin": r_login,
+                "targetTgId": r_tg,
+                "tierLabel": tier_lbl,
+                "days": days,
+                "buyerLogin": b_login,
+            }, None
+
+    res, err = await run_db(_gift)
+    if err:
+        return web.json_response({"error": err}, status=400)
+    if res.get("targetTgId"):
+        try:
+            await tg_send_text(
+                int(res["targetTgId"]),
+                f"🎁 <b>Вам подарили подписку!</b>\nПользователь <code>@{html_lib.escape(str(res['buyerLogin']))}</code> подарил вам <b>GDZai {res['tierLabel']}</b> на <b>{res['days']} дн.</b>!",
+                reply_markup=_miniapp_keyboard(),
+            )
+        except Exception:
+            pass
+    return web.json_response({"ok": True, "user": res.get("user"), "targetLogin": res.get("targetLogin")})
+
+
+async def api_gift_tokens_coins(request: web.Request) -> web.Response:
+    user = await get_current_miniapp_user(request)
+    if not user:
+        return web.json_response({"error": "Unauthorized"}, status=401)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    target_uid = int(body.get("targetUserId") or 0)
+    coins = max(1, int(body.get("coins") or 1))
+    if target_uid <= 0 or target_uid == user["id"]:
+        return web.json_response({"error": "Укажите другого пользователя"}, status=400)
+
+    def _gift_tok(conn):
+        with conn.cursor() as cur:
+            cur.execute("SELECT subscription_config_json, pay_coins_disabled_tg FROM banka_system_config WHERE cfg_uid=1")
+            cfg = cur.fetchone() or {}
+            if bool(cfg.get("pay_coins_disabled_tg")):
+                return None, "Оплата монетами в Telegram отключена администратором"
+            sub_cfg = parse_subscription_config(cfg.get("subscription_config_json"))
+            ids_sorted = sorted([user["id"], target_uid])
+            cur.execute(f"SELECT {USER_SELECT_SQL} FROM banka_profiles_vault WHERE rec_uid = ANY(%s) FOR UPDATE", (ids_sorted,))
+            rows = {int(r["rec_uid"]): r for r in cur.fetchall()}
+            buyer = rows.get(user["id"])
+            recip = rows.get(target_uid)
+            if not buyer or not recip:
+                return None, "Пользователь не найден"
+            if bool(recip.get("banned_flag")):
+                return None, "Получатель заблокирован"
+            recip_tier = effective_subscription_tier(recip)
+            tc = sub_cfg.get(recip_tier, DEFAULT_SUBSCRIPTION_CONFIG["NONE"])
+            if tc.get("unlimitedTokens"):
+                return None, "У получателя уже безлимитные токены ИИ"
+            tpc = int(tc.get("tokensPerCoin") or 0)
+            if tpc <= 0:
+                return None, "Для тарифа получателя обмен монет на токены отключён"
+            bal = int(buyer.get("vault_tokens") or 0)
+            if bal < coins:
+                return None, f"Недостаточно монет ({bal}/{coins})"
+            add_tokens = coins * tpc
+            b_login = buyer.get("entry_tag") or user["login"]
+            r_login = recip.get("entry_tag") or f"user{target_uid}"
+            cur.execute(
+                f"UPDATE banka_profiles_vault SET vault_tokens = vault_tokens - %s WHERE rec_uid=%s RETURNING {USER_SELECT_SQL}",
+                (coins, user["id"]),
+            )
+            b_after = cur.fetchone()
+            cur.execute("UPDATE banka_profiles_vault SET ai_tokens_bonus = COALESCE(ai_tokens_bonus,0) + %s WHERE rec_uid=%s", (add_tokens, target_uid))
+            cur.execute(
+                "INSERT INTO banka_user_notices (target_uid, kind_tag, title_txt, body_txt, reason_txt, issuer_label) VALUES (%s,'COIN_PURCHASE_REWARD',%s,%s,'',%s)",
+                (target_uid, f"🎁 Токены ИИ от @{b_login}!", f"Пользователь @{b_login} докупил для вас +{add_tokens:,} доп. токенов ИИ ({coins} мон.).".replace(",", " "), f"@{b_login}"),
+            )
+            r_tg = _resolve_tg_uid_for_gdz(conn, target_uid)
+            return {
+                "user": serialize_user(b_after, viewer_is_admin=user["isAdmin"], viewer_is_self=True) if b_after else None,
+                "addedTokens": add_tokens,
+                "coinsSpent": coins,
+                "targetLogin": r_login,
+                "targetTgId": r_tg,
+                "buyerLogin": b_login,
+            }, None
+
+    res, err = await run_db(_gift_tok)
+    if err:
+        return web.json_response({"error": err}, status=400)
+    if res.get("targetTgId"):
+        try:
+            await tg_send_text(
+                int(res["targetTgId"]),
+                f"⚡ <b>Подарок токенов ИИ!</b>\n<code>@{html_lib.escape(str(res['buyerLogin']))}</code> докупил вам <b>+{int(res['addedTokens']):,} токенов ИИ</b>.".replace(",", " "),
+                reply_markup=_miniapp_keyboard(),
+            )
+        except Exception:
+            pass
+    return web.json_response({
+        "ok": True,
+        "addedTokens": res["addedTokens"],
+        "targetLogin": res["targetLogin"],
+        "user": res["user"],
+    })
 
 
 # ---------- MESSENGER ENDPOINTS ----------
@@ -8478,6 +9182,7 @@ async def api_stars_create_order(request: web.Request) -> web.Response:
     target_bg_id = int(body.get("targetBgId") or 0)
     req_tier = str(body.get("planTier") or body.get("tier") or "").strip().upper()
     req_months = int(body.get("months") or 0)
+    target_user_id = int(body.get("targetUserId") or 0)
 
     def _create(conn):
         with conn.cursor() as cur:
@@ -8488,6 +9193,17 @@ async def api_stars_create_order(request: web.Request) -> web.Response:
             cps = float(cfg.get("coins_per_star") or DEFAULT_COINS_PER_STAR)
             if cps <= 0:
                 cps = DEFAULT_COINS_PER_STAR
+            beneficiary_uid = 0
+            if target_user_id > 0 and kind not in ("BACKGROUND", "COINS"):
+                if target_user_id == user["id"]:
+                    return None, "Укажите другого пользователя для подарка"
+                cur.execute("SELECT rec_uid, banned_flag FROM banka_profiles_vault WHERE rec_uid=%s LIMIT 1", (target_user_id,))
+                rec_u = cur.fetchone()
+                if not rec_u:
+                    return None, "Получатель не найден"
+                if bool(rec_u.get("banned_flag")):
+                    return None, "Получатель заблокирован"
+                beneficiary_uid = int(rec_u["rec_uid"])
             bg_title = ""
             resolved_tier = "ULTRA"
             order_kind = kind
@@ -8535,11 +9251,11 @@ async def api_stars_create_order(request: web.Request) -> web.Response:
             ms_now = now_ms()
             cur.execute(
                 """
-                INSERT INTO banka_stars_orders (pay_code, buyer_uid, buyer_login, item_kind, plan_days, plan_tier, coins_amount, target_bg_id, stars_amount, status_tag, created_ms)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'PENDING',%s)
+                INSERT INTO banka_stars_orders (pay_code, buyer_uid, buyer_login, beneficiary_uid, item_kind, plan_days, plan_tier, coins_amount, target_bg_id, stars_amount, status_tag, created_ms)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'PENDING',%s)
                 RETURNING *
                 """,
-                (pay_code, user["id"], user["login"], order_kind, plan_days, resolved_tier, coins_amt, target_bg_id, stars, ms_now),
+                (pay_code, user["id"], user["login"], beneficiary_uid, order_kind, plan_days, resolved_tier, coins_amt, target_bg_id, stars, ms_now),
             )
             ord_row = cur.fetchone()
             ord_row["bg_title"] = bg_title
@@ -9012,12 +9728,19 @@ def fulfill_crypto_order_sync(conn: psycopg.Connection, order_id: int, tx_hash: 
             )
             _reward_referral_on_stars_purchase(conn, target_uid, coins_amt, f"Покупка {coins_amt} монет за GRAM{sbx_tag}")
         else:
+            is_gift_prem = target_uid != buyer_uid and pay_req_id == 0
+            buyer_login = f"user{buyer_uid}"
+            if is_gift_prem:
+                cur.execute("SELECT entry_tag FROM banka_profiles_vault WHERE rec_uid=%s LIMIT 1", (buyer_uid,))
+                br = cur.fetchone()
+                if br and br.get("entry_tag"):
+                    buyer_login = str(br["entry_tag"])
             _grant_prem(
                 target_uid,
-                f"Оплата GRAM подтверждена!{sbx_tag}",
-                f"Поступление {gram_str} GRAM проверено{sbx_tag}. Вам активирована подписка {tier_lbl} на {days} дней.",
-                issuer_lbl,
-                f"{days} дней за GRAM{sbx_tag}",
+                f"🎁 Подарок от @{buyer_login}!{sbx_tag}" if is_gift_prem else f"Оплата GRAM подтверждена!{sbx_tag}",
+                f"@{buyer_login} подарил вам подписку {tier_lbl} на {days} дн.!" if is_gift_prem else f"Поступление {gram_str} GRAM проверено{sbx_tag}. Вам активирована подписка {tier_lbl} на {days} дней.",
+                f"@{buyer_login}" if is_gift_prem else issuer_lbl,
+                f"{days} дней {'(подарок) ' if is_gift_prem else ''}за GRAM{sbx_tag}",
             )
 
         cur.execute(
@@ -9025,7 +9748,18 @@ def fulfill_crypto_order_sync(conn: psycopg.Connection, order_id: int, tx_hash: 
             (buyer_uid,),
         )
         u_row = cur.fetchone()
-        return {"order": serialize_crypto_order(ord_row), "user": serialize_user(u_row, viewer_is_admin=(u_row.get("rank_badge") or "").upper() == "ADMIN", viewer_is_self=True) if u_row else None}, None
+        is_gift_out = target_uid != buyer_uid and pay_req_id == 0
+        target_tg_id = _resolve_tg_uid_for_gdz(conn, target_uid) if is_gift_out else 0
+        buyer_login_out = (u_row.get("entry_tag") if u_row else "") or f"user{buyer_uid}"
+        return {
+            "order": serialize_crypto_order(ord_row),
+            "user": serialize_user(u_row, viewer_is_admin=(u_row.get("rank_badge") or "").upper() == "ADMIN", viewer_is_self=True) if u_row else None,
+            "isGift": is_gift_out,
+            "targetTgId": target_tg_id,
+            "buyerLogin": buyer_login_out,
+            "tierLabel": tier_lbl,
+            "days": days,
+        }, None
 
 
 async def api_crypto_create_order(request: web.Request) -> web.Response:
@@ -9040,6 +9774,7 @@ async def api_crypto_create_order(request: web.Request) -> web.Response:
     plan_days_in = int(body.get("planDays") or 0)
     req_tier = str(body.get("planTier") or body.get("tier") or "").strip().upper()
     req_months = int(body.get("months") or 0)
+    target_user_id = int(body.get("targetUserId") or 0)
     if req_kind == "PREMIUM_10":
         req_kind, plan_days_in = "PREMIUM", 10
     elif req_kind == "PREMIUM_30":
@@ -9118,6 +9853,16 @@ async def api_crypto_create_order(request: web.Request) -> web.Response:
                 disc = 0
             else:
                 clean_kind = "PREMIUM"
+                if target_user_id > 0:
+                    if target_user_id == user["id"]:
+                        return None, "Укажите другого пользователя для подарка"
+                    cur.execute("SELECT rec_uid, banned_flag FROM banka_profiles_vault WHERE rec_uid=%s LIMIT 1", (target_user_id,))
+                    rec_u = cur.fetchone()
+                    if not rec_u:
+                        return None, "Получатель не найден"
+                    if bool(rec_u.get("banned_flag")):
+                        return None, "Получатель заблокирован"
+                    beneficiary_uid = int(rec_u["rec_uid"])
                 if req_tier in ("PLUS", "ULTRA", "PREMIUM") or req_months in (1, 3, 6) or plan_days in (90, 180):
                     months = req_months if req_months in (1, 3, 6) else (6 if plan_days >= 180 else (3 if plan_days >= 90 else 1))
                     _, plan_days, exp_rub, _, _, disc = resolve_subscription_plan_offer(cfg, resolved_tier, months)
@@ -9135,6 +9880,7 @@ async def api_crypto_create_order(request: web.Request) -> web.Response:
             base_nano = nano_from_gram(eff_gram)
             ms_now = now_ms()
             expires_ms = ms_now + 30 * 86_400_000
+            lookup_ben = beneficiary_uid if beneficiary_uid > 0 else user["id"]
 
             if pay_req_id > 0:
                 cur.execute(
@@ -9148,8 +9894,8 @@ async def api_crypto_create_order(request: web.Request) -> web.Response:
                 )
             else:
                 cur.execute(
-                    "SELECT * FROM banka_crypto_orders WHERE buyer_uid=%s AND COALESCE(payment_request_id,0)=0 AND COALESCE(order_kind,'PREMIUM')=%s AND plan_days=%s AND COALESCE(NULLIF(plan_tier,''),'ULTRA')=%s AND COALESCE(is_sandbox,FALSE)=%s AND status_tag='PENDING' ORDER BY order_uid DESC LIMIT 1",
-                    (user["id"], clean_kind, plan_days, resolved_tier, is_sandbox),
+                    "SELECT * FROM banka_crypto_orders WHERE buyer_uid=%s AND COALESCE(NULLIF(beneficiary_uid,0), buyer_uid)=%s AND COALESCE(payment_request_id,0)=0 AND COALESCE(order_kind,'PREMIUM')=%s AND plan_days=%s AND COALESCE(NULLIF(plan_tier,''),'ULTRA')=%s AND COALESCE(is_sandbox,FALSE)=%s AND status_tag='PENDING' ORDER BY order_uid DESC LIMIT 1",
+                    (user["id"], lookup_ben, clean_kind, plan_days, resolved_tier, is_sandbox),
                 )
             existing = cur.fetchone()
             if existing:
@@ -9296,6 +10042,15 @@ async def api_crypto_check_order(request: web.Request) -> web.Response:
         return web.json_response({"error": str(ex)}, status=400)
     if err:
         return web.json_response({"error": err}, status=400)
+    if res.get("isGift") and res.get("targetTgId"):
+        try:
+            await tg_send_text(
+                int(res["targetTgId"]),
+                f"🎁 <b>Вам подарили подписку!</b>\nПользователь <code>@{html_lib.escape(str(res['buyerLogin']))}</code> подарил вам <b>GDZai {res['tierLabel']}</b> на <b>{res['days']} дн.</b>!",
+                reply_markup=_miniapp_keyboard(),
+            )
+        except Exception:
+            pass
     return web.json_response({"ok": True, "paid": True, "order": res["order"], "user": res["user"]})
 
 
@@ -9359,6 +10114,15 @@ async def api_crypto_sandbox_pay(request: web.Request) -> web.Response:
         return web.json_response({"error": str(ex)}, status=400)
     if err:
         return web.json_response({"error": err}, status=400)
+    if res.get("isGift") and res.get("targetTgId"):
+        try:
+            await tg_send_text(
+                int(res["targetTgId"]),
+                f"🎁 <b>Вам подарили подписку!</b>\nПользователь <code>@{html_lib.escape(str(res['buyerLogin']))}</code> подарил вам <b>GDZai {res['tierLabel']}</b> на <b>{res['days']} дн.</b>!",
+                reply_markup=_miniapp_keyboard(),
+            )
+        except Exception:
+            pass
     return web.json_response({"ok": True, "paid": True, "order": res["order"], "user": res["user"]})
 
 
@@ -9707,6 +10471,12 @@ async def api_bot_gram_check(request: web.Request) -> web.Response:
             f"✅ <b>Оплата GRAM подтверждена!</b>\n{html_lib.escape(_bot2_describe_gram_order(ord_row))}\nАккаунт GDZai: <code>@{html_lib.escape(str(u_tg.get('entry_tag') or ''))}</code>",
             reply_markup=_miniapp_keyboard(),
         )
+    if res and res.get("isGift") and res.get("targetTgId") and int(res["targetTgId"]) != int((u_tg or {}).get("tg_user_id") or 0):
+        await tg_send_text(
+            int(res["targetTgId"]),
+            f"🎁 <b>Вам подарили подписку!</b>\nПользователь <code>@{html_lib.escape(str(res['buyerLogin']))}</code> подарил вам <b>GDZai {res['tierLabel']}</b> на <b>{res['days']} дн.</b>!",
+            reply_markup=_miniapp_keyboard(),
+        )
     return web.json_response({"ok": True, "paid": True, "message": "Оплата GRAM подтверждена!"})
 
 
@@ -9744,7 +10514,14 @@ async def api_bot_gram_sandbox(request: web.Request) -> web.Response:
         res_f, err_f = fulfill_crypto_order_sync(conn, oid, ev_id, SANDBOX_SENDER_ADDR)
         if err_f:
             return None, err_f
-        return {"ord": ord_row, "already": False}, None
+        return {
+            "ord": ord_row,
+            "already": False,
+            "giftTgId": res_f.get("targetTgId") if res_f and res_f.get("isGift") else 0,
+            "buyerLogin": res_f.get("buyerLogin") if res_f else "",
+            "tierLabel": res_f.get("tierLabel") if res_f else "",
+            "days": res_f.get("days") if res_f else 0,
+        }, None
 
     res, err = await run_db(_sbx)
     if err:
@@ -9760,6 +10537,12 @@ async def api_bot_gram_sandbox(request: web.Request) -> web.Response:
             await tg_send_text(
                 int(u_tg["tg_user_id"]),
                 f"✅ <b>Sandbox-оплата GRAM выполнена!</b>\n{html_lib.escape(_bot2_describe_gram_order(ord_row))}\nАккаунт GDZai: <code>@{html_lib.escape(str(u_tg.get('entry_tag') or ''))}</code>",
+                reply_markup=_miniapp_keyboard(),
+            )
+        if res.get("giftTgId") and int(res["giftTgId"]) != int((u_tg or {}).get("tg_user_id") or 0):
+            await tg_send_text(
+                int(res["giftTgId"]),
+                f"🎁 <b>Вам подарили подписку!</b>\nПользователь <code>@{html_lib.escape(str(res.get('buyerLogin') or ''))}</code> подарил вам <b>GDZai {res.get('tierLabel')}</b> на <b>{res.get('days')} дн.</b>!",
                 reply_markup=_miniapp_keyboard(),
             )
     return web.json_response({"ok": True, "paid": True, "message": "Sandbox-оплата выполнена!"})
@@ -11482,6 +12265,59 @@ body.light-theme .voice-half-sheet{background:linear-gradient(165deg,rgba(255,25
 .voice-transcript-box{flex:1;min-height:140px;max-height:30vh;overflow-y:auto;border-radius:18px;padding:14px;
   background:rgba(3,5,10,.62);border:1px solid rgba(255,255,255,.12);font-size:17px;line-height:1.5;font-weight:500;color:var(--txt);white-space:pre-wrap;word-break:break-word}
 body.light-theme .voice-transcript-box{background:rgba(255,255,255,.78);border-color:rgba(15,23,42,.12);color:#0F172A}
+
+/* Conspectus Mode + Left Floating Recorder + History Highlight + Gift Tabs */
+.conspect-entry-row{display:flex;align-items:stretch;gap:8px;width:100%}
+.conspect-entry-btn{flex:1;min-width:0;display:flex;align-items:center;gap:10px;padding:11px 13px;border-radius:18px;
+  background:linear-gradient(155deg,rgba(11,22,48,.92),rgba(6,9,17,.96));
+  border:1px solid rgba(56,189,248,.35);color:var(--txt);cursor:pointer;transition:transform .16s,border-color .2s}
+.conspect-entry-btn:active{transform:scale(.98)}
+body.light-theme .conspect-entry-btn{background:linear-gradient(155deg,#EFF6FF,#FFFFFF);border-color:rgba(37,99,235,.32);color:#0F172A}
+.conspect-help-btn{width:44px;flex-shrink:0;border-radius:18px;background:rgba(148,163,184,.14);
+  border:1px solid rgba(148,163,184,.28);color:#CBD5E1;font-size:16px;font-weight:800;
+  display:flex;align-items:center;justify-content:center;cursor:pointer;transition:transform .15s}
+.conspect-help-btn:active{transform:scale(.95)}
+body.light-theme .conspect-help-btn{background:rgba(100,116,139,.14);border-color:rgba(100,116,139,.3);color:#334155}
+.conspect-float-fab{position:fixed;left:10px;top:46%;transform:translateY(-50%);z-index:72;display:flex;align-items:center;gap:7px;
+  padding:9px 13px 9px 12px;border-radius:0 16px 16px 0;margin-left:-10px;
+  background:linear-gradient(135deg,#0D264D,#1E1B4B);color:#F8FAFC;border:1px solid rgba(56,189,248,.55);border-left:none;
+  box-shadow:0 10px 28px rgba(0,0,0,.68);font-size:12px;font-weight:800;cursor:pointer;transition:transform .16s}
+.conspect-float-fab:active{transform:translateY(-50%) scale(.95)}
+.conspect-rec-dot{width:9px;height:9px;border-radius:50%;background:#EF4444;box-shadow:0 0 8px rgba(239,68,68,.85);
+  animation:conspectPulse 1.25s ease-in-out infinite;flex-shrink:0}
+.conspect-rec-dot.paused{background:#FACC15;box-shadow:0 0 8px rgba(250,204,21,.75);animation:none}
+@keyframes conspectPulse{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(1.38);opacity:.48}}
+.conspect-sheet{width:100%;max-width:640px;margin:0 auto;max-height:84vh;
+  border-radius:28px 28px 0 0;padding:14px 16px calc(18px + var(--safe-b));
+  background:linear-gradient(165deg,rgba(9,13,25,.95),rgba(3,5,10,.98));
+  backdrop-filter:blur(28px) saturate(185%);-webkit-backdrop-filter:blur(28px) saturate(185%);
+  border-top:1.5px solid rgba(56,189,248,.28);box-shadow:0 -18px 50px rgba(0,0,0,.76);
+  display:flex;flex-direction:column;gap:12px;overflow-y:auto;animation:sheetUp .28s cubic-bezier(.22,1,.36,1) forwards}
+body.light-theme .conspect-sheet{background:linear-gradient(165deg,rgba(255,255,255,.96),rgba(241,245,249,.98));color:#0F172A;border-top-color:rgba(37,99,235,.22)}
+.conspect-preview-box{min-height:110px;max-height:26vh;overflow-y:auto;border-radius:16px;padding:12px;
+  background:rgba(3,5,10,.66);border:1px solid rgba(255,255,255,.1);font-size:13.5px;line-height:1.48;
+  color:var(--txt);white-space:pre-wrap;word-break:break-word;user-select:none}
+body.light-theme .conspect-preview-box{background:#F8FAFC;border-color:#CBD5E1;color:#0F172A}
+.conspect-type-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.conspect-type-card{border-radius:16px;padding:11px;background:rgba(5,9,18,.78);border:1.5px solid var(--border);
+  text-align:left;display:flex;flex-direction:column;gap:4px;cursor:pointer;transition:all .16s}
+.conspect-type-card.active{border-color:#38BDF8;background:linear-gradient(155deg,rgba(13,38,77,.62),rgba(5,9,18,.92))}
+.conspect-type-card.locked{opacity:.66;border-color:rgba(250,204,21,.45)}
+body.light-theme .conspect-type-card{background:#F8FAFC}
+body.light-theme .conspect-type-card.active{background:#EFF6FF;border-color:#2563EB}
+.conspect-scale-grid{display:grid;grid-template-columns:repeat(5,1fr);gap:7px}
+.conspect-scale-btn{min-height:38px;border-radius:12px;border:1px solid var(--border);background:rgba(5,9,18,.72);
+  color:var(--txt);font-size:13px;font-weight:800;display:flex;align-items:center;justify-content:center;gap:3px;cursor:pointer;transition:all .15s}
+.conspect-scale-btn.active{border-color:#38BDF8;background:linear-gradient(135deg,#0D264D,#3B1877);color:#F8FAFC;box-shadow:0 0 12px rgba(56,189,248,.28)}
+.conspect-scale-btn.locked{opacity:.58;border-color:rgba(250,204,21,.42)}
+body.light-theme .conspect-scale-btn{background:#F1F5F9;color:#0F172A}
+body.light-theme .conspect-scale-btn.active{color:#FFFFFF}
+.ai-chat-conspect-card{border-color:rgba(250,204,21,.34) !important;
+  background:linear-gradient(155deg,rgba(250,204,21,.08),rgba(10,16,28,.88)) !important}
+body.light-theme .ai-chat-conspect-card{border-color:rgba(217,119,6,.36) !important;
+  background:linear-gradient(155deg,rgba(254,249,195,.85),#FFFFFF) !important}
+.gift-tab-row{display:grid;grid-template-columns:1fr 1fr;gap:6px;padding:4px;border-radius:14px;background:rgba(3,5,10,.65);border:1px solid var(--border)}
+body.light-theme .gift-tab-row{background:#F1F5F9}
 </style>
 </head>
 <body class="glass-on">
@@ -11544,6 +12380,8 @@ const S = {
   subCoinsRub: 50,
   subCoinsStars: 25,
   _adDraft: null,
+  gift: { q:'', results:[], loading:false, searched:false, recipient:null, tab:'sub', tier:'PLUS', months:1, coins:5 },
+  conspect: { active:false, stage:'idle', modalOpen:false, paused:false, generating:false, startedAtMs:0, pausedAccumMs:0, pauseStartedMs:0, elapsedSec:0, maxMinutes:60, finalText:'', interimText:'', conspectType:'DETAILED', scale:7, error:'', useMediaFallback:false, statusText:'' },
 };
 
 const SUBJECTS = ['Все','Физика','Алгебра','Геометрия','Статистика','Русский язык','География','Химия','История','Информатика'];
@@ -11724,6 +12562,9 @@ function ic(name, size=18, col=''){
     scale: '<line x1="12" y1="3" x2="12" y2="21"/><path d="M5 7h14M3 14h4l-2-5-2 5zm14 0h4l-2-5-2 5z"/>',
     subBadge: '<circle cx="12" cy="9.5" r="6" fill="currentColor" fill-opacity=".18"/><circle cx="12" cy="9.5" r="6"/><polygon points="12 6 13.09 8.2 15.5 8.55 13.75 10.25 14.16 12.65 12 11.5 9.84 12.65 10.25 10.25 8.5 8.55 10.91 8.2 12 6" fill="currentColor" stroke="none"/><path d="M9 14.8L8 21l4-2 4 2-1-6.2"/>',
     swap: '<polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/>',
+    pause: '<rect x="6" y="4" width="4" height="16" rx="1" fill="currentColor" fill-opacity=".22"/><rect x="14" y="4" width="4" height="16" rx="1" fill="currentColor" fill-opacity=".22"/><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/>',
+    play: '<polygon points="6 4 20 12 6 20 6 4" fill="currentColor" fill-opacity=".22"/><polygon points="6 4 20 12 6 20 6 4"/>',
+    notes: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" fill="currentColor" fill-opacity=".14"/><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="14" y2="17"/>',
   };
   const body = P[name] || P.sparkles;
   return `<span class="ic-svg" style="width:${s}px;height:${s}px${col?`;color:${col}`:''}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">${body}</svg></span>`;
@@ -13587,6 +14428,21 @@ function _findUnlockingTier(featureKey, detail=''){
     if (!plusCfg.aiDisabledForTier && plusCfg[flag] !== false) return 'PLUS';
     return 'ULTRA';
   }
+  if (featureKey === 'conspect'){
+    if (!plusCfg.aiDisabledForTier && plusCfg.conspectEnabled !== false){
+      const dStr = String(detail || '').toUpperCase();
+      if (dStr === 'BRIEF') return plusCfg.conspectAllowBrief !== false ? 'PLUS' : 'ULTRA';
+      if (dStr === 'DETAILED') return plusCfg.conspectAllowDetailed !== false ? 'PLUS' : 'ULTRA';
+      if (dStr.startsWith('SCALE:')){
+        const sv = Math.max(1, Math.min(10, Number(dStr.split(':')[1] || 5)));
+        const pMin = Math.max(1, Math.min(10, Number(plusCfg.conspectMinScale ?? 1)));
+        const pMax = Math.max(pMin, Math.min(10, Number(plusCfg.conspectMaxScale ?? 10)));
+        return (sv >= pMin && sv <= pMax) ? 'PLUS' : 'ULTRA';
+      }
+      return 'PLUS';
+    }
+    return 'ULTRA';
+  }
   if (featureKey === 'photos'){
     if (!plusCfg.aiDisabledForTier && (plusCfg.unlimitedPhotos || Number(plusCfg.dailyPhotoLimit||0) > Number(noneCfg.dailyPhotoLimit||0))) return 'PLUS';
     return 'ULTRA';
@@ -13789,6 +14645,15 @@ function renderSubscriptionsScreen(container){
   else if (!noneDet && selDet) modesDiffLbl = 'Развёрнуто открыто';
   else if (!noneBrf && selBrf) modesDiffLbl = 'Кратко открыто';
 
+  const fmtConspectDiff = c => {
+    if (c.conspectEnabled === false) return 'Откл.';
+    const m = Math.max(1, Number(c.conspectMaxMinutes ?? 60));
+    const s1 = Math.max(1, Math.min(10, Number(c.conspectMinScale ?? 1)));
+    const s2 = Math.max(s1, Math.min(10, Number(c.conspectMaxScale ?? 10)));
+    return `до ${m} м. (${s1}–${s2})`;
+  };
+  const conspectDiffLbl = `${fmtConspectDiff(noneCfg)} → ${fmtConspectDiff(selCfg)}`;
+
   const allVisModels = _getAvailableAiModels();
   const selTierRank = _aiTierRank(selTier);
   const tierModels = allVisModels.filter(m => u.isAdmin || _aiTierRank(m.minTier) <= selTierRank);
@@ -13810,7 +14675,7 @@ function renderSubscriptionsScreen(container){
     : (curTier==='PLUS' ? 'linear-gradient(155deg,rgba(14,58,84,.42),rgba(13,20,34,.92))' : '');
 
   container.innerHTML = `<div class="screen-scroll screen-anim col" style="gap:14px">
-    <div class="gcard sub-status-card col" data-blk-id="sub_status" style="gap:12px;border-color:${statusBorder};${statusBg?`background:${statusBg}`:''}">
+    <div class="gcard sub-status-card col" style="gap:12px;border-color:${statusBorder};${statusBg?`background:${statusBg}`:''}">
       <div class="between" style="gap:10px">
         <div class="row" style="gap:11px;flex:1;min-width:0">
           <div class="icon-circle" style="width:42px;height:42px;background:${curTier==='ULTRA'?'rgba(250,204,21,.16)':(curTier==='PLUS'?'rgba(34,211,238,.16)':'rgba(255,255,255,.06)')};border-color:${statusBorder}">
@@ -13839,10 +14704,10 @@ function renderSubscriptionsScreen(container){
 
     ${renderAdSlotsHtml('subscriptions', ['sub_ad_top'])}
 
-    <div class="col" data-blk-id="sub_tiers" style="gap:10px">
+    <div class="col" style="gap:10px">
       <div class="between">
         <div class="h2" style="font-size:17px">Выберите подписку</div>
-        <button type="button" class="icon-circle" style="width:28px;height:28px;font-size:12.5px;font-weight:900" title="Что даёт подписка" onclick="openPremiumHelpModal()">?</button>
+        <button type="button" class="icon-circle" style="width:32px;height:32px;background:rgba(13,38,77,.65);border-color:rgba(56,189,248,.48)" title="Подарить другу" onclick="openGiftModal()">${ic('gift',16,'#38BDF8')}</button>
       </div>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
         <div class="sub-tier-card ${selTier==='PLUS'?'sel-plus':''}" onclick="_setSubSelection('PLUS',0)">
@@ -13864,7 +14729,7 @@ function renderSubscriptionsScreen(container){
       </div>
     </div>
 
-    <div class="col" data-blk-id="sub_durations" style="gap:10px">
+    <div class="col" style="gap:10px">
       <div class="muted" style="font-size:13.5px;font-weight:700">Срок действия • GDZai ${esc(selTitleShort)}</div>
       <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px">
         ${[1,3,6].map(m=>{
@@ -13882,7 +14747,7 @@ function renderSubscriptionsScreen(container){
       </div>
     </div>
 
-    <div class="gcard col" data-blk-id="sub_diff" style="gap:8px;border-color:${accentBorder};background:${isPlusSel?'linear-gradient(160deg,rgba(14,58,84,.28),rgba(13,20,34,.86))':'linear-gradient(160deg,rgba(66,50,14,.28),rgba(16,20,32,.86))'}">
+    <div class="gcard col" style="gap:8px;border-color:${accentBorder};background:${isPlusSel?'linear-gradient(160deg,rgba(14,58,84,.28),rgba(13,20,34,.86))':'linear-gradient(160deg,rgba(66,50,14,.28),rgba(16,20,32,.86))'}">
       <div class="h2" style="font-size:16px;color:${accentHex};margin-bottom:2px">Отличия ${esc(selTitleShort)} от Обычного</div>
       <div class="sub-diff-row ${hlCls('tokens')}" data-sub-feat="tokens">
         <span class="muted" style="font-size:13px">Лимит токенов/мес</span>
@@ -13900,6 +14765,10 @@ function renderSubscriptionsScreen(container){
         <span class="muted" style="font-size:13px">Режимы ответа</span>
         <b style="color:${accentHex};font-size:13.5px;text-align:right">${esc(modesDiffLbl)}</b>
       </div>
+      <div class="sub-diff-row ${hlCls('conspect')}" data-sub-feat="conspect">
+        <span class="muted" style="font-size:13px">Конспект урока</span>
+        <b style="color:${accentHex};font-size:13.5px;text-align:right">${esc(conspectDiffLbl)}</b>
+      </div>
       <div class="sub-diff-block col ${hlCls('models')}" data-sub-feat="models" style="gap:8px;margin-top:2px">
         <div class="muted" style="font-size:13px;font-weight:700">Доступные модели ИИ</div>
         ${tierModels.length ? `<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
@@ -13916,7 +14785,7 @@ function renderSubscriptionsScreen(container){
       </div>
     </div>
 
-    <div class="gcard col" data-blk-id="sub_pay" style="gap:10px">
+    <div class="gcard col" style="gap:10px">
       <div class="h2" style="font-size:16.5px">Оформление ${esc(selTitleShort)} • ${months} мес.</div>
       ${activeOffer.rub > 0 ? `
         <div style="font-size:13px;font-weight:700;color:#22D3EE">${fmtRubNum(activeOffer.rub)} ₽ • ${fmtGramNum(activeOffer.gram)} GRAM • ★ ${activeOffer.stars}</div>
@@ -13936,7 +14805,7 @@ function renderSubscriptionsScreen(container){
       ` : `<div class="muted">Цена этого тарифа не задана администратором</div>`}
     </div>
 
-    <div class="gcard col" data-blk-id="sub_exchange" style="gap:10px;border-color:rgba(34,211,238,.4)">
+    <div class="gcard col" style="gap:10px;border-color:rgba(34,211,238,.4)">
       <div class="row" style="gap:10px;align-items:flex-start">
         <div style="padding-top:2px">${ic('swap',18,'#22D3EE')}</div>
         <div style="min-width:0">
@@ -13959,7 +14828,7 @@ function renderSubscriptionsScreen(container){
       ` : ''}
     </div>
 
-    <div class="gcard col" data-blk-id="sub_coins_shop" style="gap:12px;border-color:rgba(255,193,7,.45)">
+    <div class="gcard col" style="gap:12px;border-color:rgba(255,193,7,.45)">
       <div class="row" style="gap:10px;align-items:flex-start">
         <div style="padding-top:2px">${ic('coin',19,'#FACC15')}</div>
         <div style="min-width:0">
@@ -14220,11 +15089,11 @@ async function payWithTelegramWallet(o, paymentRequestId=0){
   }
 }
 
-async function openGramPaymentModal(orderKind='PREMIUM', planDays=30, coinsAmount=0, targetBgId=0, paymentRequestId=0, planTier='', months=0){
+async function openGramPaymentModal(orderKind='PREMIUM', planDays=30, coinsAmount=0, targetBgId=0, paymentRequestId=0, planTier='', months=0, targetUserId=0){
   try{
     const res = await api('/api/crypto/orders/create', {
       method:'POST',
-      body: JSON.stringify({ orderKind, planDays, coinsAmount, targetBgId, paymentRequestId, planTier, months }),
+      body: JSON.stringify({ orderKind, planDays, coinsAmount, targetBgId, paymentRequestId, planTier, months, targetUserId }),
     });
     const ord = res.order;
     const isInsideTelegram = Boolean(tgApp && (tgApp.initData || (tgApp.platform && tgApp.platform !== 'unknown')));
@@ -14458,7 +15327,8 @@ async function openSavedAiChat(chatId){
   const cached = _uCacheGet('ai_chat_' + chatId, null);
   const meta = (S.aiChats || []).find(x=>x.id === chatId);
   if (cached && (!meta || cached.updatedAt === meta.updatedAt) && Array.isArray(cached.messages) && cached.messages.length){
-    S.aiCurrent = { id: cached.id, title: cached.title, mode: cached.mode || 'DETAILED', modelId: S.aiCurrent.modelId || '', messages: cached.messages, images: [], streaming: false, streamText: '' };
+    const ck = cached.chatKind || meta?.chatKind || ((cached.isConspect || meta?.isConspect) ? 'CONSPECT' : 'CHAT');
+    S.aiCurrent = { id: cached.id, title: cached.title, mode: cached.mode || 'DETAILED', chatKind: ck, isConspect: ck==='CONSPECT', modelId: S.aiCurrent.modelId || '', messages: cached.messages, images: [], streaming: false, streamText: '' };
     closeModal(true);
     render();
     return;
@@ -14467,7 +15337,8 @@ async function openSavedAiChat(chatId){
     const r = await api(`/api/ai/chats/${encodeURIComponent(chatId)}`);
     if (r.chat){
       _uCacheSet('ai_chat_' + chatId, r.chat);
-      S.aiCurrent = { id: r.chat.id, title: r.chat.title, mode: r.chat.mode || 'DETAILED', modelId: S.aiCurrent.modelId || '', messages: r.chat.messages || [], images: [], streaming: false, streamText: '' };
+      const ck = r.chat.chatKind || (r.chat.isConspect ? 'CONSPECT' : 'CHAT');
+      S.aiCurrent = { id: r.chat.id, title: r.chat.title, mode: r.chat.mode || 'DETAILED', chatKind: ck, isConspect: ck==='CONSPECT', modelId: S.aiCurrent.modelId || '', messages: r.chat.messages || [], images: [], streaming: false, streamText: '' };
       closeModal(true);
       render();
     }
@@ -14869,7 +15740,7 @@ function renderAiScreen(container){
   const isBrief = cur.mode === 'BRIEF';
   const quotaText = q.unlim ? 'Безлимит ток.' : `${q.left.toLocaleString('ru-RU')} / ${q.totalLimit.toLocaleString('ru-RU')}`;
   container.innerHTML = `<div class="screen-fixed screen-anim">
-    <div class="chat-hdr between" data-blk-id="ai_hdr">
+    <div class="chat-hdr between">
       <div style="min-width:0">
         <div class="h2 row" style="gap:8px"><img src="${GDZ_AI_LOGO_SRC}" class="gdz-ai-logo-img" alt="GDZai"/><span>GDZai ИИ</span></div>
         <div class="muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Формулы • Чертежи • Гео-Атлас • Русский</div>
@@ -14880,7 +15751,7 @@ function renderAiScreen(container){
         <button class="btn btn-cyan btn-sm" title="Новый диалог" onclick="S._aiDraftText='';S.aiCurrent={id:'',title:'Новый диалог',mode:S.aiCurrent.mode,modelId:S.aiCurrent.modelId||'',messages:[],images:[],streaming:false,streamText:''};render()">${ic('plus',16)}</button>
       </div>
     </div>
-    <div class="row" data-blk-id="ai_modes" style="padding:8px 12px;border-bottom:1px solid var(--border);background:var(--obsidian);gap:8px">
+    <div class="row" style="padding:8px 12px;border-bottom:1px solid var(--border);background:var(--obsidian);gap:8px">
       <div class="seg-box" style="flex:1">
         <div class="seg-thumb" style="width:calc(50% - 4px);transform:translateX(${isBrief?'100%':'0%'})"></div>
         <button class="seg-btn ${!isBrief?'active':''} ${detTierLocked?'is-locked':''}" ${detGlobalOff?'disabled':''} onclick="onAiModeSwitchClick('DETAILED')"><span>Развёрнутый</span>${detTierLocked?ic('lock',11,'#FACC15'):''}</button>
@@ -14890,12 +15761,24 @@ function renderAiScreen(container){
     </div>
     ${disabled ? `<div class="col" style="padding:32px;text-align:center;gap:10px;align-items:center"><div class="muted row" style="margin:auto">${ic('wrench',16,'#38BDF8')}<span>Нейросеть временно недоступна для вашего тарифа или отключена.</span></div>${q.tc.aiDisabledForTier&&!st.aiGlobalDisabled?`<button class="btn btn-gold btn-sm" style="margin:auto" onclick="openSubscriptionFeature('tokens','${_findUnlockingTier('tokens')}')">${ic('star',14,'#110D00')}<span>Выбрать подписку</span></button>`:''}</div>` : `
     <div class="chat-msgs" id="aiMsgList">
-      ${!cur.messages.length && !cur.streaming ? `<div class="col" style="margin:auto;max-width:420px;width:100%;gap:10px"><div class="gcard col" data-blk-id="ai_welcome" style="text-align:center;align-items:center">
+      ${!cur.messages.length && !cur.streaming ? `<div class="col" style="margin:auto;max-width:420px;width:100%;gap:10px"><div class="gcard col" style="text-align:center;align-items:center">
         <div>${heroArt('ai')}</div>
         <div class="h2">Готов решить любую задачу!</div>
         <div class="muted" style="line-height:1.45">Прикрепи до 5 фото или напиши условие. Я построю геометрический чертёж в Python, карту по географии или полный разбор по русскому языку.</div>
         <div class="muted" style="font-size:11px">Режим: ${isBrief?'Краткий':'Развёрнутый'} • Расширенное ИИ: ${S.localEnhancedAi?'Вкл (в Настройках)':'Выкл'}</div>
-      </div>${renderAdSlotsHtml('ai', ['ai_ad_1'])}</div>` : ''}
+      </div>
+      <div class="conspect-entry-row">
+        <button type="button" class="conspect-entry-btn" id="aiConspectBtn" onclick="openConspectModal()">
+          <div class="icon-circle" style="width:36px;height:36px;background:rgba(13,38,77,.75);border-color:rgba(56,189,248,.48);flex-shrink:0">${ic('notes',17,'#38BDF8')}</div>
+          <div class="col" style="gap:2px;flex:1;min-width:0;text-align:left">
+            <b style="font-size:14px">Режим конспекта</b>
+            <span class="muted" style="font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${S.conspect?.active ? 'Идёт запись урока • Нажмите, чтобы открыть' : `Слушать урок и составить конспект (до ${Math.max(1, Number(q.tc.conspectMaxMinutes ?? 60))} мин.)`}</span>
+          </div>
+          ${S.conspect?.active ? '<span class="conspect-rec-dot"></span>' : ic('arrowR',15,'#94A3B8')}
+        </button>
+        <button type="button" class="conspect-help-btn" id="aiConspectHelpBtn" title="Как работает режим конспекта" onclick="openConspectHelpModal()">?</button>
+      </div>
+      ${renderAdSlotsHtml('ai', ['ai_ad_1'])}</div>` : ''}
       ${cur.messages.map((m,i)=>{
         const mImgs = normAiImgs(m);
         const bugDraft = m.role==='assistant' ? extractSupportTicketDraft(m.content) : null;
@@ -14911,7 +15794,7 @@ function renderAiScreen(container){
       `;}).join('')}
       ${cur.streaming ? `<div class="msg-row other"><div class="bubble" id="aiStreamBubble">${formatInlineMarkdownAndMath(stripPythonBlocksForCopy(cur.streamText) || 'Печатает...')}</div></div>` : ''}
     </div>
-    <div class="composer" data-blk-id="ai_composer" style="padding-bottom:calc(82px + var(--safe-b))">
+    <div class="composer" style="padding-bottom:calc(82px + var(--safe-b))">
       ${cur.images.length?`<div class="wrap">${cur.images.map((im,idx)=>`<div style="position:relative"><img src="${im}" style="width:52px;height:52px;object-fit:cover;border-radius:9px"/><button onclick="S.aiCurrent.images.splice(${idx},1);render()" style="position:absolute;top:-4px;right:-4px;background:#EF4444;color:#fff;border-radius:50%;width:18px;height:18px;display:flex;align-items:center;justify-content:center">${ic('close',10,'#fff')}</button></div>`).join('')}</div>`:''}
       <div class="row">
         <div class="btn btn-ghost btn-sm ios-file-btn" title="Прикрепить фото (до 5)">${ic('camera',18,'#22D3EE')}<input type="file" accept="image/*" multiple id="aiPhotoInp" class="ios-file-inp"/></div>
@@ -15097,14 +15980,562 @@ async function openAiHistoryModal(){
     <div class="sheet-handle"></div>
     <div class="modal-hdr"><b>История диалогов с ИИ</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col">
-      ${S.aiChats.length ? S.aiChats.map(c=>`<div class="gcard between">
-        <div style="flex:1;cursor:pointer" onclick="openSavedAiChat('${esc(c.id)}')">
-          <b>${esc(c.title)}</b><div class="muted">${c.messagesCount ?? (c.messages||[]).length} сообщ. • ${c.mode==='BRIEF'?'Краткий':'Развёрнутый'}</div>
+      ${S.aiChats.length ? S.aiChats.map(c=>{
+        const isCon = !!(c.isConspect || c.chatKind === 'CONSPECT');
+        return `<div class="gcard between ${isCon?'ai-chat-conspect-card':''}">
+        <div style="flex:1;cursor:pointer;min-width:0" onclick="openSavedAiChat('${esc(c.id)}')">
+          <div class="row" style="gap:6px;flex-wrap:wrap">
+            <b>${esc(c.title)}</b>
+            ${isCon?'<span class="badge b-gold" style="font-size:10px">Конспект</span>':''}
+          </div>
+          <div class="muted">${c.messagesCount ?? (c.messages||[]).length} сообщ. • ${c.mode==='BRIEF'?'Краткий':'Развёрнутый'}</div>
         </div>
         <button class="btn btn-danger btn-sm" onclick="api('/api/ai/chats/${esc(c.id)}',{method:'DELETE'}).then(()=>{loadAiChats();openAiHistoryModal();})">${ic('trash',14,'#FCA5A5')}</button>
-      </div>`).join('') : '<div class="muted" style="text-align:center;padding:24px">История пока пуста</div>'}
+      </div>`;
+      }).join('') : '<div class="muted" style="text-align:center;padding:24px">История пока пуста</div>'}
     </div>
   </div>`);
+}
+
+// ============================================================================
+// CONSPECTUS MODE (CONTINUOUS LESSON RECORDER, 12H RAW TTL, ZERO TEXT EDITING)
+// ============================================================================
+const _conspectRt = {
+  recObj: null,
+  mediaRec: null,
+  mediaStream: null,
+  timerId: null,
+  chunkLoopTimer: null,
+  srBaseText: '',
+  pendingChunks: 0,
+  restartTimer: null,
+};
+function _fmtConspectTimer(sec){
+  const s = Math.max(0, Math.floor(Number(sec || 0)));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const ss = s % 60;
+  const pad = v => String(v).padStart(2, '0');
+  return h > 0 ? `${h}:${pad(m)}:${pad(ss)}` : `${pad(m)}:${pad(ss)}`;
+}
+function _conspectRecognizedText(){
+  const c = S.conspect;
+  return [c.finalText, c.interimText].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+}
+function _conspectStopHardware(){
+  if (_conspectRt.restartTimer){ clearTimeout(_conspectRt.restartTimer); _conspectRt.restartTimer = null; }
+  if (_conspectRt.chunkLoopTimer){ clearTimeout(_conspectRt.chunkLoopTimer); _conspectRt.chunkLoopTimer = null; }
+  if (_conspectRt.timerId){ clearInterval(_conspectRt.timerId); _conspectRt.timerId = null; }
+  if (_conspectRt.recObj){
+    try{ _conspectRt.recObj.onresult = null; _conspectRt.recObj.onerror = null; _conspectRt.recObj.onend = null; _conspectRt.recObj.stop(); }catch(_){}
+    _conspectRt.recObj = null;
+  }
+  if (_conspectRt.mediaRec && _conspectRt.mediaRec.state !== 'inactive'){
+    try{ _conspectRt.mediaRec.stop(); }catch(_){}
+  }
+  _conspectRt.mediaRec = null;
+  if (_conspectRt.mediaStream){
+    try{ _conspectRt.mediaStream.getTracks().forEach(t=>t.stop()); }catch(_){}
+    _conspectRt.mediaStream = null;
+  }
+}
+function _conspectStartClock(){
+  if (_conspectRt.timerId) clearInterval(_conspectRt.timerId);
+  _conspectRt.timerId = setInterval(()=>{
+    const c = S.conspect;
+    if (!c.active || c.stage !== 'recording') return;
+    if (!c.paused){
+      const rawMs = Math.max(0, Date.now() - c.startedAtMs - c.pausedAccumMs);
+      c.elapsedSec = Math.floor(rawMs / 1000);
+      const maxSec = Math.max(60, Number(c.maxMinutes || 60) * 60);
+      if (c.elapsedSec >= maxSec){
+        c.elapsedSec = maxSec;
+        toast(`Достигнут лимит записи (${c.maxMinutes} мин.) — выберите параметры конспекта`, 'gold');
+        finishConspectRecording();
+        return;
+      }
+    }
+    const fabTimer = document.getElementById('conspectFabTime');
+    if (fabTimer) fabTimer.textContent = _fmtConspectTimer(c.elapsedSec);
+    const modTimer = document.getElementById('conspectTimerVal');
+    if (modTimer) modTimer.textContent = _fmtConspectTimer(c.elapsedSec);
+  }, 1000);
+}
+async function _conspectFlushChunk(blob){
+  if (!blob || blob.size < 400) return;
+  _conspectRt.pendingChunks++;
+  try{
+    const b64 = await new Promise((res, rej)=>{
+      const fr = new FileReader();
+      fr.onload = ()=> res(String(fr.result || ''));
+      fr.onerror = ()=> rej(new Error('read failed'));
+      fr.readAsDataURL(blob);
+    });
+    const activeModel = _resolveActiveAiModel();
+    const tr = await api('/api/ai/transcribe', {
+      method:'POST',
+      body: JSON.stringify({ audioBase64: b64, mimeType: blob.type || 'audio/webm', modelId: activeModel ? activeModel.id : '' }),
+    });
+    const addTxt = (tr.text || '').trim();
+    if (addTxt){
+      S.conspect.finalText = [S.conspect.finalText, addTxt].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+      if (S.conspect.modalOpen) _syncConspectLiveDom();
+    }
+  }catch(_){
+  }finally{
+    _conspectRt.pendingChunks = Math.max(0, _conspectRt.pendingChunks - 1);
+    if (S.conspect.modalOpen && S.conspect.stage === 'setup') renderConspectOverlay();
+  }
+}
+async function _conspectStartMediaSegment(){
+  const c = S.conspect;
+  if (!c.active || c.stage !== 'recording' || c.paused) return;
+  try{
+    if (!_conspectRt.mediaStream){
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('Микрофон не поддерживается');
+      _conspectRt.mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    }
+    const chunks = [];
+    const mr = new MediaRecorder(_conspectRt.mediaStream);
+    _conspectRt.mediaRec = mr;
+    mr.ondataavailable = ev => { if (ev.data && ev.data.size) chunks.push(ev.data); };
+    mr.onstop = ()=>{
+      const blob = new Blob(chunks, { type: mr.mimeType || 'audio/webm' });
+      _conspectFlushChunk(blob);
+      if (c.active && c.stage === 'recording' && !c.paused && c.useMediaFallback){
+        _conspectStartMediaSegment();
+      }
+    };
+    mr.start();
+    c.statusText = 'Идёт запись урока (потоковая расшифровка каждые 25 сек)...';
+    _conspectSyncStateDom();
+    if (_conspectRt.chunkLoopTimer) clearTimeout(_conspectRt.chunkLoopTimer);
+    _conspectRt.chunkLoopTimer = setTimeout(()=>{
+      if (mr.state === 'recording'){
+        try{ mr.stop(); }catch(_){}
+      }
+    }, 25000);
+  }catch(e){
+    c.paused = true;
+    c.error = 'Нет доступа к микрофону: ' + (e.message || 'разрешите микрофон');
+    c.statusText = c.error;
+    _conspectSyncStateDom();
+  }
+}
+function _conspectStartRecognition(){
+  const c = S.conspect;
+  if (!c.active || c.stage !== 'recording' || c.paused) return;
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR || c.useMediaFallback){
+    c.useMediaFallback = true;
+    _conspectStartMediaSegment();
+    return;
+  }
+  try{
+    if (_conspectRt.recObj){
+      try{ _conspectRt.recObj.onresult = null; _conspectRt.recObj.onerror = null; _conspectRt.recObj.onend = null; _conspectRt.recObj.stop(); }catch(_){}
+      _conspectRt.recObj = null;
+    }
+    const sr = new SR();
+    _conspectRt.recObj = sr;
+    sr.lang = 'ru-RU';
+    sr.interimResults = true;
+    sr.continuous = true;
+    _conspectRt.srBaseText = c.finalText || '';
+    c.statusText = 'Слушаю урок непрерывно... Можно свернуть в фон';
+    _conspectSyncStateDom();
+    sr.onresult = ev => {
+      if (!c.active || c.stage !== 'recording' || c.paused) return;
+      let fin = '';
+      let intr = '';
+      for (let i = 0; i < ev.results.length; i++){
+        const tr = (ev.results[i][0]?.transcript || '').trim();
+        if (!tr) continue;
+        if (ev.results[i].isFinal) fin += (fin ? ' ' : '') + tr;
+        else intr += (intr ? ' ' : '') + tr;
+      }
+      c.finalText = (_conspectRt.srBaseText + ' ' + fin).replace(/\s+/g, ' ').trim();
+      c.interimText = intr;
+      if (c.modalOpen) _syncConspectLiveDom();
+    };
+    sr.onerror = ev => {
+      const code = String(ev?.error || '');
+      if (code === 'not-allowed'){
+        c.paused = true;
+        c.statusText = 'Доступ к микрофону запрещён. Включите разрешение.';
+        _conspectSyncStateDom();
+        return;
+      }
+      if ((code === 'service-not-allowed' || code === 'language-not-supported' || code === 'audio-capture') && !_conspectRecognizedText()){
+        try{ sr.onend = null; sr.stop(); }catch(_){}
+        _conspectRt.recObj = null;
+        c.useMediaFallback = true;
+        _conspectStartMediaSegment();
+      }
+    };
+    sr.onend = ()=>{
+      c.finalText = _conspectRecognizedText();
+      c.interimText = '';
+      if (c.active && c.stage === 'recording' && !c.paused && !c.useMediaFallback){
+        _conspectRt.restartTimer = setTimeout(()=> _conspectStartRecognition(), 180);
+      }
+    };
+    sr.start();
+  }catch(_){
+    c.useMediaFallback = true;
+    _conspectStartMediaSegment();
+  }
+}
+function _conspectSyncStateDom(){
+  const stEl = document.getElementById('conspectStatusLbl');
+  if (stEl) stEl.textContent = S.conspect.statusText || '';
+  renderConspectFloatingUi();
+}
+function _syncConspectLiveDom(){
+  const box = document.getElementById('conspectPreviewBox');
+  const txt = _conspectRecognizedText();
+  if (box){
+    box.textContent = txt || 'Говорите или положите телефон рядом с учителем — речь записывается автоматически...';
+    box.scrollTop = box.scrollHeight;
+  }
+  const wEl = document.getElementById('conspectWordCnt');
+  if (wEl){
+    const wc = txt ? txt.split(/\s+/).filter(Boolean).length : 0;
+    wEl.textContent = `${wc} сл.`;
+  }
+}
+function openConspectHelpModal(){
+  const q = _getAiQuotaInfo();
+  const maxMin = Math.max(1, Number(q.tc.conspectMaxMinutes ?? 60));
+  openModal(`<div class="modal-dialog">
+    <div class="modal-hdr"><b class="row" style="gap:6px">${ic('notes',16,'#38BDF8')}<span>Режим конспекта</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
+    <div class="modal-body col" style="gap:10px;line-height:1.45">
+      <div class="gcard col" style="gap:4px">
+        <b style="color:var(--cyan)">1. Непрерывное слушание урока (до ${maxMin} мин.)</b>
+        <div class="muted">Положите телефон на парту — программа сама записывает речь учителя. При необходимости можно поставить запись на паузу или свернуть её в левую кнопку и продолжить пользоваться приложением.</div>
+      </div>
+      <div class="gcard col" style="gap:4px">
+        <b style="color:var(--cyan)">2. Тип и масштаб 1–10</b>
+        <div class="muted">По окончании записи выберите тип (<b>Краткий</b> — без мелких нюансов, основные аспекты; <b>Развёрнутый</b> — со всеми деталями) и масштаб сжатия/детализации от 1 до 10.</div>
+      </div>
+      <div class="gcard col" style="gap:4px;border-color:rgba(250,204,21,.4)">
+        <b style="color:var(--gold)">3. Очистка через 12 часов</b>
+        <div class="muted">Сырая расшифровка речи автоматически удаляется из базы через <b>12 часов</b>, а в вашей истории диалогов остаётся только готовый структурированный конспект от ИИ.</div>
+      </div>
+    </div>
+  </div>`, false);
+}
+function openConspectModal(){
+  const c = S.conspect, st = S.settings || {}, q = _getAiQuotaInfo();
+  if (!S.user?.isAdmin){
+    if (st.aiGlobalDisabled || q.tc.aiDisabledForTier){
+      return toast('Нейросеть временно отключена на вашем тарифе', 'err');
+    }
+    if (q.tc.conspectEnabled === false){
+      return showTierLockBanner('conspect', 'Режим конспекта недоступен на текущем тарифе', 'Нажмите, чтобы открыть доступ в подписках →', _findUnlockingTier('conspect'));
+    }
+    if (!q.unlim && q.left <= 0){
+      return showTierLockBanner('tokens', 'Исчерпан лимит токенов ИИ на месяц', 'Нажмите, чтобы выбрать подписку или обменять монеты →', _findUnlockingTier('tokens'));
+    }
+  }
+  const maxMin = Math.max(1, Number(q.tc.conspectMaxMinutes ?? 60));
+  if (!c.active){
+    const defMin = Math.max(1, Math.min(10, Number(q.tc.conspectMinScale ?? 1)));
+    const defMax = Math.max(defMin, Math.min(10, Number(q.tc.conspectMaxScale ?? 10)));
+    const allowBrf = S.user?.isAdmin || q.tc.conspectAllowBrief !== false;
+    const allowDet = S.user?.isAdmin || q.tc.conspectAllowDetailed !== false;
+    const defType = allowDet ? 'DETAILED' : (allowBrf ? 'BRIEF' : 'DETAILED');
+    const defScale = Math.max(defMin, Math.min(defMax, 7));
+    Object.assign(c, {
+      active: true, stage: 'recording', modalOpen: true, paused: false, generating: false,
+      startedAtMs: Date.now(), pausedAccumMs: 0, pauseStartedMs: 0, elapsedSec: 0,
+      maxMinutes: maxMin, finalText: '', interimText: '',
+      conspectType: defType, scale: defScale, error: '', useMediaFallback: false,
+      statusText: 'Подключение микрофона...',
+    });
+    _conspectStartClock();
+    _conspectStartRecognition();
+  } else {
+    c.modalOpen = true;
+    c.maxMinutes = maxMin;
+  }
+  renderConspectOverlay();
+  renderConspectFloatingUi();
+}
+function minimizeConspectToBg(){
+  S.conspect.modalOpen = false;
+  const root = document.getElementById('overlayRoot');
+  if (root) root.innerHTML = '';
+  renderConspectFloatingUi();
+  if (S.tab === 'ai') render();
+}
+function toggleConspectPause(){
+  const c = S.conspect;
+  if (!c.active || c.stage !== 'recording') return;
+  if (!c.paused){
+    c.paused = true;
+    c.pauseStartedMs = Date.now();
+    c.finalText = _conspectRecognizedText();
+    c.interimText = '';
+    if (_conspectRt.restartTimer){ clearTimeout(_conspectRt.restartTimer); _conspectRt.restartTimer = null; }
+    if (_conspectRt.chunkLoopTimer){ clearTimeout(_conspectRt.chunkLoopTimer); _conspectRt.chunkLoopTimer = null; }
+    if (_conspectRt.recObj){
+      try{ _conspectRt.recObj.onend = null; _conspectRt.recObj.stop(); }catch(_){}
+      _conspectRt.recObj = null;
+    }
+    if (_conspectRt.mediaRec && _conspectRt.mediaRec.state === 'recording'){
+      try{ _conspectRt.mediaRec.stop(); }catch(_){}
+    }
+    c.statusText = 'Запись на паузе — нажмите «Продолжить»';
+  } else {
+    if (c.pauseStartedMs > 0){
+      c.pausedAccumMs += Math.max(0, Date.now() - c.pauseStartedMs);
+      c.pauseStartedMs = 0;
+    }
+    c.paused = false;
+    c.statusText = 'Возобновление прослушивания...';
+    _conspectStartRecognition();
+  }
+  if (c.modalOpen) renderConspectOverlay();
+  renderConspectFloatingUi();
+}
+function finishConspectRecording(){
+  const c = S.conspect;
+  if (!c.active) return;
+  c.finalText = _conspectRecognizedText();
+  c.interimText = '';
+  c.paused = false;
+  _conspectStopHardware();
+  c.stage = 'setup';
+  c.statusText = 'Запись завершена. Настройте формат конспекта';
+  c.modalOpen = true;
+  renderConspectOverlay();
+  renderConspectFloatingUi();
+}
+function cancelConspectRecording(){
+  _conspectStopHardware();
+  Object.assign(S.conspect, {
+    active:false, stage:'idle', modalOpen:false, paused:false, generating:false,
+    startedAtMs:0, pausedAccumMs:0, pauseStartedMs:0, elapsedSec:0,
+    finalText:'', interimText:'', error:'', useMediaFallback:false, statusText:'',
+  });
+  const root = document.getElementById('overlayRoot');
+  if (root) root.innerHTML = '';
+  renderConspectFloatingUi();
+  if (S.tab === 'ai') render();
+}
+function selectConspectType(tp){
+  const q = _getAiQuotaInfo();
+  const isBrf = tp === 'BRIEF';
+  const allowed = S.user?.isAdmin || (isBrf ? q.tc.conspectAllowBrief !== false : q.tc.conspectAllowDetailed !== false);
+  if (!allowed){
+    return showTierLockBanner('conspect', `Тип «${isBrf?'Краткий':'Развёрнутый'}» закрыт на вашем тарифе`, 'Нажмите, чтобы перейти к подпискам →', _findUnlockingTier('conspect', tp));
+  }
+  S.conspect.conspectType = tp;
+  renderConspectOverlay();
+}
+function selectConspectScale(val){
+  const q = _getAiQuotaInfo();
+  const sMin = Math.max(1, Math.min(10, Number(q.tc.conspectMinScale ?? 1)));
+  const sMax = Math.max(sMin, Math.min(10, Number(q.tc.conspectMaxScale ?? 10)));
+  if (!S.user?.isAdmin && (val < sMin || val > sMax)){
+    return showTierLockBanner('conspect', `Масштаб ${val}/10 закрыт на вашем тарифе (доступно ${sMin}–${sMax})`, 'Нажмите, чтобы открыть полный масштаб 1–10 в подписках →', _findUnlockingTier('conspect', 'SCALE:' + val));
+  }
+  S.conspect.scale = val;
+  renderConspectOverlay();
+}
+async function startConspectGeneration(){
+  const c = S.conspect;
+  if (c.generating) return;
+  if (_conspectRt.pendingChunks > 0) return toast('Дождитесь окончания расшифровки последнего фрагмента...', '');
+  const transcript = _conspectRecognizedText();
+  if (transcript.length < 3) return toast('Запись пуста — ничего не распознано', 'err');
+  c.generating = true;
+  c.modalOpen = false;
+  const root = document.getElementById('overlayRoot');
+  if (root) root.innerHTML = '';
+
+  const chatId = 'con_' + Date.now();
+  const durSec = Math.max(1, Number(c.elapsedSec || 1));
+  const typeLbl = c.conspectType === 'BRIEF' ? 'Краткий' : 'Развёрнутый';
+  const compactPrompt = `🎙 Конспект урока (${_fmtConspectTimer(durSec)} • ${typeLbl} • ${c.scale}/10)`;
+  S.aiCurrent = {
+    id: chatId,
+    title: 'Конспект урока',
+    mode: c.conspectType,
+    chatKind: 'CONSPECT',
+    isConspect: true,
+    modelId: S.aiCurrent?.modelId || '',
+    messages: [{ role: 'user', content: compactPrompt, images: [] }],
+    images: [],
+    streaming: true,
+    streamText: '',
+  };
+  S.tab = 'ai';
+  _conspectStopHardware();
+  c.active = false;
+  c.stage = 'idle';
+  render();
+
+  let bufText = '';
+  await apiStream('/api/conspect/generate', {
+    chatId,
+    transcript,
+    conspectType: c.conspectType,
+    scale: c.scale,
+    durationSec: durSec,
+    modelId: S.aiCurrent.modelId || '',
+  }, delta => {
+    bufText += delta;
+    if (S.aiCurrent.id !== chatId) return;
+    S.aiCurrent.streamText = bufText;
+    const sb = document.getElementById('aiStreamBubble');
+    if (sb){
+      sb.innerHTML = formatInlineMarkdownAndMath(stripPythonBlocksForCopy(bufText) || 'Составляю конспект...');
+      const lst = document.getElementById('aiMsgList');
+      if (lst) lst.scrollTop = lst.scrollHeight;
+    }
+  }, done => {
+    c.generating = false;
+    c.finalText = '';
+    c.interimText = '';
+    S.aiCurrent.streaming = false;
+    if (done && done.user) S.user = done.user;
+    if (done && done.title) S.aiCurrent.title = done.title;
+    if (done && done.userPrompt && S.aiCurrent.messages[0]) S.aiCurrent.messages[0].content = done.userPrompt;
+    if (bufText.trim()) S.aiCurrent.messages.push({ role: 'assistant', content: bufText });
+    S.aiCurrent.streamText = '';
+    _uCacheSet('ai_chat_' + chatId, { id: chatId, title: S.aiCurrent.title, mode: S.aiCurrent.mode, chatKind: 'CONSPECT', isConspect: true, messages: S.aiCurrent.messages, updatedAt: new Date().toISOString() });
+    loadAiChats();
+    toast('Конспект готов! Сырая запись удалится из БД через 12 часов', 'gold');
+    renderConspectFloatingUi();
+    if (S.aiCurrent.id === chatId && S.tab === 'ai') render();
+  }, err => {
+    c.generating = false;
+    S.aiCurrent.streaming = false;
+    const errStr = String(err || '');
+    if (/лимит токенов/i.test(errStr)) showTierLockBanner('tokens', 'Лимит токенов ИИ исчерпан', 'Нажмите, чтобы увеличить лимит в подписках →', _findUnlockingTier('tokens'));
+    else if (/конспект|масштаб|тариф/i.test(errStr)) showTierLockBanner('conspect', errStr, 'Нажмите, чтобы открыть раздел «Подписки» →', _findUnlockingTier('conspect'));
+    else toast(errStr || 'Ошибка создания конспекта', 'err');
+    renderConspectFloatingUi();
+    if (S.aiCurrent.id === chatId && S.tab === 'ai') render();
+  });
+}
+function renderConspectFloatingUi(){
+  let host = document.getElementById('conspectFloatRoot');
+  if (!host){
+    host = document.createElement('div');
+    host.id = 'conspectFloatRoot';
+    document.body.appendChild(host);
+  }
+  const c = S.conspect;
+  if (!c.active || c.modalOpen){
+    host.innerHTML = '';
+    return;
+  }
+  const lbl = c.stage === 'setup' ? 'Готов • Конспект' : (c.paused ? 'Пауза' : 'Запись');
+  host.innerHTML = `<button type="button" class="conspect-float-fab" onclick="openConspectModal()">
+    <span class="conspect-rec-dot ${c.paused||c.stage==='setup'?'paused':''}"></span>
+    <span id="conspectFabTime">${_fmtConspectTimer(c.elapsedSec)}</span>
+    <span class="muted" style="font-size:10.5px;color:#BAE6FD">${lbl}</span>
+  </button>`;
+}
+function renderConspectOverlay(){
+  const root = document.getElementById('overlayRoot');
+  if (!root) return;
+  const c = S.conspect;
+  if (!c.active || !c.modalOpen){
+    root.innerHTML = '';
+    renderConspectFloatingUi();
+    return;
+  }
+  const q = _getAiQuotaInfo();
+  const txt = _conspectRecognizedText();
+  const wc = txt ? txt.split(/\s+/).filter(Boolean).length : 0;
+  const sMin = Math.max(1, Math.min(10, Number(q.tc.conspectMinScale ?? 1)));
+  const sMax = Math.max(sMin, Math.min(10, Number(q.tc.conspectMaxScale ?? 10)));
+  const allowBrf = S.user?.isAdmin || q.tc.conspectAllowBrief !== false;
+  const allowDet = S.user?.isAdmin || q.tc.conspectAllowDetailed !== false;
+
+  if (c.stage === 'recording'){
+    root.innerHTML = `<div class="voice-backdrop" id="conspectBd">
+      <div class="conspect-sheet">
+        <div class="between" style="gap:8px">
+          <div class="row" style="gap:8px">
+            <span class="conspect-rec-dot ${c.paused?'paused':''}"></span>
+            <div class="col" style="gap:1px">
+              <b style="font-size:15.5px">Режим конспекта</b>
+              <div class="muted" style="font-size:11.5px">Лимит: до ${c.maxMinutes} мин. • Без ручного редактирования</div>
+            </div>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="minimizeConspectToBg()">${ic('chevD',15)}<span>Свернуть</span></button>
+        </div>
+        <div class="between gcard" style="padding:10px 13px;border-color:rgba(56,189,248,.32)">
+          <div class="col" style="gap:2px">
+            <div class="muted" style="font-size:11px">Длительность записи</div>
+            <b id="conspectTimerVal" style="font-size:22px;font-variant-numeric:tabular-nums;color:#38BDF8">${_fmtConspectTimer(c.elapsedSec)}</b>
+          </div>
+          <div class="col" style="align-items:flex-end;gap:2px">
+            <span class="badge" style="background:rgba(13,38,77,.6);color:#BAE6FD">Распознано</span>
+            <b id="conspectWordCnt" style="font-size:14px">${wc} сл.</b>
+          </div>
+        </div>
+        <div id="conspectStatusLbl" style="font-size:12px;font-weight:700;color:${c.paused?'#FACC15':'#38BDF8'}">${esc(c.statusText || 'Слушаю урок...')}</div>
+        <div id="conspectPreviewBox" class="conspect-preview-box">${esc(txt || 'Говорите или положите телефон рядом с учителем — речь записывается автоматически...')}</div>
+        <div class="row" style="gap:8px">
+          <button type="button" class="btn btn-ghost" style="flex:1" onclick="toggleConspectPause()">${ic(c.paused?'play':'pause',15,c.paused?'#38BDF8':'#FACC15')}<span>${c.paused?'Продолжить':'Пауза'}</span></button>
+          <button type="button" class="btn btn-cyan" style="flex:1.25" onclick="finishConspectRecording()">${ic('check',15,'#04101B')}<span>Завершить запись</span></button>
+        </div>
+        <button type="button" class="btn btn-danger btn-sm" onclick="cancelConspectRecording()">${ic('trash',14,'#FCA5A5')}<span>Отменить запись</span></button>
+      </div>
+    </div>`;
+    const box = document.getElementById('conspectPreviewBox');
+    if (box) box.scrollTop = box.scrollHeight;
+  } else {
+    root.innerHTML = `<div class="voice-backdrop" id="conspectBd">
+      <div class="conspect-sheet">
+        <div class="between" style="gap:8px">
+          <div class="col" style="gap:2px">
+            <b class="row" style="gap:6px;font-size:16px">${ic('notes',16,'#38BDF8')}<span>Настройка конспекта</span></b>
+            <div class="muted" style="font-size:11.5px">Записано ${_fmtConspectTimer(c.elapsedSec)} • ${wc} слов • Сырой текст удалится через 12ч</div>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="minimizeConspectToBg()">${ic('chevD',15)}</button>
+        </div>
+        <div class="col" style="gap:6px">
+          <div class="muted" style="font-size:12px;font-weight:700">Тип конспекта</div>
+          <div class="conspect-type-grid">
+            <button type="button" class="conspect-type-card ${c.conspectType==='BRIEF'?'active':''} ${!allowBrf?'locked':''}" onclick="selectConspectType('BRIEF')">
+              <div class="between"><b>Краткий</b>${!allowBrf?ic('lock',13,'#FACC15'):''}</div>
+              <span class="muted" style="font-size:11px;line-height:1.3">Без мелких нюансов, основные аспекты</span>
+            </button>
+            <button type="button" class="conspect-type-card ${c.conspectType==='DETAILED'?'active':''} ${!allowDet?'locked':''}" onclick="selectConspectType('DETAILED')">
+              <div class="between"><b>Развёрнутый</b>${!allowDet?ic('lock',13,'#FACC15'):''}</div>
+              <span class="muted" style="font-size:11px;line-height:1.3">Со всеми деталями и тонкостями</span>
+            </button>
+          </div>
+        </div>
+        <div class="col" style="gap:6px">
+          <div class="between">
+            <span class="muted" style="font-size:12px;font-weight:700">Масштаб конспекта (1–10)</span>
+            <b style="font-size:12.5px;color:#38BDF8">${c.scale} / 10</b>
+          </div>
+          <div class="conspect-scale-grid">
+            ${[1,2,3,4,5,6,7,8,9,10].map(n=>{
+              const lck = !S.user?.isAdmin && (n < sMin || n > sMax);
+              return `<button type="button" class="conspect-scale-btn ${c.scale===n?'active':''} ${lck?'locked':''}" onclick="selectConspectScale(${n})"><span>${n}</span>${lck?ic('lock',10,'#FACC15'):''}</button>`;
+            }).join('')}
+          </div>
+        </div>
+        ${_conspectRt.pendingChunks>0 ? `<div class="muted" style="font-size:11.5px;color:#FACC15">Расшифровывается последний фрагмент аудио...</div>` : ''}
+        <button type="button" class="btn btn-cyan" style="width:100%" ${(!txt||_conspectRt.pendingChunks>0)?'disabled':''} onclick="startConspectGeneration()">
+          ${ic('sparkles',16,'#04101B')}<span>Сформировать конспект</span>
+        </button>
+        <button type="button" class="btn btn-ghost btn-sm" onclick="cancelConspectRecording()">Удалить запись и выйти</button>
+      </div>
+    </div>`;
+  }
+  const bd = document.getElementById('conspectBd');
+  if (bd) bd.addEventListener('click', ev => { if (ev.target === bd) minimizeConspectToBg(); });
 }
 
 // ============================================================================
@@ -15949,7 +17380,7 @@ function renderSettingsScreen(container){
   ].filter(x=>x[2]);
 
   container.innerHTML = `<div class="screen-scroll screen-anim col" style="gap:12px">
-    <div class="between" data-blk-id="set_hdr" style="gap:10px">
+    <div class="between" style="gap:10px">
       <button class="icon-circle" title="Поддержка и жалобы" onclick="openSupportModal()">${ic('headphones',18)}</button>
       <div style="flex:1;text-align:center;min-width:0">
         <div style="font-size:16.5px;font-weight:800">Настройки и профиль</div>
@@ -15961,7 +17392,7 @@ function renderSettingsScreen(container){
       </button>
     </div>
 
-    <div class="gcard col" data-blk-id="set_profile" style="overflow:hidden;min-height:190px;padding:16px;position:relative">
+    <div class="gcard col" style="overflow:hidden;min-height:190px;padding:16px;position:relative">
       <div style="position:absolute;inset:0;border-radius:var(--radius);overflow:hidden;${bgCropStyle(bgUrl,'SETTINGS_CARD',u.bgCrops)}">
         ${bgUrl?`<div style="position:absolute;inset:0;background:linear-gradient(180deg,rgba(7,10,17,.48),rgba(7,10,17,.9))"></div>`:''}
       </div>
@@ -15997,12 +17428,12 @@ function renderSettingsScreen(container){
 
     ${renderAdSlotsHtml('settings', ['set_ad_top'])}
 
-    <div class="seg-box" data-blk-id="set_tabs">
+    <div class="seg-box">
       <div class="seg-thumb" style="width:calc(${segW}% - 3px);transform:translateX(${stabIdx*100}%)"></div>
       ${stTabs.map(([k,lbl,ico])=>`<button class="seg-btn ${stab===k?'active':''}" onclick="S.settingsTab='${k}';render()">${ic(ico,14)}<span>${lbl}</span></button>`).join('')}
     </div>
 
-    <div class="col" data-blk-id="set_content" style="gap:10px">
+    <div class="col" style="gap:10px">
 
     ${stab==='bgs' && canShowBgs ? `
       <div class="col">
@@ -16147,6 +17578,223 @@ function openPremiumHelpModal(){
   </div>`, false);
 }
 
+// ============================================================================
+// GIFT SUBSCRIPTION OR TOKENS TO ANOTHER USER
+// ============================================================================
+let _giftSearchTimer = null;
+function openGiftModal(){
+  S.gift.loading = false;
+  renderGiftModal();
+}
+function searchGiftUsers(val){
+  S.gift.q = val;
+  if (_giftSearchTimer) clearTimeout(_giftSearchTimer);
+  const clean = String(val || '').trim().replace(/^@/, '');
+  if (clean.length < 2){
+    S.gift.results = [];
+    S.gift.searched = false;
+    _renderGiftResultsDom();
+    return;
+  }
+  S.gift.loading = true;
+  _renderGiftResultsDom();
+  _giftSearchTimer = setTimeout(async ()=>{
+    try{
+      const r = await api('/api/gift/find-user?q=' + encodeURIComponent(clean));
+      S.gift.results = r.users || [];
+      S.gift.searched = true;
+    }catch(_){
+      S.gift.results = [];
+    }finally{
+      S.gift.loading = false;
+      _renderGiftResultsDom();
+    }
+  }, 260);
+}
+function _renderGiftResultsDom(){
+  const host = document.getElementById('giftSearchResults');
+  if (!host) return;
+  const g = S.gift;
+  if (g.loading){ host.innerHTML = '<div class="muted" style="font-size:12px">Поиск пользователя...</div>'; return; }
+  if (!g.results.length){
+    host.innerHTML = g.searched ? '<div class="muted" style="font-size:12px">Пользователь не найден</div>' : '';
+    return;
+  }
+  host.innerHTML = g.results.map(u=>`<div class="gcard pressable between" style="padding:9px 11px;cursor:pointer;border-color:${g.recipient?.id===u.id?'#38BDF8':'var(--border)'}" onclick="selectGiftRecipient(${u.id})">
+    <div class="row" style="gap:9px;min-width:0">
+      ${renderAvatarHtml(u,34,false,true)}
+      <div class="col" style="gap:1px;min-width:0">
+        <b style="font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(u.fullName || u.login)}</b>
+        <div class="muted" style="font-size:11px">@${esc(u.login)} • ${esc(fmtTierName(u.subscriptionTier, true))}</div>
+      </div>
+    </div>
+    ${g.recipient?.id===u.id ? ic('check',16,'#38BDF8') : ic('arrowR',14,'#94A3B8')}
+  </div>`).join('');
+}
+function selectGiftRecipient(uid){
+  const u = (S.gift.results || []).find(x=>x.id === uid);
+  if (!u) return;
+  S.gift.recipient = u;
+  renderGiftModal();
+}
+function clearGiftRecipient(){
+  S.gift.recipient = null;
+  renderGiftModal();
+}
+async function submitGiftSubscriptionCoins(){
+  const g = S.gift;
+  if (!g.recipient) return toast('Сначала выберите получателя', 'err');
+  const btn = document.getElementById('giftSubCoinsBtn');
+  if (btn) btn.disabled = true;
+  try{
+    const r = await api('/api/gift/subscription/coins', {
+      method: 'POST',
+      body: JSON.stringify({ targetUserId: g.recipient.id, tier: g.tier, months: g.months }),
+    });
+    if (r.user) S.user = r.user;
+    closeModal(true);
+    toast(`Подарок отправлен @${r.targetLogin || g.recipient.login}!`, 'gold');
+    render();
+  }catch(e){
+    if (btn) btn.disabled = false;
+    toast(e.message || 'Ошибка подарка', 'err');
+  }
+}
+async function submitGiftTokensCoins(){
+  const g = S.gift;
+  if (!g.recipient) return toast('Сначала выберите получателя', 'err');
+  const coins = Math.max(1, Math.round(Number(document.getElementById('giftTokCoinsInp')?.value || g.coins || 1)));
+  g.coins = coins;
+  const btn = document.getElementById('giftTokBtn');
+  if (btn) btn.disabled = true;
+  try{
+    const r = await api('/api/gift/tokens/coins', {
+      method: 'POST',
+      body: JSON.stringify({ targetUserId: g.recipient.id, coins }),
+    });
+    if (r.user) S.user = r.user;
+    closeModal(true);
+    toast(`Подарено +${Number(r.addedTokens||0).toLocaleString('ru-RU')} токенов @${r.targetLogin || g.recipient.login}!`, 'gold');
+    render();
+  }catch(e){
+    if (btn) btn.disabled = false;
+    toast(e.message || 'Ошибка подарка токенов', 'err');
+  }
+}
+function renderGiftModal(){
+  const g = S.gift, u = S.user || {}, st = S.settings || {};
+  const subCfg = st.subscriptionConfig || {};
+  const rateGram = Math.max(0.0001, Number(st.gramRubRate || 350));
+  const cpr = Math.max(0.01, Number(st.coinsPerRub || 1.5));
+  const starsOff = Boolean(st.payStarsDisabledTg);
+  const gramOff = Boolean(st.payGramDisabledTg);
+  const coinsOff = Boolean(st.payCoinsDisabledTg);
+
+  const calcGiftOffer = (tierKey, mCount) => {
+    const tc = subCfg[tierKey] || {};
+    const monthly = Math.max(0, Number(tc.monthlyRubPrice ?? (tierKey === 'PLUS' ? 129 : 249)));
+    const dPct = mCount === 3 ? Math.max(0, Math.min(99, Number(tc.discount3mPercent ?? 0))) : (mCount === 6 ? Math.max(0, Math.min(99, Number(tc.discount6mPercent ?? 0))) : 0);
+    const baseRub = monthly * mCount;
+    const rub = baseRub > 0 ? floorRub(Math.max(0.01, baseRub * (100 - dPct) / 100)) : 0;
+    const stars = rub > 0 ? Math.max(1, Math.ceil(rub / 1.3)) : 0;
+    const gram = rub > 0 ? Math.max(0.0001, rub / rateGram) : 0;
+    const coins = rub > 0 ? Math.max(1, Math.round(rub * cpr)) : 0;
+    return { dPct, rub, stars, gram, coins, days: mCount * 30, itemKind: `${tierKey}_${mCount}M` };
+  };
+  const rec = g.recipient;
+  const recTier = String(rec?.subscriptionTier || 'NONE').toUpperCase();
+  const recTc = subCfg[recTier] || {};
+  const recTpc = Number(recTc.tokensPerCoin ?? 0);
+  const recUnlim = !!recTc.unlimitedTokens;
+  const offer = calcGiftOffer(g.tier, g.months);
+  const tokCoins = Math.max(1, Math.round(Number(g.coins || 5)));
+
+  openModal(`<div class="modal-sheet">
+    <div class="sheet-handle"></div>
+    <div class="modal-hdr"><b class="row" style="gap:6px">${ic('gift',16,'#38BDF8')}<span>Подарить другу</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
+    <div class="modal-body col" style="gap:11px">
+      ${!rec ? `
+        <div class="muted" style="font-size:12.5px">Введите @ник или имя пользователя, чтобы подарить подписку или докупить токены ИИ за монеты:</div>
+        <div class="row" style="gap:8px">
+          <input id="giftSearchInp" class="inp" style="flex:1" placeholder="@ник или имя друга..." value="${esc(g.q||'')}" oninput="searchGiftUsers(this.value)"/>
+        </div>
+        <div id="giftSearchResults" class="col" style="gap:7px"></div>
+      ` : `
+        <div class="gcard between" style="padding:10px 12px;border-color:rgba(56,189,248,.45)">
+          <div class="row" style="gap:9px;min-width:0">
+            ${renderAvatarHtml(rec,36,false,true)}
+            <div class="col" style="gap:1px;min-width:0">
+              <b style="font-size:14px">${esc(rec.fullName || rec.login)}</b>
+              <div class="muted" style="font-size:11.5px">@${esc(rec.login)} • Тариф ${esc(fmtTierName(recTier, true))}</div>
+            </div>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="clearGiftRecipient()">Сменить</button>
+        </div>
+
+        <div class="gift-tab-row">
+          <button type="button" class="btn btn-sm ${g.tab==='sub'?'btn-cyan':'btn-ghost'}" onclick="S.gift.tab='sub';renderGiftModal()">Подписка</button>
+          <button type="button" class="btn btn-sm ${g.tab==='tokens'?'btn-gold':'btn-ghost'}" onclick="S.gift.tab='tokens';renderGiftModal()">Токены за монеты</button>
+        </div>
+
+        ${g.tab === 'sub' ? `
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+            <button type="button" class="sub-tier-card ${g.tier==='PLUS'?'sel-plus':''}" style="padding:10px" onclick="S.gift.tier='PLUS';renderGiftModal()">
+              <b style="color:${g.tier==='PLUS'?'#22D3EE':'var(--txt)'}">GDZai Plus</b>
+              <span class="muted" style="font-size:11.5px">${fmtRubNum(calcGiftOffer('PLUS',1).rub)} ₽/мес</span>
+            </button>
+            <button type="button" class="sub-tier-card ${g.tier==='ULTRA'?'sel-ultra':''}" style="padding:10px" onclick="S.gift.tier='ULTRA';renderGiftModal()">
+              <b style="color:${g.tier==='ULTRA'?'#FACC15':'var(--txt)'}">GDZai Ultra</b>
+              <span class="muted" style="font-size:11.5px">${fmtRubNum(calcGiftOffer('ULTRA',1).rub)} ₽/мес</span>
+            </button>
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:7px">
+            ${[1,3,6].map(m=>{
+              const o = calcGiftOffer(g.tier, m);
+              const sel = g.months===m ? (g.tier==='PLUS'?'sel-plus':'sel-ultra') : '';
+              return `<button type="button" class="sub-dur-card ${sel}" style="min-height:84px;padding:9px 6px" onclick="S.gift.months=${m};renderGiftModal()">
+                <b style="font-size:12px">${m} мес.</b>
+                ${o.dPct>0?`<span class="badge b-gold">-${o.dPct}%</span>`:''}
+                <b style="font-size:14px">${o.rub>0?fmtRubNum(o.rub)+' ₽':'—'}</b>
+              </button>`;
+            }).join('')}
+          </div>
+          ${offer.rub > 0 ? `
+            <div class="col" style="gap:7px">
+              <button id="giftSubCoinsBtn" type="button" class="btn ${coinsOff?'is-unavail':'btn-gold'}" style="width:100%" ${coinsOff?'disabled':'onclick="submitGiftSubscriptionCoins()"'}>
+                ${ic('coin',15,coinsOff?'#94A3B8':'#110D00')}<span>${coinsOff?'Оплата монетами отключена':`Подарить за ${offer.coins} монет (у вас: ${Number(u.coins||0)})`}</span>
+              </button>
+              <button type="button" class="btn ${gramOff?'is-unavail':'btn-cyan'}" style="width:100%" ${gramOff?'disabled':`onclick="closeModal(true);openGramPaymentModal('PREMIUM',${offer.days},0,0,0,'${g.tier}',${g.months},${rec.id})"`}>
+                ${ic('swap',15,gramOff?'#94A3B8':'#04101B')}<span>${gramOff?'Оплата GRAM отключена':`Подарить за ${fmtGramNum(offer.gram)} GRAM`}</span>
+              </button>
+              <button type="button" class="btn ${starsOff?'is-unavail':'btn-stars-soft'}" style="width:100%" ${starsOff?'disabled':`onclick="closeModal(true);buyViaStars('${offer.itemKind}',0,0,0,${rec.id})"`}>
+                ${ic('star',15,starsOff?'#94A3B8':'#FACC15')}<span>${starsOff?'Оплата Stars отключена':`Подарить за ★ ${offer.stars} (Stars)`}</span>
+              </button>
+            </div>
+          ` : '<div class="muted" style="font-size:12.5px">Цена этого тарифа не настроена</div>'}
+        ` : `
+          ${recUnlim ? `
+            <div class="gcard" style="font-size:13px">У @${esc(rec.login)} уже безлимитные токены ИИ.</div>
+          ` : (recTpc <= 0 ? `
+            <div class="gcard" style="font-size:13px">Для тарифа ${esc(fmtTierName(recTier, true))} обмен монет на токены отключён.</div>
+          ` : `
+            <div class="gcard col" style="gap:9px">
+              <div class="between"><span class="muted">Курс для тарифа получателя:</span><b>1 мон. = ${recTpc.toLocaleString('ru-RU')} ток.</b></div>
+              <div class="sub-chip-row">
+                ${[1,5,10,25].map(v=>`<button type="button" class="sub-qchip ${tokCoins===v?'act-gold':''}" onclick="S.gift.coins=${v};renderGiftModal()">${v} мон.</button>`).join('')}
+              </div>
+              <input id="giftTokCoinsInp" type="number" min="1" class="inp" value="${tokCoins}" oninput="S.gift.coins=Math.max(1,Math.round(Number(this.value||1)));const b=document.getElementById('giftTokBtn');if(b){b.querySelector('span').textContent='Подарить +'+(S.gift.coins*${recTpc}).toLocaleString('ru-RU')+' ток. за '+S.gift.coins+' мон.';}"/>
+              <button id="giftTokBtn" type="button" class="btn ${coinsOff?'is-unavail':'btn-gold'}" style="width:100%" ${coinsOff?'disabled':'onclick="submitGiftTokensCoins()"'}>
+                ${ic('coin',15,coinsOff?'#94A3B8':'#110D00')}<span>${coinsOff?'Оплата монетами отключена':`Подарить +${(tokCoins*recTpc).toLocaleString('ru-RU')} ток. за ${tokCoins} мон.`}</span>
+              </button>
+            </div>
+          `)}
+        `}
+      `}
+    </div>
+  </div>`);
+  if (!rec) _renderGiftResultsDom();
+}
+
 function openMyReferralsModal(){
   const refs = (S.referrals && S.referrals.referrals) || [];
   openModal(`<div class="modal-sheet">
@@ -16188,9 +17836,9 @@ async function equipBg(bgId){
 async function buyBgCoins(bgId){
   try{ await api(`/api/shop/backgrounds/${bgId}/buy-coins`, { method:'POST' }); toast('Фон куплен и надет!','gold'); await loadSettingsData(); await bootstrapApp(); }catch(e){ toast(e.message,'err'); }
 }
-async function buyViaStars(itemKind, coinsAmount=100, targetBgId=0, starsAmount=0){
+async function buyViaStars(itemKind, coinsAmount=100, targetBgId=0, starsAmount=0, targetUserId=0){
   try{
-    const r = await api('/api/stars/create-order', { method:'POST', body:JSON.stringify({ itemKind, coinsAmount, targetBgId, starsAmount }) });
+    const r = await api('/api/stars/create-order', { method:'POST', body:JSON.stringify({ itemKind, coinsAmount, targetBgId, starsAmount, targetUserId }) });
     const ord = r.order;
     if (tgApp && ord.invoiceLink && typeof tgApp.openInvoice === 'function'){
       tgApp.openInvoice(ord.invoiceLink, async status => {
@@ -16565,17 +18213,17 @@ function renderAdminHubScreen(container){
   const u = S.user, p = u.permissions || {};
   if (S.adminSection === 'menu'){
     container.innerHTML = `<div class="screen-scroll screen-anim col" style="gap:10px">
-      <div class="col" data-blk-id="adm_hdr" style="gap:4px">
+      <div class="col" style="gap:4px">
         <div class="h1 row" style="gap:8px">${ic('shield',22,'#22D3EE')}<span>Панель управления</span></div>
         <div class="muted">${u.isAdmin?'Главный администратор • Полный доступ':'Модератор • Активных прав: '+u.activePermsCount}</div>
       </div>
-      ${(u.isAdmin||p.viewUsersList)?`<div class="gcard pressable between" data-blk-id="adm_menu_users" onclick="openAdminSection('users')"><div><b class="row" style="gap:6px">${ic('users',16,'#22D3EE')}<span>Пользователи и модераторы</span></b><div class="muted">Поиск, аудит по вкладкам, баны, монеты, ИИ-токены, кастомные права</div></div>${ic('arrowR',16,'var(--muted)')}</div>`:''}
-      ${u.isAdmin?`<div class="gcard pressable between" data-blk-id="adm_menu_lip" style="border-color:rgba(239,68,68,.5)" onclick="openAdminSection('lip')"><div><b class="row" style="color:#FCA5A5;gap:6px">${ic('wifi',16,'#FCA5A5')}<span>lip-аккаунты</span></b><div class="muted">Поиск клонов по общему Wi-Fi и модели устройства</div></div>${ic('arrowR',16,'var(--muted)')}</div>`:''}
-      ${(u.isAdmin||p.viewSecurityCode)?`<div class="gcard pressable between" data-blk-id="adm_menu_security" onclick="openAdminSection('security')"><div><b class="row" style="gap:6px">${ic('lock',16,'#22D3EE')}<span>Код безопасности</span></b><div class="muted">Поиск пользователя по маске 5-значного кода</div></div>${ic('arrowR',16,'var(--muted)')}</div>`:''}
-      ${u.isAdmin?`<div class="gcard pressable between" data-blk-id="adm_menu_shop" onclick="openAdminSection('shop')"><div><b class="row" style="gap:6px">${ic('palette',16,'#A78BFA')}<span>Магазин фонов</span></b><div class="muted">Загрузка статичных, GIF и лимитированных фонов</div></div>${ic('arrowR',16,'var(--muted)')}</div>`:''}
-      ${(u.isAdmin||p.answerSupportTickets||p.viewTechSupport)?`<div class="gcard pressable between" data-blk-id="adm_menu_support" onclick="openAdminSection('support')"><div><b class="row" style="gap:6px">${ic('headphones',16,'#38BDF8')}<span>Техподдержка</span></b><div class="muted">Жалобы, обжалования и тех. раздел</div></div>${ic('arrowR',16,'var(--muted)')}</div>`:''}
-      ${u.isAdmin?`<div class="gcard pressable between" data-blk-id="adm_menu_ads" style="border-color:rgba(167,139,250,.45)" onclick="openAdminAdsManagerModal()"><div><b class="row" style="gap:6px">${ic('sparkles',16,'#C4B5FD')}<span>Рекламные места</span></b><div class="muted">Заготовленные слоты, баннеры и пустые блоки рекламы</div></div>${ic('arrowR',16,'var(--muted)')}</div>`:''}
-      <div class="gcard pressable between" data-blk-id="adm_menu_special" onclick="openAdminSection('special')"><div><b class="row" style="gap:6px">${ic('bolt',16,'#FACC15')}<span>Спец.действия</span></b><div class="muted">Тех.режим, модели ИИ, тарифы и токены, фоны, прайс, сброс Super-Admin</div></div>${ic('arrowR',16,'var(--muted)')}</div>
+      ${(u.isAdmin||p.viewUsersList)?`<div class="gcard pressable between" onclick="openAdminSection('users')"><div><b class="row" style="gap:6px">${ic('users',16,'#22D3EE')}<span>Пользователи и модераторы</span></b><div class="muted">Поиск, аудит по вкладкам, баны, монеты, ИИ-токены, кастомные права</div></div>${ic('arrowR',16,'var(--muted)')}</div>`:''}
+      ${u.isAdmin?`<div class="gcard pressable between" style="border-color:rgba(239,68,68,.5)" onclick="openAdminSection('lip')"><div><b class="row" style="color:#FCA5A5;gap:6px">${ic('wifi',16,'#FCA5A5')}<span>lip-аккаунты</span></b><div class="muted">Поиск клонов по общему Wi-Fi и модели устройства</div></div>${ic('arrowR',16,'var(--muted)')}</div>`:''}
+      ${(u.isAdmin||p.viewSecurityCode)?`<div class="gcard pressable between" onclick="openAdminSection('security')"><div><b class="row" style="gap:6px">${ic('lock',16,'#22D3EE')}<span>Код безопасности</span></b><div class="muted">Поиск пользователя по маске 5-значного кода</div></div>${ic('arrowR',16,'var(--muted)')}</div>`:''}
+      ${u.isAdmin?`<div class="gcard pressable between" onclick="openAdminSection('shop')"><div><b class="row" style="gap:6px">${ic('palette',16,'#A78BFA')}<span>Магазин фонов</span></b><div class="muted">Загрузка статичных, GIF и лимитированных фонов</div></div>${ic('arrowR',16,'var(--muted)')}</div>`:''}
+      ${(u.isAdmin||p.answerSupportTickets||p.viewTechSupport)?`<div class="gcard pressable between" onclick="openAdminSection('support')"><div><b class="row" style="gap:6px">${ic('headphones',16,'#38BDF8')}<span>Техподдержка</span></b><div class="muted">Жалобы, обжалования и тех. раздел</div></div>${ic('arrowR',16,'var(--muted)')}</div>`:''}
+      ${u.isAdmin?`<div class="gcard pressable between" style="border-color:rgba(167,139,250,.45)" onclick="openAdminAdsManagerModal()"><div><b class="row" style="gap:6px">${ic('sparkles',16,'#C4B5FD')}<span>Рекламные места</span></b><div class="muted">Заготовленные слоты, баннеры и пустые блоки рекламы</div></div>${ic('arrowR',16,'var(--muted)')}</div>`:''}
+      <div class="gcard pressable between" onclick="openAdminSection('special')"><div><b class="row" style="gap:6px">${ic('bolt',16,'#FACC15')}<span>Спец.действия</span></b><div class="muted">Тех.режим, модели ИИ, тарифы и токены, фоны, прайс, сброс Super-Admin</div></div>${ic('arrowR',16,'var(--muted)')}</div>
       ${renderAdSlotsHtml('admin', ['adm_ad_1'])}
     </div>`;
     return;
@@ -17241,6 +18889,21 @@ async function renderAdminSpecialSection(container){
                 <label class="row" style="flex:1;cursor:pointer"><span>Развёрн. ИИ</span>${renderToggleHtml(`id="scDet_${t}"`, c.allowDetailedMode!==false)}</label>
               </div>
               <label class="row" style="cursor:pointer"><span>Краткий ИИ</span>${renderToggleHtml(`id="scBrf_${t}"`, c.allowBriefMode!==false)}</label>
+              <div class="col" style="gap:6px;border-top:1px solid rgba(255,255,255,.08);padding-top:6px;margin-top:2px">
+                <b style="font-size:12.5px;color:#38BDF8">Режим конспекта</b>
+                <div class="row">
+                  <label class="row" style="flex:1;cursor:pointer"><span>Конспект вкл.</span>${renderToggleHtml(`id="scConEn_${t}"`, c.conspectEnabled!==false)}</label>
+                  <input id="scConMin_${t}" type="number" min="1" max="180" class="inp" style="flex:1" title="Макс. минут записи" placeholder="Мин. (60)" value="${c.conspectMaxMinutes??60}"/>
+                </div>
+                <div class="row">
+                  <label class="row" style="flex:1;cursor:pointer"><span>Краткий консп.</span>${renderToggleHtml(`id="scConBrf_${t}"`, c.conspectAllowBrief!==false)}</label>
+                  <label class="row" style="flex:1;cursor:pointer"><span>Развёрн. консп.</span>${renderToggleHtml(`id="scConDet_${t}"`, c.conspectAllowDetailed!==false)}</label>
+                </div>
+                <div class="row">
+                  <input id="scConSMin_${t}" type="number" min="1" max="10" class="inp" title="Мин. масштаб (1-10)" placeholder="Масштаб от (1)" value="${c.conspectMinScale??1}"/>
+                  <input id="scConSMax_${t}" type="number" min="1" max="10" class="inp" title="Макс. масштаб (1-10)" placeholder="Масштаб до (10)" value="${c.conspectMaxScale??10}"/>
+                </div>
+              </div>
             </div>`;
           }).join('')}
           <button class="btn btn-gold btn-sm" onclick="saveAdmSubConfig()">Сохранить тарифы и токены</button>
@@ -17335,6 +18998,14 @@ function saveAdmSubConfig(){
     cfg[t].aiDisabledForTier = !!document.getElementById('scDis_'+t)?.checked;
     cfg[t].allowDetailedMode = !!document.getElementById('scDet_'+t)?.checked;
     cfg[t].allowBriefMode = !!document.getElementById('scBrf_'+t)?.checked;
+    cfg[t].conspectEnabled = !!document.getElementById('scConEn_'+t)?.checked;
+    cfg[t].conspectMaxMinutes = Math.max(1, Math.min(180, Math.round(numOr('scConMin_'+t, Number(prev.conspectMaxMinutes ?? 60)))));
+    cfg[t].conspectAllowBrief = !!document.getElementById('scConBrf_'+t)?.checked;
+    cfg[t].conspectAllowDetailed = !!document.getElementById('scConDet_'+t)?.checked;
+    const sMin = Math.max(1, Math.min(10, Math.round(numOr('scConSMin_'+t, Number(prev.conspectMinScale ?? 1)))));
+    const sMax = Math.max(sMin, Math.min(10, Math.round(numOr('scConSMax_'+t, Number(prev.conspectMaxScale ?? 10)))));
+    cfg[t].conspectMinScale = sMin;
+    cfg[t].conspectMaxScale = sMax;
   });
   updSys({ subscriptionConfig: cfg }, true);
 }
@@ -17781,6 +19452,7 @@ function render(){
   else if (S.tab === 'admin' && S.user.hasAnyAdminHub) renderAdminHubScreen(stage);
   else { S.tab = 'ai'; renderAiScreen(stage); }
   renderAdminAdUi();
+  renderConspectFloatingUi();
   syncBottomBar();
   bindFloatingInteractiveControls();
 }
@@ -18315,11 +19987,12 @@ async def error_middleware(request: web.Request, handler):
 
 
 async def on_startup(app: web.Application) -> None:
-    global HTTP_SESSION, BOT_POLL_TASK, LOGIN_ALERTS_TASK, REALTIME_NOTIFY_TASK
+    global HTTP_SESSION, BOT_POLL_TASK, LOGIN_ALERTS_TASK, REALTIME_NOTIFY_TASK, CONSPECT_CLEANUP_TASK
     HTTP_SESSION = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=45))
     init_pool()
     await run_db(lambda _: None)
     init_bot_tables()
+    CONSPECT_CLEANUP_TASK = asyncio.create_task(conspect_cleanup_worker())
     if ENABLE_BOT_POLLING and BOT_TOKEN:
         BOT_POLL_TASK = asyncio.create_task(bot_polling_loop())
     if BOT_TOKEN:
@@ -18328,8 +20001,8 @@ async def on_startup(app: web.Application) -> None:
 
 
 async def on_cleanup(app: web.Application) -> None:
-    global HTTP_SESSION, BOT_POLL_TASK, LOGIN_ALERTS_TASK, REALTIME_NOTIFY_TASK, DB_POOL
-    for tsk in (BOT_POLL_TASK, LOGIN_ALERTS_TASK, REALTIME_NOTIFY_TASK):
+    global HTTP_SESSION, BOT_POLL_TASK, LOGIN_ALERTS_TASK, REALTIME_NOTIFY_TASK, CONSPECT_CLEANUP_TASK, DB_POOL
+    for tsk in (BOT_POLL_TASK, LOGIN_ALERTS_TASK, REALTIME_NOTIFY_TASK, CONSPECT_CLEANUP_TASK):
         if tsk:
             tsk.cancel()
             try:
@@ -18391,13 +20064,19 @@ def create_app() -> web.Application:
     app.router.add_post("/api/python/render", api_python_render)
     app.router.add_post("/api/geo/render", api_geo_render)
 
-    # AI Tutor
+    # AI Tutor & Conspectus Mode
     app.router.add_get("/api/ai/chats", api_ai_chats_list)
     app.router.add_get("/api/ai/chats/{chat_id}", api_ai_chat_detail)
     app.router.add_delete("/api/ai/chats/{chat_id}", api_ai_chat_delete)
     app.router.add_post("/api/ai/stream", api_ai_stream)
     app.router.add_post("/api/ai/exchange-tokens", api_ai_exchange_tokens)
     app.router.add_post("/api/ai/transcribe", api_ai_transcribe)
+    app.router.add_post("/api/conspect/generate", api_conspect_generate)
+
+    # Gift Subscriptions & Token Purchases
+    app.router.add_get("/api/gift/find-user", api_gift_find_user)
+    app.router.add_post("/api/gift/subscription/coins", api_gift_subscription_coins)
+    app.router.add_post("/api/gift/tokens/coins", api_gift_tokens_coins)
 
     # Messenger
     app.router.add_get("/api/chats", api_chats_list)
