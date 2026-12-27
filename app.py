@@ -17,22 +17,38 @@
 #    - Логотип GDZai ИИ в шапке экрана ИИ:
 #      * Вместо двух звёздочек рядом с надписью «GDZai ИИ» используется вырезанный PNG-логотип с прозрачным фоном
 #        (без наложения фоновых прямоугольников), гармонирующий с тёмно-синей/голубой/фиолетовой палитрой.
+#      * [ФИКС БАГА PYTHON — в новой APK может не требоваться] Исправлена альфа-прозрачность в `GDZ_AI_LOGO_B64`
+#        (чистый RGBA PNG с прозрачными углами без чёрного квадрата на светлой теме).
 #      * В Python отдаётся по `GET /api/assets/gdz-ai-logo.png` (и встраивается как data URL в HTML Mini App).
 #    - Нижняя панель навигации: плавающий слайдер вкладок `ИИ`, `Подписки`, `Админка` (только персонал), `Настройки`.
 #
-# 2. ПОДПИСКИ, ТАРИФЫ И НАСТРОЙКИ АДМИНА:
+# 2. ПОДПИСКИ, ТАРИФЫ, МОНЕТЫ, ОКРУГЛЕНИЕ GRAM И НАСТРОЙКИ АДМИНА:
 #    - Если у пользователя нет активной подписки (`NONE`), везде в интерфейсе и подсказках отображается «FREE» (НЕ «NONE»).
+#    - Кликабельные названия тарифов (`FREE`, `Plus`, `Ultra`, `Обычного`) без оформления в виде кнопки:
+#      * Везде по приложению нажатие на название тарифа открывает подробное окно спецификации тарифа (`openTierInfoModal`)
+#        с актуальными ценами (1/3/6 мес., ₽/★/GRAM/монеты), лимитами токенов/фото, ежедневным бонусом монет,
+#        параметрами Режима Конспекта и списком доступных моделей ИИ.
+#    - Ежедневный бонус монет настраивается отдельно для каждого тарифа (`dailyCoins` в `subscriptionConfig`):
+#      * По умолчанию: `NONE` (FREE) = `0`, `PLUS` = `+1` монета/день, `ULTRA` = `+3` монеты/день.
+#      * Начисляется через `POST /api/shop/daily-bonus` согласно текущему тарифу пользователя и редактируется в Админке -> Спец.действия.
+#    - ПОКУПКА МОНЕТ ОТКЛЮЧЕНА:
+#      * Монеты нельзя купить напрямую за ₽/GRAM/Telegram Stars (удалены «Магазин монет» / «Пополнение монет» из Mini App и ТГ-бота,
+#        заблокирован `itemKind/orderKind = COINS` на сервере). Монеты поступают только с подписок, ежедневных бонусов, серии активности и рефералов.
+#      * Обмен имеющихся монет на доп. токены ИИ, покупка фонов и подарки другу (подписка/доп. токены) за монеты сохранены.
+#    - Округление GRAM до сотых (`0.00`):
+#      * Все суммы и цены в GRAM на бэкенде (`nano_from_gram`, `gram_str_from_nano`, `serialize_settings`) и на фронтенде
+#        (`fmtGramNum`, `fmtGramExact`) округляются и отображаются ровно с двумя знаками после запятой (`0.00`).
 #    - Карточка текущего тарифа показывает: `Тариф: FREE / Plus / Ultra`, срок действия (`Активна до ...` / `Активна бессрочно`),
 #      остаток токенов ИИ на месяц и лимит фото в сутки.
 #    - Выбор тарифа `Plus` или `Ultra` и срока `1 месяц` (30 дн.), `3 месяца` (90 дн.), `6 месяцев` (180 дн.).
-#    - Все цены ₽/мес, скидки `-X%` за 3 и 6 мес., лимиты токенов/мес, лимиты фото/день, курс обмена монет (`tokensPerCoin`),
-#      допуск режимов (`allowDetailedMode`, `allowBriefMode`), модели ИИ (`minTier: ALL | PLUS | ULTRA`, `enabled`, `hidden`)
-#      и параметры Режима Конспекта берутся из `banka_system_config.subscription_config_json` и `ai_models_json`.
+#    - Все цены ₽/мес, скидки `-X%` за 3 и 6 мес., лимиты токенов/мес, лимиты фото/день, ежедневный бонус монет (`dailyCoins`),
+#      курс обмена монет (`tokensPerCoin`), допуск режимов (`allowDetailedMode`, `allowBriefMode`), модели ИИ (`minTier: ALL | PLUS | ULTRA`,
+#      `enabled`, `hidden`) и параметры Режима Конспекта берутся из `banka_system_config.subscription_config_json` и `ai_models_json`.
 #    - Округление цен в ₽ (`floorRub` / `floor_rub_val`): если цена >= 1 ₽ — отбрасывается дробная часть вниз (`Math.floor`);
 #      если < 1 ₽ — минимум `0.01 ₽` с точностью до 2 знаков. Для сроков 3 и 6 мес. под общей ценой выводится пересчёт `X ₽/мес`,
 #      а в карточках Plus и Ultra выводится `от Y ₽/мес` и `от ★ Z/мес`.
-#    - Блок «Отличия Plus/Ultra от Обычного»: сравнение лимита токенов/мес, фото/день, курса обмена монет, режимов ответа,
-#      режима конспекта и списка доступных моделей.
+#    - Блок «Отличия Plus/Ultra от Обычного»: сравнение лимита токенов/мес, фото/день, ежедневного бонуса монет, курса обмена монет,
+#      режимов ответа, режима конспекта и списка доступных моделей.
 #    - Кликабельные верхние предупреждения об ограничениях (`showTierLockBanner`): при попытке выбрать закрытую модель,
 #      закрытый режим ответа, закрытый режим конспекта (или шкалу/длительность), либо при исчерпании токенов/фото сверху
 #      появляется баннер; нажатие по нему сразу открывает «Подписки», выбирает нужный открывающий тариф (`PLUS`/`ULTRA`)
@@ -41,8 +57,11 @@
 # 3. ПОДАРКИ ПОДПИСОК И ДОКУПКА ТОКЕНОВ ИИ ДРУГУ ЗА МОНЕТЫ:
 #    - Во вкладке «Подписки» на месте кнопки `?` рядом с заголовком «Выберите подписку» размещена кнопка подарка (иконка `gift`),
 #      открывающая окно «Подарок другу» (`openGiftModal()`).
-#    - В окне подарка пользователь ищет/выбирает получателя по логину/нику (`GET /api/gift/find-user?q=...`; нельзя подарить себе
+#    - В окне подарка пользователь ищет/выбирает получателя по логину/нику или ID (`GET /api/gift/find-user?q=...`; нельзя подарить себе
 #      или заблокированному аккаунту, видны имя, `@логин` и текущий тариф получателя).
+#    - [ФИКС БАГА PYTHON — в новой APK может не требоваться] Исправлена работа окна подарка `renderGiftModal()` и поиска:
+#      * Вкладка подарка, выбор тарифа/срока и кнопки оплаты (Монеты / GRAM / Stars) видны сразу в окне подарка;
+#      * Поиск теперь работает от 1 символа и по ID, добавлена кнопка «Найти» и отправка по Enter с авто-выбором точного `@ника`.
 #    - Режим 1 — Подарить подписку: выбор тарифа (`PLUS` / `ULTRA`) и срока (`1 / 3 / 6 мес.`) по ценам из админки; оплата:
 #      1) Монетами: `POST /api/gift/subscription/coins` (проверяет `pay_coins_disabled_tg`, списывает монеты у отправителя,
 #         активирует/продлевает тариф и `premium_until_ms` у получателя).
@@ -51,9 +70,8 @@
 #      3) GRAM (TON): `POST /api/crypto/orders/create` с `targetUserId` -> пишет `beneficiary_uid` в `banka_crypto_orders`,
 #         и `fulfill_crypto_order_sync` начисляет подписку получателю.
 #    - Режим 2 — Докупить токены ИИ другу за монеты: `POST /api/gift/tokens/coins`
-#      * Списывает указанное число монет у отправителя, пересчитывает по курсу `tokensPerCoin` тарифа получателя (или если на
-#        тарифе получателя обмен отключён, но больше 0 у отправителя — уточняется/запрещается при безлимите токенов у получателя)
-#        и начисляет получателю `ai_tokens_bonus = COALESCE(ai_tokens_bonus,0) + add_tokens`.
+#      * Списывает указанное число монет у отправителя, пересчитывает по курсу `tokensPerCoin` тарифа получателя (запрещается при
+#        безлимите или выключенном обмене у получателя) и начисляет получателю `ai_tokens_bonus = COALESCE(ai_tokens_bonus,0) + add_tokens`.
 #    - При любом подарке получателю создаётся уведомление в `banka_user_notices` и при наличии привязанного Telegram-аккаунта
 #      отправляется сообщение в Telegram-бота.
 #
@@ -69,27 +87,28 @@
 # 5. РЕЖИМ КОНСПЕКТА УРОКА И 12-ЧАСОВОЕ УДАЛЕНИЕ СЫРЫХ ЗАПИСЕЙ ИЗ БД:
 #    - На главном экране нового ИИ-чата (когда нет сообщений, строго МЕЖДУ карточкой приветствия «Готов решить любую задачу!»
 #      и рекламным слотом `ai_ad_1`) размещена панель «Режим конспекта» с серой кнопкой `?` справа (справка о работе режима).
-#    - Запись урока:
-#      * Работает в непрерывном режиме до лимита тарифа (вплоть до 60 минут: автоматический авто-рестарт `SpeechRecognition`
-#        при обрыве WebView-сессии + сегментная запись через `MediaRecorder` по ~25–30 сек с фоновой отправкой на `/api/ai/transcribe`).
+#    - Визуал записи урока (Liquid Glass UI):
+#      * В центре верхней части экрана расположена пульсирующая стеклянная капля Liquid Glass (`.conspect-droplet-orb`) со встроенным
+#        живым таймером (`.conspect-timer-glass`) и статусом прослушивания.
+#      * Ниже расположен сдвижной переключатель и плавно сдвигающаяся в сторону панель (`conspectPane`):
+#        1) «Слова (счётчик)» — распознанная речь отображается в виде аккуратных стилизованных карточек/фраз (`.conspect-phrase-chip` + `.conspect-interim-chip`),
+#           а не сырым сплошным текстом;
+#        2) «Ход урока» — визуальная шкала длительности до лимита тарифа, авто-очистки через 12 часов и режима записи.
+#      * Работает в непрерывном режиме до лимита тарифа (до 60+ минут: авто-рестарт `SpeechRecognition` + сегменты `MediaRecorder`).
 #      * Внутри режима записи и предпросмотра ПОЛНОСТЬЮ УБРАН режим ручного редактирования текста (нет `<textarea>`/правок).
-#      * Есть кнопка «Свернуть (в фон)» — запись и таймер продолжают идти в фоне, пользователь может свободно переключаться
-#        между вкладками/функциями, а слева сбоку появляется плавающая кнопка возврата (`.conspect-float-fab`) с таймером.
+#      * Кнопка «Свернуть (в фон)» сворачивает запись в плавающую пилюлю слева сбоку (`.conspect-float-fab`) с живым таймером.
 #    - По завершении записи (или по достижении лимита минут) открывается экран выбора параметров конспекта:
-#      * Формат: `Краткий` (подпись: «Без мелких нюансов, основные аспекты») или `Развёрнутый` (подпись: «Со всеми деталями и тонкостями»).
-#      * Шкала объёма и детализации от 1 до 10 (`1` — максимальное сжатие и только главные тезисы, `10` — максимальный объём и все детали).
-#      * Настройки конспекта по тарифам (`NONE`/`PLUS`/`ULTRA`) редактируются в Админке -> Спец.действия:
-#        `conspectEnabled` (вкл/выкл), `conspectMaxMinutes` (макс. минут, напр. 60), `conspectAllowBrief`, `conspectAllowDetailed`,
-#        `conspectMinScale` (1..10), `conspectMaxScale` (1..10).
+#      * Формат: `Краткий` («Без мелких нюансов, основные аспекты») или `Развёрнутый` («Со всеми деталями и тонкостями»).
+#      * Шкала объёма и детализации от 1 до 10 (`1` — максимальное сжатие, `10` — максимальный объём и детали).
+#      * Настройки конспекта по тарифам (`NONE`/`PLUS`/`ULTRA`) редактируются в Админке -> Спец.действия.
 #    - Сервер (`POST /api/conspect/generate`):
-#      * Проверяет права тарифа (`conspectEnabled`, `durationSec`, `conspectType`, `conspectScale`).
+#      * [ФИКС БАГА PYTHON — в новой APK может не требоваться] Исправлен SQL INSERT в таблицу `banka_conspect_transcripts`:
+#        колонки приведены к реальной схеме `(chat_uid, owner_uid, raw_text, duration_sec, created_ms, expires_ms) RETURNING transcript_uid`
+#        (ранее ошибочно передавались `rec_uid` и `transcript_txt`, вызывавшие 500 error при завершении конспекта).
 #      * Сохраняет тяжёлый сырой текст распознанной речи во временную таблицу `banka_conspect_transcripts`
-#        со сроком жизни `expires_ms = created_ms + 12 * 3600 * 1000` (ровно 12 часов).
-#      * Фоновый воркер и триггеры при обращении автоматически удаляют строки старше 12 часов (`WHERE expires_ms <= now_ms()`).
-#      * В постоянной таблице `banka_ai_chats` сохраняется `chat_kind = 'CONSPECT'`, короткий заголовок-метка запроса
-#        (без тяжёлого сырого текста речи) и сгенерированный ИИ конспект, чтобы не забивать БД.
-#    - В списке диалогов ИИ (`openAiHistoryModal`) чаты с `chatKind === 'CONSPECT'` (`chat_kind = 'CONSPECT'`) мягко выделяются
-#      ненавязчивым светло-жёлтым оттенком (`.ai-chat-conspect-card`) и компактной меткой «Конспект».
+#        со сроком жизни `expires_ms = created_ms + 12 * 3600 * 1000` (12 часов) + фоновый очиститель старше 12 ч.
+#      * В постоянной таблице `banka_ai_chats` сохраняется `chat_kind = 'CONSPECT'`, компактная метка запроса и готовый конспект.
+#    - В списке диалогов ИИ (`openAiHistoryModal`) чаты с `chatKind === 'CONSPECT'` мягко выделяются светло-жёлтым оттенком и меткой «Конспект».
 #
 # 6. ИНСТРУКЦИИ ИИ, КЛАСС УЧЕНИКА, ЗАПРЕТ НА ОПИСАНИЕ КОДА И ИНТЕРПРЕТАТОРЫ ОТВЕТОВ:
 #    - В `build_ai_system_prompt` передаются `platform`, `school_class` (1–11 класс из профиля ученика) и актуальный
@@ -1137,12 +1156,19 @@ def effective_stars_price(raw_stars: int, discount_pct: int) -> int:
 
 
 def nano_from_gram(gram: float) -> int:
-    return max(1, round(float(gram) * NANO_PER_GRAM))
+    val = float(gram or 0.0)
+    if not math.isfinite(val) or val <= 0:
+        return 0
+    rounded = max(0.01, round(val + 1e-12, 2))
+    return max(10_000_000, int(round(rounded * NANO_PER_GRAM)))
 
 
 def gram_str_from_nano(nano: int) -> str:
-    s = f"{nano / NANO_PER_GRAM:.9f}".rstrip("0").rstrip(".")
-    return s or "0"
+    n = int(nano or 0)
+    if n <= 0:
+        return "0.00"
+    val = max(0.01, round((n / NANO_PER_GRAM) + 1e-12, 2))
+    return f"{val:.2f}"
 
 
 def normalize_ton_addr_raw(addr: str) -> str:
@@ -1228,7 +1254,120 @@ def build_tiny_png_icon() -> bytes:
 
 TINY_PNG_ICON = build_tiny_png_icon()
 GDZ_AI_LOGO_B64 = (
-    "iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAYAAADDPmHLAAArvklEQVR42u2dd3xc1Zn3v+feO11l1Isl27ItV7nj3gHTMQlgSCCEAAkhDZLdbN70bMLuQpJNWVjYEDaEGmCBOHSMKS7Y2Ma9W5YtW72PNJp255bz/jGyLdmykbFsCeyfP+MZ3Tn33Oc8z2+ec85zn3uOACQngzhBicPHj33vSbnD6O480emDlCeup6fydC4vPua6Xc4Tnf6WXeXuLF935x0+cOz3nECmj5P7ZPbo6XmnaN7jS3U2Gp0aeqxRuzNeT4U9FbJ0VuiJrsEJ6v+41ncj32E+HKeHnlyzO/k5QZme2OFY8hz+0J2delDlKfClV88+MziZTKcq7+m0r690c0Y8wLmIc0Qz50gzz+NEUPpagPPoW5wnwDmOc4cA4vSr+Cyi9wlwNhXd02udN/4J0XMC9DfDCnG0rOhBXT2dY5/s+56U6bH8JyknOLXrnQZ6dxbQU2WfrXp62vre0kJP6/m4cj35vjNOQ3aBQJ6fCPYAvUGS0zV8b8pypKrzBDinoZw3fj9BHw1Uz0cCz3GcO3GA8+gW5wlwjuM8Ac5xdBCgD0Yg56NzJ0ZPgkD0sEwPquh/g0DR8Z/sf6Kdtfafpab3TwJ8VtEPtd0PRTqPswmtrwU4a/gECZPnAj77BBAChJJ4AYlMZjsxvugyxkh8L1AAgcQGbD7rbPlsEkAAKKAooGigOkDtaKptgWWAaQBWRza1ihAOFOFACK0j293ElnGkNJFYfFaJ8NkigBCdfvEqaC5weRKvwwSwLIiFQI+CGUfYoAgnmuLDqSSh4ALAljpxO4xlh7GkjsQkQYLPFhE+/QQ4PGU87OZVDVQnOFzg9oI7CTUjm+RZM1HcHtpXrcKo2J/4pUdDKIBDJONW/WSlDKOkeDZ6PMae/Wtpi9YQs1qJW8GEN8BESusz1T2cfQL04mBMCIEUgNASrt7hAmfHL96VML5ISiH9tltIufpyMG18M6ZR86v/wK6pwIMHzRJIQ8XvG8gXr/wXhhaOQUhYt3UMb6x4HCXuQBUuLBnHkjq2jGNLo4MMJra0oC+7iNOcx/UeAXqaxdNbmTcIpBCgODoZvuMXn56FY1AR3nEl+CaW4Jw3jbaX3sGsbiT/K9fgzi8gVldDXmYxmiGord9PVlohI4eNYunbb+NPSmfO1EtwO33sq9xMZd1emlqricYD2MSxO8hg2jEMO4oto9jSIOEVehGnnTnU6fG9E+DT1wWIjoYJNTG4c3jAkwSuhKv3f24RKZdehDYgDwC7rhG7vJaUOVMQMR2jsg67pR1VeMhLG4ZqChobqwmFQ9Q31DF7xmywNKrrashMy2f0yElomqC+sZaN21eyZdcKdD2MTZy4FSZqtxA1mzDsdqQ06FVPcLo/ph5EUnuPAGcjf++w4ZWOft7pAU8yeFPxjBlL5p1fwTl+LNFNO2hdtpZo6QGMpmZUtxv/guloHjftb7wHjQFctpv81CEotsYuZR3t4WZeeP1/uaBkLpFImI07VxGOtuFPzaQgbyhDC8dy2YybGDt4Oi1t1Xh8bjZsX82ugx9gY2IZcSx5eKB4Gm08yz3JpycSeHhKp7kSrt7lBacP4UvFf+kl5H7rdsxonPrHXiCyez+4XNiRCDIaxqGb2LEowojjMMGlW7jiCl+6+HsIW+HZt34PUiKl0jEtVBAKxK0IUoIqnPgcmZQMnsuNV30Rh0OlvT2E4pQ88tyvKatbQzBehW61Iol/alQKn5Yu4PAv3+EGnx+8fvCloqX4ybxpManXXkX4w400PP8GVjhC1qKL8U0dj77nAA3Pvoy3rpVBScOorNkNcRMvHpIdfnLTCpEWpLpyiBptxIwgiqpSVDCeQ3U7iOjNKELDKXyoqoJQFaRqc+BQNXt2HeCKK+aTmzGYivodOJRkTDuGJSWSXu4KziA+PQRQHQl3n5KJd8Jk0q5YiHNQIe6SkTQ99hItr72NbUn8s6aSc/0ltG4sxz9vKrK6lqbHnyfFO5zFU+5k9aY3kHFJTsoQMlNzQUJu6nAag+Wk+jKZNu4S9lZtIBCuxpIGTncqI0ddwswpixiYMoj2aJSi4oHk5Q3AoXmYPGYWZVVbiQaCmKoBtsCyo58aT9D/CSBEYprn8IAnBcfAIRT+6B5I8iN8LsyKGgLvfYiMRRCAoglUQLZFwLRRNQ0VldKKLYzLvoAvzL+bFWvfpiC7GF9+KkgozBqFQ/WwcO4l1DRXsOfQR4DNgIEXMOfK7+PPyKWxfBsfrXwTvV3nppu+SrA5wM7lW5k37WJuvOK7vLDsAcrrtwASiY1t2x2eoH9DBf61r4U4IRIWTRjfmwo+P96x48hafBX1Sz7Aag3jyfHT+v5a7Gg0UV51kX3RDJKG5xHbWUbT86/haA7hiTsItrTiUVJRrWTGjBxDzsW5qFkaVKm0txlEY2E27VpFRG/DtA28KVmgqqxa+jDbN7xFMNiC5vExfNpcNm/+gI+2LKOsaifjR09j6oT5VNVV0hKsA2F1xAn6f7Co/3oAQcdUzwkuH3hScRYOJvXqK4m5PGQvno+W5EHfXQ6KA5GUBkD6hNFocZN9v3mC2I5S1PpG3HGBV/jQbA+NDQFGDRvPmOlFMDJhnpKZg4lGdXbu3Q6WC4+WimHFaKreQ03VVqSi4HCkYDhAy/ETyXJS0VZBRLZSVlfPY//4NYsvu4tbF/2EZ5e62Vr2Fra0OgJF/YAEJxnq954HOJU0ph49h6ckjO/2gcePu2QCA372Yxz5A2h65Bliuw5gVjWTPnY4qqIRaQrjzs9n/O2LCHy0ncZX3sfXbpClpDEoaTDDc8czceQMLpg8hZFzi3DMdiEHAUmgpWrkpWSSnZRLenIWPm8KTocXRdGQCtiqhuZNR/VlkTN+HJkTh7NjxQoi4SZMK0J7uIndB7YwILuYqWMvZMueD4npbR1Rw2Omhr2VCtdL9Zz9OEBPHtIUCihOcCWBx4/wpZFx3fVo6elU3f8Akb2lCIcLxetHi8QYccNFJOdk40nxkpKWzM51u0h3pzHaP4QxGSMZkjmU7JQcfB4vYqDAnAqxQeDsuEOsDwE0jXw1lwEZOUzQx1PfUkd5XSn76nexu343IVR8BUNJu3ACLV4D05GM4k1D2mGwdUKRZjbseI+vXHs3+elDaGuvxJKRDhJ08gK95Qx6qZ7+1wUIkej3XR7wpUFSJs7hY3BPnUbLy0uJ7NmHMA2wTNA81K/dRcHUMZR8biYSiNY1YatO2uwI6/ctY9eWt8ly5VPgL2ZQ1miGDBpBcfsAPDPcREclLunbAdG1UfZuqGT/wb1UNO2iJrCXxnAluiYQKfmkDBnBuB9fj7swD8uyyZw1juir9ahaC5g2LuEj1B7CitsUZBZTXrU9ETK29Y4bSGZfa7Zb9D8CoCSCPe5kREoG3tkLSL3mKixNI7x5F6rmQnV5cWVl4C0uInXiWHyFWYTCYMUhPTMN/5ACwtt3YNkh2mMh7GgYPRKiLdBKQ30LdbUjmBoZiZaUjGJD69Ig697fQXllKfXt+2iO7adNryYqQ0gtBZfqJH3EILJH5lHxtxZcY90MvnE6SihG61YfenU1SkxgxgTBQJgRhZPZU7aVxpCFKaPYUkfK8wToIZQjA7+kefPJuOcepGWhuhxkXHYZTttNSm42vgGpKOlgx8LE2trxpqXicyq4BNiWhWWZSNsAO4xumURw48sZTUnJSPbsPYR7tYMLho1HBbav3Ud1fQXjx49mzfYqqkJt6DKKISwURUEKkELi9ijkLvQT9QiiB5sZduEssqYtwF8dJHSghlhAx5+SRk56Nl6vk2ffeIBYawtx0QYyTq/fLOoF9C8CHI73Kyo43XinXIARaKX1/5aS+7Ub8JSMIb5hL42rV1PdWE0s0IRpxtGyMxly+RzSB+eTU5DN8GkjaVz6DlEhsFQV3YqT7IBpE+cSjjRT27oTKqJMLB0OqqC8Zi917WUM0FOZPH4+pS0bMGMKUvMinW60DB+F14yjpaqF5rImAqW1VL3yIbI9QFZqBiOyhjMsfQTjJxZTebCS/fv3c8nFMxmYW0xN6w4UNKx++iBE/yIAcCTrRtrou0vxzJ2H/8bLIT2NyI7NNL75MvG6CoQeASwUl4bZ1sDu2moUTzKZgwcw556bmPyVz7H2vlqsuA0OKB4yg/V7V1C6fxMeNQVbGgSqA6iaoKZlHy3RCl5Zs4Nhw6YyaswC1lUsx1IsHP5sSr57HUq6j9U/eYrIgRYsPYwda8WOBdGrDtAiStnr3kbSVTeTX5CFUEzihkk4GkERKkIk8gz7I/pfIEgooDnB5SXeEsJXMg4lPYPQm6tIHTuGpMEDie7fixVuBSyktLDjEexgM7KlkdD+CkKVjUy+ZREuXzK1+6rxJGcStsLsrV6HacWQtoVpxRk8oIRguJ11u94iLNuIOONUyQbi/hTsjAxsfxLjbr+GgbPHsfbev9Kwdh1GuBYj2oStR8ACFTcOzceYkulMnDCR9rYA6X4/0bjF6k1v0Ratx7BD2DJGf+wC+iEBOroAhxs0N8nTZyMDEZqe/Bt6aSkpkyaRPG0qZjiIa1gRqs+H2dyADLYggwFEXCdY1YQVtZh5x+cxhEptXRNhEUMqAtsysONRTDNKYf5wgtEAW8rfR3dZmOlJUDgAZUQeKeOGMnTBBQy/eDLr//QSFe+swgzVY4abIB5DER5Si0aTOWIsQ0ZNZtrsS9j80Qe8+dbf2XdwH6NHTKY91kZZ1WYMO4glYyQyh3pbX6d3eu93AT3JUjlpokJH2rZpgBEHS4JlIKNttG+tJl5bTvZXv0buT74PRgTF0Kn57X8RfPdtsOJIywKHlz3L1uAbPIDxN11G+vjhxAJB9ry2grb1G4jpTVixGHWt5VgKRNQo+FIhK528mRNYcNuV+LL8aIrC+tc+4OC6zUjascw2hBlHiBTSx4xl8t33kOr2ke3wsXXJCtZ+8CIYIVqih6ion0Xx0DEs+0ghMQM8A11AL9zM7/2ng083S0V2EMC2wIyDbYNtI2MR0CPo1YcIfrgS9Ai1Dz1NpKaB1HmzwekGRUMgEEIgFJVda3cTjcYZMX8yJdcsYPrXrkXNzsRyKMSIcqhpH5WtlRgeJ1ZKCjIjnaJpY8jKz8RyaGiqghm3kJqCTRwpdQQSIVzkzZpJtN1ky6PvEghHONhwkFCshbDRTNhoIWaEURQFkAl5RE9Dpb2o6x6gHw4CSZDAMhMEABACcTiapmiYgVaEbZFy8WycObm0r1mHkCpC9SBUJ4orFV/RQIounUFqlp9QO0QtSBmQgzM1Bd3hQGgqla3l4E7G8vhJGjSEEdcsYOjkEdhS4hYCDRAOB0J1IRQnoCYygoVCrKGZlAV+uHAsYcOirbEW0w4jrBgqTmxbYluH+/z+OwjsPwTo7M5sO/HwhhHHqqvDO+dCvKPHEN61A1xOIgcrqP/fZ0iaPIHgSxsJvPwqSlwiRDKO5GyGfusmCq+djxeorWokszAXv0uhdFUpsZY2UB1IbyoBaeFJclKy6BKm3nQZziQfOz8qZci4IjQJsVicoZNHcPCdfOr37kNVk0HVkcKm6r0VOD0pDL34Ipq2ltJcugMp44CV8EJSIG046mT75zMF/YcAstMHaYNpIs0YLc8/iSM7j+xvfofGp55ED7QgzTjB1esILl8FkQhKNIZqu1CUZAquuIyixZdwaMkK6tZsQzodZI4ahGJL6jbuQkZtBB4cadkMnj+VsTcvJLUgm4PLt7Br+XZESgrDxhSx+u+rqC+rZvqNC5j0letZV9lMy0YbabWDDfFgE/uefwF3m82QMZNwqCqmTKhUEU6EUDu1R/ZH2wP9cRZwBAIUgaXrxMr2454wEd+1V5A0cwq+iZOw6hoxaupR4qDENVTbS2rxGEbffSsNyz5i35+XYDQ1I0MxQgdbCJU3YDYFUW0neRPGMeWeLzHm+vk07zjIml8/Rekrq4jXtTJ8+CgKcgey8dnXaS8rp2btDtIGD2Ho5y/Hm5dLrDGMGQghbBtVETgNhWmT51O/v5T2lkY0xYkmPEweOwfVAeu3v0HcasOyz9As4DTRfzxAF0iwDYjHwBkl3lhL86t/J2viDwm9uwJHZi6Z192IkTkIZ1TiiAtUSyF72mT0sgDlf1mC3dqI0FQ0zcuoyy4mdXAhDbv3kVSQyYDJI2gtK2PZd/+bpi07EbEYTuFEFQqD3YUEV1Wg7zoERgshK85H//4gAy9awKBFc8mfOYXa1z6g5o33MGpb0JvacLWHGD1kEk3l5aDYTBg5k1HDxvDBprcwrdiZeWagl9A/CSAlYIGlgx6BeBirthrZ3Ibi96Mk+XBl5eCfPR9PDDw6uBQXSenp7PzLXzDq6sEOIRUHhfMmUzB6PHU79jNy4QLaa+tYf/9j1G/ZhBlqwSFNXLabZC2ZYUWTGOYs5sOVb0JTEKkEsTWTWNCi7NVXqV69ntwLJjBsxjzGjZpFaM02qtfuJFBWT0nhBOoGHGRQYRGzplzExm0reGP5Y4kgkG10PGDa/9A/CQAJEtgWmDGItWMc2E3bE38l5ZrrkDGd6v/+Hcbu/TiiFprhIi1rGPPu+DZOXSIsC2EZoAicLi/xFp1AaQ35Y4opX/I+davXIc1WVCuOQ7rwKqnMmXQ1M6dchG04GODOZ7vQ0BUV4RLYPge2x0HECFD+7ts0rFzD6NEzmDPpIqYMmIyzTZKelMRtN34NhGDpyn/wzrpnaI1VYdohbNl/E0T7LwEAsMHQIdyKlDbB118i/OEHiTBBexAR07EMBYdMwcCDO2yS5PYjbFBxIFGpXr+OjCEljLp0Hg1b99GwbSuqbWNbKqrtJj2/mOnzFjFv6Cx2rd5LKBJj5LgS1mzJoN2KILK8pF85h+RZkwjvKqf1pXeJVbewa+WbNK3fzpyJVzKzZA7vvrOS8eOHYylhVm98g7DR0NH3R/ouTbwHgaL+OQjsiJkIIXBnZmPHY8hYDKSFDLUig00QboVoOxgxhAWYkozsEQwYMYXWhmrCgQYURcEKR2jaVUrDlh3UfrQBqy2AsCTJWYWMWLiISTfcQkZGDt4WncykVPzpqUTMNjbtXUPIGcc7ezyDv387hnSSNGMcMhQmvG0XWjyGiNrIqGTUkHGoikpWVgYHKnezbc9KwmYtutWMLXX6a/8P/ZUAhyEh9+4fkPqlW7Eb6jCqDkEoCPFIYoBo6mBZCNvCNnUaDpbizxrKmNmLiLQHaW+oQZUOpG5gtLVB3MTtz2LQ3PmMveEmcoePoOLDj9j60hIO7t5HyagShGrx6rt/pz5Sh+4G7wUjSZ0+nuZV+/Dl+rGbmgit3oAWNXBZLuwYeN2pTBw/kU071/DemhdpDpUTtZqwHQa2FetrLZ4U/aYLEEJB1TyYRoTOfktk+PHefhO+yy6j/bnnaXn0ISJ7d4GUidusMpGDb0lJKFDG+ld+zwWX38Xky28jb9h4DCOG1bE8jOJ0kjN2BElDB9B8qIqV//UI4aqDaFjoWoiyaAuxSIyaphqk04lQFOL1YSxVIfeqCdgtbYTW7MJlOXFKibDB4XKQnZtBfUsFb6x6gkD7ASJ2M74rL8WVk0L1ow90biWa5sU0u7axL9FvPICiOJk055dk5kwlFKzEiLchAP8VV+EaPwmzvBJ1wUWkXPU53P40zKoKjEALYCfCs9JGCDCNKHUHtqIIFzlFI/GkpuH2p+HLSMPtT6HpQBmN+8vIKCmmtbycYMWBRHejqiRPn4Rj0hACTY2EGgLg8VK4+DI0FGr/9xXaXloFO6pJ0V341XR8mp9L5l3L0CFDeWXZk5RVriOiteK7bTFp99+LbG4g+NbrAPh8Axk77hsMLb6aqsoV/SZFrN94AIDU9DHkF11B0aib2b/zcfZu/RNSCGQoQtM/fweRl0/6d/4J/49/QtK11xN48AECS57HbAsgpY5pBhNr+oR1trzzEDtXPIWiOBO3l4VEoGBboLn9KMkuht7wOSKN9bSX7ccWgkimxD0iiYF3XUPsTxKZ7iVvyEjKHlmCvn4rDitOupbKVfMXMTh7MPGojdPp5m//+B827XoLI0Mh7Z9+gPPWmzB9LmzLwuFKoWTc1xk54lbSMkdTWfF2v1r/ss/WCnb4M0iaMBPFm9RxRCb+2XFcnhTGTv0OHm8epmFg2WC2ttDy3JNU3nA1gZ/+FFt1kvr7Byl8+kXSLl+EcGnYMoxpBTHMFuLxaqKRMiLhUsKhUiLtZYRD+9H1GmLt5ex65s/EamoZfdMX8WTnIRQ3RrqDqm27aTtYz8hvXcfwL1yBtbcJX73FsAElDM8Zy5wxlzIws5jt23aSme5ny84VbNm9DKsoiYw/3Ufyl6/HXrYU0RbBMkx8njwumHo3Hp8/EQ+QR+8JKN4kfOOn4/Bn9BkB+swDOHIKSbv3UbxlO4ku+SuRD1egqgpmvJ6Vr91Gin8Qhh44uqePkuCqXl1J7R/uw/3KS6Tf8U2Sb7mF7Cf/hu+F/6PloT8S3bUDyzawbS0Rj+9IxxIkPgvhRFW92I1Rtj3xENO/8zPGXLeYvS+8BYbAbg5R9dxqfN/+PGkjB5Oua4y6YTGpEUFKRJKiO4i2tBEOxzBMg5ZgDVGjFd/nr0GMLqbh+/9EfO8e8ubOJyYEcT3A6pW/oK31EJdf9VjiKWNFxTdjIe7Fd+AaVkLg+1/CaG0+twggpY3t8aFcdA0p6RnEtmxEUQRIm/bWfdRVvgtAuqKgHLmffhSx/aXU/vz7hF59Cf+3vovnCzdRePFC2v/0MI2PP4rR0oRMpPMm+ngE2AIhVKQdA82m5cAGdj77F+bc+T2MC2fjiigIXSHe3EJkTxVep5fNjz2P3d6CEtdxmCY+xcWMcQuZNHESW3avZcOuZdhJ4FIs6m+/heDKd0mZOAVVFaiaRjhaz87tfyEpaSACiaapKB4fvq/+M/YF87Aa6/rKBH1LAEgMvMTqpcTeeB4hbSQK9nHbwSeiGbKbjlOaJsEPVxHetpm0RdeRfvf3SP7Fr3AuWEjgd/cRXPU+0jK7LJMjpYVAYloCoWhUb17B9n8MZOyVi1F8GpUVG5BWBIdhobVGaSrdTjR4EMsKoWDjEBrlletxOdy0hesIm01In6Tur38iWlOeuIZtJ9pxDGltu2N7JmkTf/lptJgOoyZ88kWxe2F3tbM/BhBHPyiKgl1RRsurz2BFQydUhOyukZ10a4VDND37BIeuu5rgb36NWjKOzKf+j/xf/Rr3oKLjapPSwLYjWGYQw2ym9P0lVK1djU+4IWJh2wZaXKLFLCyrnbgdQLdqiRpVhOJVtLrbaEhqI56vYDrbibZWE6052EWm4xYiBZACaUnsWITWfzyNXb63023jT4BeSDE4+wTodN8/oSCRaMdhbXWTONMtL7o5ptdUUnffL2j40vWYGzaQ8p17GPjsEtIXXY/idHU5WUoDq4ME8VgzO5cuIXygBpclsGUch2nhiluYVhDTasc024kbzYjJo3E//BBJv70fdUgeht5+dBFJ2VXmLtuxCdHRtk7eTCjderazib7bMeSwvj5GAaeaSyFti/bVy6m54wu0/uwnyPQsMh55nPz7/oh74OAuAkgZx7Yj2HYEPdSA0taO05LYdhyHYeExANvCtqJIFXzXfgnf/Q+DJgg8+Eua330F29Q5TsIjf54gDawLL/o2Vaxvt4zpxvhCducCTr1qo6WZ2gd+Q80XPkf83XfwfOUO8p9ZQvqi61CcTo5kHtkm0tLBNnEaoMVthG2hxSWuOKgStJRkUr/xz3h/+lvsXZtovfuLRFYuTaSudd8wQHYxv+j4qx+FAIC+JkCPFxX4hJCS8JaPqLrry7T+6F9Qc3LI/PPj5P70P3Dm5CGxsK04wilASJyGRDMtpIyjmTZKzMIWJt67f4Dzy3dhPP0QgR/fSfzQvlMXBdmRK9j5GEe6wb5C3xHgyLp/nbTBCQZ8pwkrFKTx0Qeou+UG9LXr8H77u+T/5TmSps7CM3MGafd8C+kCh2Wi2Sam1Y4w42imhS3iaB4X0d//gsCD92K1tvSgbeLIL/4IZHdjNkmvjOROA/0gFCy6vJ0xZUhJ+7oPiH31JjK/+U947riLjMdfQDpUxIEKrMf+gWpZKJZJ3GzDNGIoUmLqQcK/+xl6UwXSip/KBXt0qK/RD7qArn+eaY9oNDVQ9+8/JXD311HcGkJTCD3yZ6xQG5qQSCtG3AwSiQVYt/kfRKJ16PWViXjCKaDbiYuQx/R6ff+sQO96gNN5VEl2quOYw72dVS0tk9DypaRVV6KiEHrvLVymF0XYSBnHtFpZvflxAm2HsKxgxzTv1JM6TiSzOOb9pIXOsNfo4y7gmNYJjvNJp/UbOSkhBVLKjiXnbUyrHcs0UBQby2qnvqkJsDtu236SjJ5jRgHi6LDnBK0/qWpOrW09L9O7BDhVtna6M3ZYM+K4It0f75ECPk7Dko5cAgPLMogbBoG2Wmw7sfZAYsjeyfin6OGOKyqOHfKdxiyoJ3L0oEwfeoDDM4BOvk4eNXjXVojj4uq94RpFR/9i23E0YMeB91i18Ukg3v01TuGaCdPKbo8f4Xw/GBT2IQEk3Y1BxTGjQCEEQlVQfEk9rrln6Hh+r+M3qRsh3vrgD8T01tOv2ePFVpWPJa3s+zFgX48BOqPz3PmophTbxk724v/3P+B47ilCS19BP3gAaZ/mgxYdUcjDj5NLzNMyvlAUnIOHknTJ1XgX34yR4kskrHJMbKMzCc5tDwBgf+y9gMBTj5GsG7guvZqUe39Dyje+Q+wfLxF45q9ES3eexv7ComNvAE5vj2IhcA8dgf+mW/Eu/gKyYBB2+SFiDzxI8NnHu9r4cHLL0VP7HH1LAHl8XKzruADC2zYT3r4F16MPknL19STdcDOeb96Da9H1RP72OK3PP4F+6MCpX1vI0zaAu2goqTd8Gc8Xb0UtKMDes4PwX39C8OWXiB0oo+P58JM1uc/R511A135QHh9CBZAS/VA5Tf/9n7S98DTJC68i6ct34vvBT/Dd8AVCf/kfAs8/hdHSTVrViUbuh/3yJ+iINX86aYtvJvUb30IZVoy+eRutf7iP4JsvYzScKMNHgtLhBDpFPcU5ezu4A51vhwoBTncqBcOuJiVtBKrq6VJWIonX19L89KPUfOlqQvf+BMXpJPW+/yTv0edInjkfoR6TYHHSaMwxk3NxsrIgVI2kWfPJ/fOzJN//e9CcBH/5c2q/eDXNTzzSrfEV1U1KajEDB1+Jw5WaSHtD6bi86Dot6OaaZxp96wGEOHyPDLAJBSvIyJvFlAv/QDTSSFvjZuorV1FXsZxA43ZMM3zkVKOhjsYHf0v7W6+RdttduG+8hawnXyTpiT/T9MgDCWOcNJrWzSTtRGSR4MzOJfOuu/He/nUsRSP6v48QePS/ie3fm/DrnTyNqvlIzxhD4aD5DCicS3r6RNyeHCxbJxisTDwpLA4Pe7uJBfRkNfWTyXsK+HgCnLGQpEB2ZPpKJNKKs/69H7F3yxNk5s8gf/ACsvInUTjsMmLRIA1V66ja/xp1le/T3rof24ohbZvo3p3Efvo9kpe+Tsb/+zkp3/8B7ukzaPzVTwmtX9MrnW7S5Olk/+t/4Jo/D2PjJgL330vbO28izaM7giiKm1T/MAoKL2Tg4CvIzZ+KL8mPHmumvnYL27c8TG3NGgLNO7At/ahyRTdOuCcBrrO2XPyZ6qIUBVsoUFCEq2gk8Yoy4rFmGmtW01izmn1bHiYptYjMvGnkDVpIVsEc8osuxtQbqatYyYHdL1Fb8R7xWFMiOfT9t4jt2UHWN7+L946vk/P487jv+xUtzz2BHdc/mYhOF/7rbyL1x/+KmpZG+wMP0PjwH9GrDx0p43JlkF8wj+KRixk4eD5eXw7twUaqKpZTeWgp9bUf0tZ2ANMIHTlHqBrOgiEohUUd2x1/Amv2kl36bNs498Bi0u57HLtoOKK5AWPjKvQPlqJvW4/ZWNux3UqHkIqD5NShDCi6hMEjriYjdyoSN811m6nY+wJV5a/T3lqGlCbC4cB/5bWk/exexIACwg8/QNMf78cMtna5viM1jUEvJ1LPDy26EOOY77XUNLK++0O83/w2dmUVrb/6Ga1vLEGaBkJopPqLGTLsKoYUX0dm1kQsS6epYSMHD7zBofK3aQ3swbb1Tm1Q0LLycJVMwTX7MrQpcxCZuajle2j+4a3EDpX1hRn6cN9ARcGZOxD35Nk451+JmDQbkv1QsR/rgzeJvfcKsb3bsKPhLqdpjmTSMsdSMHQRhcWfw58+jFikmorSVyjb8QzNDZuQMo53zAQyf/VbtHnzib/wPA2/+iHx2qoj9ThS0xj0yrsgjyeAM7+AvF/+GvcNNxBf+QH1P/oekR1bEEIjPXM8o8bcwvBR15KSOoDWQAVle16mbN/faWrYjGm2d22m24trxDjcFy7CMfdyROEwZKgNuXkN+orXiW1YRbzm4EnSy84s+sXGkYrLg3PkeNzzrsA5YyGicCjoUcydm4h/8BbxDSsxqg4c48oFvuSBDBx2DcNKvkhm7iTisSDle1+mdOujNNdvQMvOIvsXv8Z7882Y775D7b98OzE/5ygBBHBw0UUYbQEAXIWDyfvdQ7guuxT9hReo+fkPMKpryMyezMiS2xhSfC1ebxrNDVso3fM85ftfJdi2HymPRiaFw4Fz4DBcU+bhmrUQteQCcHuwKw5grFlGbPkb6Hu3Yscifa36/kGAo9IINH8GrtGTcc29HGX6RZA/CNpasDesJL7s78Q2rcYMNHY5zeXOZMDghRSPu42sAXMw9BCH9r7Ivq2PEjQryf7xz0i68y5i7y+n7u470SsP4khNY/Cr7yKEQvnVF2K0tuAqGETO7/4H50UXE/3LIzTcfy9p2iBKJt5J0dDPoTmSqa76gD07H6Py0Nvosaausqdl4Ro3Bc+Fi9BmLERkZCOrD2GsfYfYyjfRd2zEbG3qV9Gg/kWAzoIpKo6CIlwzL8Fx4VWoIycgVA0O7CH+4Tvoa5YRL92OFTk6uNIcKeQPvJDicV8nf/ACbKuN/TueobTsOVy3XYf3O/dgvLOMuu9+HRmJMvj19xACDl65AOFLIu8Pf0K78GJCD/4R/c/PMXr4zZRM/DIeTxqHylezdePDVB56G8NoO3LNIy5+/lVosy5BHTgEoUewdm1BX/4G0Q/fIV5VnljvqB+i3xKgMxRvEs6ho3HPugTHnMtg6ChEPI69exPGijeIrVlGvHJ/YqFoEkQoHHolY6d+i6yCabQ2lrN3x19pv6YY9as3Y72yhMZ/+zn5jz2LtCW1t99I9i/+Dfd112M89gJJz29jdPFXSM8cRnPjBrZufoQDZa+gxxKRRqGoOPIH4pl+Ia75V6KMnYb0+pDlezFXvUl05ZvopTuOG7/0R3wqCNBZXC09C/ekWbguXIQ6dR4iLQtqKzE+fIfY8tfQd27EamsBKXF7sxk8YjEjxn+TpJRhNLVtpen6XNrn5qM/9RTa+AtAgrFxLd7bbyN9XQOFS+rJ9o6hufkg2zc/xL7SZ4lFG0ARaBnZuEZPwTV7Ic5pCxC5BdDahPHRKmLvv0Zs8xrM5oZPlUo/ZQToJLjDibNwCO4L5uKcewWi5AKk042s2Ie5+m30VW+h79mCHYviSxrMiAnfYMS4O1Dz09l7JTQXGtgdeZ5CgewaJxNeB0dTKzu3P82m9Q/QFtyHcLpwDRuNe/5VOBZchSgahdBjyG3r0Fe8Rmz9CuIV+7sEhT5N+NQSoDMUTxKukYmpljbncigcgggFsTasQl/+GrENK7Dq68grmM/EmT/AO3keuz/vIJiVSEBJaYKSFw30DSvZuOF3VFavQM3NwTN5Lq7Zl6BOmIFMSkFWH8Rc+z7R5a+h79qEHW4/feH7GJ8JAhyBouDIzsc1YQbOmQtRJs2BzByor8Z+9++0PvobHNJD8ehbybzlHuq/VIgABjxdRcMTD7Bn12MYIkLanT9Eu/ILiJwCaKjBXPsesVVvEtuyDrO5vtvbvJ9myM/iS6gO6SwaJVNu+77MWF4ts17eKh1ZuR3fC5mRP0OO+eOrctwDb8qsAbPl4QxBzZ8pc1/cIHNWVMu0r/1IuorHSqFpfd6eM/jqcwHO6EvxJsmMx9+TWUs2Sy09q8t3mi9Nar60rsf8mTLnxQ0y68nlUvUl97n8Z1w/fNYhROLGb1oWvkuvx5FbeGRRBjMcwAwnIoBCUXDkDcR72WLs9KyOHUo+++g36wSeOUicyX60QcNwXPx5PAuuxplXgGxtxgo0IRQF98hxJN/8bXx3/xJ14bXQVI/55v8R3bymz2L0ZwufrUHgiRqpKDgGFOG96Bqcly1GKRoFLfXE1y0HJNrMixEZ2dhlu4gvfZHouy8Tr9zfd8Y/i1bpnwQ4g1JpGTl4Js/Bden1iOkLEllJ695Hf/vvRD9agdl0Flbt+tit9Trez4JlekXVQog+X+vmVKF4fbhLpoCA2PaPsCP9P2x7JtA/PcB5fHKcovc4T4BzHJ/9aeB5nBTnCXCO4zwBznGcJ8A5jjNDgDO8/N8nluk8jkPvEuCw4Y/cZzpJmbOJngZezpYs/Qi9S4CPM3zncmcLp72WUDfynw2Zz+KlzscBzmGcHwSe4zhPgHMc5wlwjuM8Ac5xnCfAOY7zBDjHcZ4A5zg+2wToZ1G3/ojzgaBzHJ9tD3AeH4vzBDjHcZ4A5zjOE+Acx/ELRZ5oWNjdiFp2FD7Rfi7y2PMFR5ZV5STXOe68E5QXJzhJdjokOn3X3fmS4+WXdC+HPMG58gSKO3bToM7PTnSWT8rj23my63f3WRxTf3d67aahHU9OHhVCHFlDt4sWO452bOXescJtd3LS6VvZydKdVwHvrHPZ6X9OeMXEyr6da5FdNHD4GtB5DeBuZ4FSdiwQLj7G7p3rO74l8oiUXc8/1vady8kuNdBFo4clOqqbw60+Vi9d29/1uEAeI0X3M+GjZ/x/geJ4s6IDFfsAAAAASUVORK5CYII="
+    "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"
 )
 GDZ_AI_LOGO_PNG = base64.b64decode(GDZ_AI_LOGO_B64)
 
@@ -3334,9 +3473,7 @@ def _bot2_create_stars_order(
             bg_title = bg["title_txt"]
             plan_days, coins_amt = 0, 0
         elif kind == "COINS":
-            stars = max(1, math.ceil(max(1, int(coins_req)) / cps))
-            coins_amt = round(stars * cps)
-            plan_days = 0
+            return None, "Покупка монет отключена — монеты начисляются только с подписок и активности"
         elif kind in ("PLUS_1M", "PLUS_3M", "PLUS_6M", "ULTRA_1M", "ULTRA_3M", "ULTRA_6M"):
             resolved_tier = resolve_plan_tier(kind, plan_tier)
             months = 3 if kind.endswith("_3M") else (6 if kind.endswith("_6M") else 1)
@@ -3418,12 +3555,7 @@ def _bot2_create_gram_order(
             exp_rub = calc_discount_val(float(bg["price_rub"]), disc, MIN_TEST_RUB)
             eff_gram = max(1e-9, exp_rub / rate)
         elif clean_kind == "COINS":
-            safe_coins = max(1, int(coins_amount or 50))
-            safe_days = 0
-            disc = 0
-            resolved_tier = "ULTRA"
-            exp_rub = max(MIN_TEST_RUB, safe_coins / cpr)
-            eff_gram = max(1e-9, exp_rub / rate)
+            return None, "Покупка монет отключена — монеты начисляются только с подписок и активности"
         else:
             clean_kind = "PREMIUM"
             if plan_tier or safe_days in (90, 180):
@@ -3556,7 +3688,6 @@ async def _bot2_send_shop_menu(chat_id: int, gdz_user: dict[str, Any]) -> None:
         rows.extend([
             [{"text": f"⭐ Premium 10 дн. — {pr['stars_10d']} Stars", "callback_data": "bot_buy:stars:prem10"}],
             [{"text": f"👑 Premium 30 дн. — {pr['stars_30d']} Stars", "callback_data": "bot_buy:stars:prem30"}],
-            [{"text": f"🪙 Купить монеты за Stars ({pr['coins_per_star']:g} 🪙/⭐)", "callback_data": "bot_shop:stars_coins"}],
             [{"text": "🎨 Фоны профиля за Stars", "callback_data": "bot_shop:stars_bgs"}],
         ])
     await tg_send_text(chat_id, text, reply_markup={"inline_keyboard": rows})
@@ -3581,7 +3712,6 @@ async def _bot2_send_gram_menu(chat_id: int, gdz_user: dict[str, Any]) -> None:
         "inline_keyboard": [
             [{"text": f"👑 Premium 10 дн. — {gram_str_from_nano(nano_from_gram(pr['gram_10d']))} GRAM (~{pr['rub_10d']:.2f} ₽)", "callback_data": "bot_buy:gram:prem10"}],
             [{"text": f"👑 Premium 30 дн. — {gram_str_from_nano(nano_from_gram(pr['gram_30d']))} GRAM (~{pr['rub_30d']:.2f} ₽)", "callback_data": "bot_buy:gram:prem30"}],
-            [{"text": f"🪙 Монеты за GRAM ({pr['coins_per_rub']:g} 🪙/₽)", "callback_data": "bot_shop:gram_coins"}],
             [{"text": "🎨 Фоны профиля за GRAM", "callback_data": "bot_shop:gram_bgs"}],
             [{"text": "⬅️ Назад в магазин", "callback_data": "bot_shop:menu"}],
         ]
@@ -3866,25 +3996,8 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
             elif data == "bot_shop:gram":
                 BOT2_STATES.pop(cb_tg_uid, None)
                 await _bot2_send_gram_menu(cid_num, gdz_u)
-            elif data == "bot_shop:stars_coins":
-                pr = await run_db(_bot2_get_shop_pricing)
-                if bool(pr.get("pay_stars_disabled_tg")):
-                    await tg_send_text(cid_num, "⛔ Оплата через Telegram Stars в Telegram отключена администратором.")
-                    return
-                kb = {"inline_keyboard": [
-                    [{"text": "🪙 50 монет", "callback_data": "bot_buy:stars:coins:50"}, {"text": "🪙 100 монет", "callback_data": "bot_buy:stars:coins:100"}],
-                    [{"text": "🪙 250 монет", "callback_data": "bot_buy:stars:coins:250"}, {"text": "🪙 500 монет", "callback_data": "bot_buy:stars:coins:500"}],
-                    [{"text": "✏️ Своё количество", "callback_data": "bot_shop:stars_coins_custom"}],
-                    [{"text": "⬅️ Назад", "callback_data": "bot_shop:menu"}],
-                ]}
-                await tg_send_text(cid_num, f"🪙 <b>Монеты за Stars</b> (1 ⭐ = {pr['coins_per_star']:g} 🪙):", reply_markup=kb)
-            elif data == "bot_shop:stars_coins_custom":
-                pr = await run_db(_bot2_get_shop_pricing)
-                if bool(pr.get("pay_stars_disabled_tg")):
-                    await tg_send_text(cid_num, "⛔ Оплата через Telegram Stars в Telegram отключена администратором.")
-                    return
-                BOT2_STATES[cb_tg_uid] = {"step": "WAIT_COINS_STARS"}
-                await tg_send_text(cid_num, "✏️ Введите количество монет (числом):")
+            elif data in ("bot_shop:stars_coins", "bot_shop:stars_coins_custom"):
+                await tg_send_text(cid_num, "⛔ Покупка монет отключена — монеты начисляются только с подписок и активности.")
             elif data == "bot_shop:stars_bgs":
                 pr = await run_db(_bot2_get_shop_pricing)
                 if bool(pr.get("bg_tab_disabled")) and str(gdz_u.get("rank_badge") or "").upper() != "ADMIN":
@@ -3904,30 +4017,8 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
                     rows_kb = [[{"text": f"🎨 {b['title_txt']} — {int(b['price_stars'])} ⭐", "callback_data": f"bot_buy:stars:bg:{int(b['bg_uid'])}"}] for b in bgs]
                     rows_kb.append([{"text": "⬅️ Назад", "callback_data": "bot_shop:menu"}])
                     await tg_send_text(cid_num, "🎨 <b>Фоны профиля за Stars</b>:", reply_markup={"inline_keyboard": rows_kb})
-            elif data == "bot_shop:gram_coins":
-                pr = await run_db(_bot2_get_shop_pricing)
-                if bool(pr.get("pay_gram_disabled_tg")):
-                    await tg_send_text(cid_num, "⛔ Оплата через GRAM в Telegram отключена администратором.")
-                    return
-                cpr = pr["coins_per_rub"]
-                rate = pr["gram_rub_rate"]
-                def _glbl(c):
-                    r = max(MIN_TEST_RUB, c / cpr)
-                    return f"🪙 {c} ({gram_str_from_nano(nano_from_gram(max(1e-9, r / rate)))} GRAM)"
-                kb = {"inline_keyboard": [
-                    [{"text": _glbl(50), "callback_data": "bot_buy:gram:coins:50"}, {"text": _glbl(100), "callback_data": "bot_buy:gram:coins:100"}],
-                    [{"text": _glbl(250), "callback_data": "bot_buy:gram:coins:250"}, {"text": _glbl(500), "callback_data": "bot_buy:gram:coins:500"}],
-                    [{"text": "✏️ Своё количество", "callback_data": "bot_shop:gram_coins_custom"}],
-                    [{"text": "⬅️ Назад", "callback_data": "bot_shop:gram"}],
-                ]}
-                await tg_send_text(cid_num, f"🪙 <b>Монеты за GRAM</b> ({cpr:g} 🪙 / ₽):", reply_markup=kb)
-            elif data == "bot_shop:gram_coins_custom":
-                pr = await run_db(_bot2_get_shop_pricing)
-                if bool(pr.get("pay_gram_disabled_tg")):
-                    await tg_send_text(cid_num, "⛔ Оплата через GRAM в Telegram отключена администратором.")
-                    return
-                BOT2_STATES[cb_tg_uid] = {"step": "WAIT_COINS_GRAM"}
-                await tg_send_text(cid_num, "✏️ Введите желаемое количество монет для оплаты в GRAM:")
+            elif data in ("bot_shop:gram_coins", "bot_shop:gram_coins_custom"):
+                await tg_send_text(cid_num, "⛔ Покупка монет отключена — монеты начисляются только с подписок и активности.")
             elif data == "bot_shop:gram_bgs":
                 pr = await run_db(_bot2_get_shop_pricing)
                 if bool(pr.get("bg_tab_disabled")) and str(gdz_u.get("rank_badge") or "").upper() != "ADMIN":
@@ -4405,31 +4496,8 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
 
     st = BOT2_STATES.get(tg_uid)
     if st and st.get("step") in ("WAIT_COINS_STARS", "WAIT_COINS_GRAM"):
-        try:
-            amt = int(text)
-            if amt < 1 or amt > 1_000_000:
-                raise ValueError
-        except Exception:
-            await tg_send_text(chat_id, "⚠️ Введите целое положительное число от 1 до 1 000 000:")
-            return
-        step = st["step"]
         BOT2_STATES.pop(tg_uid, None)
-        gdz_u = await run_db(lambda c: _bot2_get_linked_gdz_user(c, tg_uid))
-        if not gdz_u:
-            await _bot2_send_need_link(chat_id)
-            return
-        if step == "WAIT_COINS_GRAM":
-            ord_r, err = await run_db(lambda c: _bot2_create_gram_order(c, gdz_u, "COINS", coins_amount=amt))
-            if err or not ord_r:
-                await tg_send_text(chat_id, f"⚠️ {html_lib.escape(err or 'Ошибка')}")
-            else:
-                await _bot2_send_gram_invoice(chat_id, ord_r)
-        else:
-            ord_r, err = await run_db(lambda c: _bot2_create_stars_order(c, gdz_u, tg_uid, "COINS", coins_req=amt))
-            if err or not ord_r:
-                await tg_send_text(chat_id, f"⚠️ {html_lib.escape(err or 'Ошибка')}")
-            else:
-                await tg_send_stars_invoice(chat_id, ord_r)
+        await tg_send_text(chat_id, "⛔ Покупка монет отключена — монеты начисляются только с подписок и активности.")
         return
 
     reply = "Нажмите кнопку ниже, чтобы открыть GDZai Mini App или магазин (GRAM / @wallet / Stars), либо отправьте <code>/link логин пароль</code>."
@@ -4509,6 +4577,7 @@ DEFAULT_SUBSCRIPTION_CONFIG: dict[str, dict[str, Any]] = {
         "monthlyRubPrice": 0.0, "discount3mPercent": 0, "discount6mPercent": 0,
         "tokenLimit": 50000, "unlimitedTokens": False, "aiDisabledForTier": False,
         "dailyPhotoLimit": 10, "unlimitedPhotos": False, "tokensPerCoin": 500,
+        "dailyCoins": 0,
         "allowDetailedMode": True, "allowBriefMode": True,
         "conspectEnabled": False, "conspectMaxMinutes": 15,
         "conspectAllowBrief": True, "conspectAllowDetailed": False,
@@ -4518,6 +4587,7 @@ DEFAULT_SUBSCRIPTION_CONFIG: dict[str, dict[str, Any]] = {
         "monthlyRubPrice": 129.0, "discount3mPercent": 10, "discount6mPercent": 20,
         "tokenLimit": 350000, "unlimitedTokens": False, "aiDisabledForTier": False,
         "dailyPhotoLimit": 50, "unlimitedPhotos": False, "tokensPerCoin": 1000,
+        "dailyCoins": 1,
         "allowDetailedMode": True, "allowBriefMode": True,
         "conspectEnabled": True, "conspectMaxMinutes": 45,
         "conspectAllowBrief": True, "conspectAllowDetailed": True,
@@ -4527,6 +4597,7 @@ DEFAULT_SUBSCRIPTION_CONFIG: dict[str, dict[str, Any]] = {
         "monthlyRubPrice": 249.0, "discount3mPercent": 15, "discount6mPercent": 25,
         "tokenLimit": 1500000, "unlimitedTokens": False, "aiDisabledForTier": False,
         "dailyPhotoLimit": 0, "unlimitedPhotos": True, "tokensPerCoin": 2000,
+        "dailyCoins": 3,
         "allowDetailedMode": True, "allowBriefMode": True,
         "conspectEnabled": True, "conspectMaxMinutes": 60,
         "conspectAllowBrief": True, "conspectAllowDetailed": True,
@@ -4837,8 +4908,8 @@ def serialize_settings(row: dict[str, Any]) -> dict[str, Any]:
         "stars30dPrice": s30_raw,
         "effective10dRub": round(effective_prem_rub(row, 10), 4),
         "effective30dRub": round(effective_prem_rub(row, 30), 4),
-        "effective10dGram": round(effective_prem_gram(row, 10), 6),
-        "effective30dGram": round(effective_prem_gram(row, 30), 6),
+        "effective10dGram": round(effective_prem_gram(row, 10) + 1e-12, 2),
+        "effective30dGram": round(effective_prem_gram(row, 30) + 1e-12, 2),
         "effective10dStars": effective_stars_price(s10_raw, disc),
         "effective30dStars": effective_stars_price(s30_raw, disc),
         "coinsPerStar": float(row.get("coins_per_star") or DEFAULT_COINS_PER_STAR),
@@ -5482,8 +5553,8 @@ def build_ai_system_prompt(
         "- Нижняя панель навигации (плавающий слайдер вкладок): «ИИ», «Подписки», «Админка» (видна админам и модераторам с правами), «Настройки».\n"
         "- Вкладка «ИИ» (ИИ-Репетитор): выбор модели ИИ (с разграничением по тарифам FREE / Plus / Ultra), переключение режима ответа («Развёрнутый» / «Краткий»), прикрепление до 5 фото задачи (в пределах дневного лимита фото), ГОЛОСОВОЙ ВВОД через кнопку микрофона рядом с полем ввода (всплывающая капля в стиле жидкого стекла, распознавание речи на русском языке + серверный fallback для WebView, просмотр текста на пол-экрана с возможностью сразу отправить любой выбранной модели или сначала отредактировать), РЕЖИМ КОНСПЕКТА на экране нового чата между окном «Готов решить любую задачу!» и рекламой (непрерывная запись урока до лимита времени [до 60 мин.], свёртывание в фон с кнопкой возврата слева, без ручного редактирования речи; по завершении — выбор стиля «Краткий»/«Развёрнутый», шкала подробности 1–10; исходная запись слов автоматически удаляется из БД через 12 часов, а в истории чатов остаётся только готовый конспект, мягко подсвеченный жёлтым оттенком), счётчик оставшихся токенов на месяц + быстрый обмен монет на токены, «История диалогов», кнопка «Повторить ответ» (стрелка ▾), копирование ответа, авто-рендер формул (KaTeX), графиков/чертежей, гео-атласа (`geo_map`) и разборов русского языка (`rus_syntax`, `rus_morpheme`, `rus_parse`).\n"
         "- Верхнее кликабельное предупреждение при ограничениях: если пользователь на бесплатном тарифе FREE или Plus пытается выбрать закрытый режим ответа, закрытую модель ИИ, режим конспекта или исчерпал лимит токенов/фото — сверху появляется кликабельное уведомление; нажатие на него сразу открывает вкладку «Подписки» и мягко подсвечивает нужный пункт отличий.\n"
-        "- Вкладка «Подписки»: карточка текущего тарифа (`FREE`, `Plus` или `Ultra`), срока действия и остатков токенов/фото; кнопка подарка (рядом с заголовком «Выберите подписку») для ПОДАРКА подписки Plus/Ultra другу на 1/3/6 мес. (за монеты, Telegram Stars или GRAM) и покупки дополнительных токенов ИИ другому пользователю за монеты; выбор тарифа **Plus** или **Ultra** на срок **1, 3 или 6 месяцев** (все цены, скидки за 3/6 мес., лимиты токенов/фото, курсы обмена монет, настройки режима конспекта и доступные модели/режимы берутся в реальном времени из настроек админа); сравнение «Отличия Plus/Ultra от Обычного»; оплата подписки через **GRAM** (`TON / Gram Wallet / @wallet`), **Telegram Stars** или **монеты**; блок «Обмен монет на доп. токены ИИ»; блок «Магазин монет» (пополнение баланса монет через GRAM или Telegram Stars).\n"
-        "- Вкладка «Настройки»: Профиль (аватар и цветовой акцент, редактирование имени, класса обучения [1–11] и био, градиентный ник для подписчиков, закрепление/открепление Telegram-аккаунта и код безопасности, смена пароля, выход); «Серия активности ⚡» (180 сек/день, этапы молнии и награды); «Фоны» и «Кадрирование фона» по 4 зонам (если вкладка фонов не скрыта админом); «Оформление и ИИ» (Тёмная/Светлая тема, Расширенное ИИ, Жидкое стекло, Плавающие тумблеры и слайдеры, Сезонные эффекты — снег, хеллоуин, лето, весна, осень); «Магазин» (ежедневный бонус +3 монеты для подписчиков при активности 3+ мин/сутки, окно подписок, пополнение монет, магазин фонов, реферальная программа с 7-значным кодом: +4 дня подписки, +1..3 монеты/день с серии друга и 20% кешбэк); «Уведомления 🔔» (ответы поддержки и письма администрации); «Техподдержка 🎧» (создание и отслеживание обращений и обжалований; жалобы подписчиков помечаются красной меткой `!` и идут первыми).\n"
+        "- Вкладка «Подписки»: карточка текущего тарифа (`FREE`, `Plus` или `Ultra`), срока действия и остатков токенов/фото (любое название тарифа кликабельно и открывает его полное описание); кнопка подарка (рядом с заголовком «Выберите подписку») для ПОДАРКА подписки Plus/Ultra другу на 1/3/6 мес. (за монеты, Telegram Stars или GRAM) и покупки дополнительных токенов ИИ другому пользователю за монеты; выбор тарифа **Plus** или **Ultra** на срок **1, 3 или 6 месяцев** (все цены, скидки за 3/6 мес., лимиты токенов/фото, ежедневный бонус монет [+1 Plus / +3 Ultra по умолчанию], курсы обмена монет, настройки режима конспекта и доступные модели/режимы берутся в реальном времени из настроек админа); сравнение «Отличия Plus/Ultra от Обычного»; оплата подписки через **GRAM** (`TON / Gram Wallet / @wallet`, цены округлены до `0.00`), **Telegram Stars** или **монеты**; блок «Обмен монет на доп. токены ИИ». Прямая покупка монет отключена — монеты приходят только с подписок, ежедневных бонусов, серии активности и рефералов.\n"
+        "- Вкладка «Настройки»: Профиль (аватар и цветовой акцент, редактирование имени, класса обучения [1–11] и био, градиентный ник для подписчиков, закрепление/открепление Telegram-аккаунта и код безопасности, смена пароля, выход); «Серия активности ⚡» (180 сек/день, этапы молнии и награды); «Фоны» и «Кадрирование фона» по 4 зонам (если вкладка фонов не скрыта админом); «Оформление и ИИ» (Тёмная/Светлая тема, Расширенное ИИ, Жидкое стекло, Плавающие тумблеры и слайдеры, Сезонные эффекты — снег, хеллоуин, лето, весна, осень); «Магазин» (ежедневный бонус монет по тарифу — например +1 на Plus / +3 на Ultra при активности 3+ мин/сутки, окно подписок, магазин фонов, реферальная программа с 7-значным кодом: +4 дня подписки, +1..3 монеты/день с серии друга и 20% кешбэк); «Уведомления 🔔» (ответы поддержки и письма администрации); «Техподдержка 🎧» (создание и отслеживание обращений и обжалований; жалобы подписчиков помечаются красной меткой `!` и идут первыми).\n"
         "- Вкладка «Админка» (для админов и модераторов): Пользователи (аудит, выдача/снятие Plus и Ultra, монеты, серия, сброс токенов ИИ, кастомные права, предупреждения, бан), lip-аккаунты, Код безопасности, Магазин фонов, Техподдержка, Спец.действия (управление моделями ИИ и их minTier/видимостью, настройка тарифов FREE/PLUS/ULTRA: цены ₽, скидки 3/6 мес., лимиты токенов/фото, курс токенов за монету, допуск режимов и параметры режима конспекта — доступ, лимит минут, шкала 1–10; Kill-Switch жидкого стекла и плавающих тумблеров для Mini App и APK; отключение способов оплаты Coins/GRAM/Stars и Telegram-входа; курсы Telegram Stars / GRAM и TON-кошелёк; тех.режим; сезонные эффекты; скрытие вкладки «Фоны»).\n"
         "- Команды Telegram-бота: `/start` (открыть Mini App и меню), `/shop` (магазин подписок/монет/фонов), `/gram` (оплата GRAM / `@wallet`), `/notify` (настройки уведомлений о жалобах в ТГ), `/link логин пароль` и `/unlink` (привязка/отвязка аккаунта к Telegram для входа без пароля), `/pay КОД` (оплата счёта Stars).\n"
         "- Типовые подсказки по проблемам: если не работает голосовой ввод в Telegram Mini App — проверить разрешение на микрофон для Telegram на устройстве; если распознавание в реальном времени недоступно, продиктовать запись и нажать «Готово» (распознается автоматически). При нехватке токенов — обменять монеты во вкладке «Подписки» (или нажать на счётчик токенов сверху чата).\n\n"
@@ -7352,16 +7423,18 @@ async def api_conspect_generate(request: web.Request) -> web.Response:
 
         ms_now = now_ms()
         exp_ms = ms_now + CONSPECT_TTL_MS
-        rec_uid = "cr_" + secrets.token_hex(10)
         with conn.cursor() as cur:
             cur.execute(
                 """
-                INSERT INTO banka_conspect_transcripts (rec_uid, owner_uid, chat_uid, transcript_txt, duration_sec, created_ms, expires_ms)
-                VALUES (%s,%s,%s,%s,%s,%s,%s)
+                INSERT INTO banka_conspect_transcripts (chat_uid, owner_uid, raw_text, duration_sec, created_ms, expires_ms)
+                VALUES (%s,%s,%s,%s,%s,%s)
+                RETURNING transcript_uid
                 """,
-                (rec_uid, user["id"], chat_id, transcript, duration_sec, ms_now, exp_ms),
+                (chat_id, user["id"], transcript, duration_sec, ms_now, exp_ms),
             )
-        return {"models": models, "tier": tier, "tc": tc, "tempId": rec_uid, "expiresMs": exp_ms}, None
+            tr_row = cur.fetchone() or {}
+            tr_uid = int(tr_row.get("transcript_uid") or 0)
+        return {"models": models, "tier": tier, "tc": tc, "tempId": tr_uid, "expiresMs": exp_ms}, None
 
     ctx, err = await run_db(_check_and_stage)
     if err:
@@ -7530,12 +7603,13 @@ async def api_gift_find_user(request: web.Request) -> web.Response:
     if not user:
         return web.json_response({"error": "Unauthorized"}, status=401)
     q = (request.query.get("q") or "").strip().lstrip("@")
-    if len(q) < 2:
+    if len(q) < 1:
         return web.json_response({"users": []})
 
     def _find(conn):
         with conn.cursor() as cur:
             pat = f"%{q}%"
+            uid_q = int(q) if q.isdigit() else -1
             cur.execute(
                 """
                 SELECT rec_uid, entry_tag, title_first, title_last, vip_flag, subscription_tier, premium_until_ms, banned_flag, nick_col_1, nick_col_2, avatar_accent
@@ -7543,14 +7617,15 @@ async def api_gift_find_user(request: web.Request) -> web.Response:
                 WHERE rec_uid <> %s
                   AND NOT COALESCE(banned_flag, FALSE)
                   AND (
-                    LOWER(entry_tag) = LOWER(%s)
+                    (%s > 0 AND rec_uid = %s)
+                    OR LOWER(entry_tag) = LOWER(%s)
                     OR LOWER(entry_tag) LIKE LOWER(%s)
                     OR LOWER(TRIM(COALESCE(title_first,'') || ' ' || COALESCE(title_last,''))) LIKE LOWER(%s)
                   )
-                ORDER BY CASE WHEN LOWER(entry_tag)=LOWER(%s) THEN 0 WHEN LOWER(entry_tag) LIKE LOWER(%s) THEN 1 ELSE 2 END, rec_uid ASC
+                ORDER BY CASE WHEN LOWER(entry_tag)=LOWER(%s) OR (%s > 0 AND rec_uid = %s) THEN 0 WHEN LOWER(entry_tag) LIKE LOWER(%s) THEN 1 ELSE 2 END, rec_uid ASC
                 LIMIT 10
                 """,
-                (user["id"], q, pat, pat, q, f"{q}%"),
+                (user["id"], uid_q, uid_q, q, pat, pat, q, uid_q, uid_q, f"{q}%"),
             )
             out = []
             for r in cur.fetchall():
@@ -8520,10 +8595,12 @@ async def api_room_payment_request(request: web.Request) -> web.Response:
     rid = int(request.match_info["room_id"])
     body = await request.json()
     item_kind = (body.get("itemKind") or "PREMIUM_30").upper()
+    if item_kind == "COINS":
+        return web.json_response({"error": "Покупка монет отключена — монеты начисляются только с подписок и активности"}, status=400)
     plan_days = 10 if item_kind == "PREMIUM_10" else (30 if item_kind == "PREMIUM_30" else 0)
-    coins_amt = max(1, int(body.get("coinsAmount") or 50)) if item_kind == "COINS" else 0
-    coin_cost = coins_amt if item_kind == "COINS" else (COIN_PRICE_10D if item_kind == "PREMIUM_10" else COIN_PRICE_30D)
-    label = f"{coins_amt} монет" if item_kind == "COINS" else f"Premium на {plan_days} дн."
+    coins_amt = 0
+    coin_cost = COIN_PRICE_10D if item_kind == "PREMIUM_10" else COIN_PRICE_30D
+    label = f"Premium на {plan_days} дн."
 
     def _create(conn):
         with conn.cursor() as cur:
@@ -9107,20 +9184,28 @@ async def api_shop_claim_daily(request: web.Request) -> web.Response:
 
     def _claim(conn):
         with conn.cursor() as cur:
+            cur.execute("SELECT subscription_config_json FROM banka_system_config WHERE cfg_uid=1")
+            cfg_row = cur.fetchone() or {}
+            sub_cfg = parse_subscription_config(cfg_row.get("subscription_config_json"))
             cur.execute("SELECT vip_flag, subscription_tier, premium_until_ms, last_bonus_day, vault_tokens FROM banka_profiles_vault WHERE rec_uid=%s FOR UPDATE", (user["id"],))
             r = cur.fetchone()
             if not is_user_premium_active(r):
                 return None, "Доступно только с активной подпиской Plus или Ultra"
+            tier = effective_subscription_tier(r)
+            daily_amt = max(0, int((sub_cfg.get(tier) or {}).get("dailyCoins") or 0))
+            if daily_amt <= 0:
+                return None, f"Ежедневный бонус для тарифа {'Plus' if tier == 'PLUS' else tier} отключён"
             if (r.get("last_bonus_day") or "") == today:
                 return None, "Сегодня монеты уже получены"
-            cur.execute("UPDATE banka_profiles_vault SET vault_tokens=COALESCE(vault_tokens,0)+%s, last_bonus_day=%s WHERE rec_uid=%s RETURNING vault_tokens", (PREM_DAILY_COINS, today, user["id"]))
+            cur.execute("UPDATE banka_profiles_vault SET vault_tokens=COALESCE(vault_tokens,0)+%s, last_bonus_day=%s WHERE rec_uid=%s RETURNING vault_tokens", (daily_amt, today, user["id"]))
             nb = int(cur.fetchone()["vault_tokens"])
-            return nb, None
+            return (nb, daily_amt), None
 
-    bal, err = await run_db(_claim)
+    res, err = await run_db(_claim)
     if err:
         return web.json_response({"error": err}, status=400)
-    return web.json_response({"ok": True, "coins": bal, "added": PREM_DAILY_COINS})
+    bal, added_amt = res
+    return web.json_response({"ok": True, "coins": bal, "added": added_amt})
 
 
 async def api_shop_buy_premium_coins(request: web.Request) -> web.Response:
@@ -9218,14 +9303,7 @@ async def api_stars_create_order(request: web.Request) -> web.Response:
                 bg_title = bg["title_txt"]
                 plan_days, coins_amt = 0, 0
             elif order_kind == "COINS":
-                req_stars = int(body.get("starsAmount") or 0)
-                if req_stars > 0:
-                    stars = max(1, req_stars)
-                    coins_amt = max(1, round(stars * cps))
-                else:
-                    stars = max(1, math.ceil(coins_req / cps))
-                    coins_amt = round(stars * cps)
-                plan_days = 0
+                return None, "Покупка монет отключена — монеты начисляются только с подписок и активности"
             elif order_kind in ("PLUS_1M", "PLUS_3M", "PLUS_6M", "ULTRA_1M", "ULTRA_3M", "ULTRA_6M") or req_tier in ("PLUS", "ULTRA"):
                 resolved_tier = resolve_plan_tier(order_kind, req_tier)
                 months = req_months if req_months in (1, 3, 6) else (3 if order_kind.endswith("_3M") else (6 if order_kind.endswith("_6M") else 1))
@@ -9819,11 +9897,7 @@ async def api_crypto_create_order(request: web.Request) -> web.Response:
                 beneficiary_uid = int(pr["requester_uid"])
                 pr_kind = (pr.get("item_kind") or "PREMIUM").upper()
                 if pr_kind == "COINS":
-                    clean_kind = "COINS"
-                    safe_coins = max(1, int(pr.get("coins_amount") or 1))
-                    plan_days = 0
-                    exp_rub = max(MIN_TEST_RUB, safe_coins / cpr)
-                    eff_gram = max(1e-9, exp_rub / rate)
+                    return None, "Покупка монет отключена — монеты начисляются только с подписок и активности"
                 else:
                     clean_kind = "PREMIUM"
                     plan_days = 10 if int(pr.get("plan_days") or 30) == 10 else 30
@@ -9845,12 +9919,7 @@ async def api_crypto_create_order(request: web.Request) -> web.Response:
                 eff_gram = max(1e-9, exp_rub / rate)
                 disc = bg_disc
             elif clean_kind == "COINS":
-                safe_coins = max(1, coins_req or 50)
-                plan_days = 0
-                resolved_tier = "ULTRA"
-                exp_rub = max(MIN_TEST_RUB, safe_coins / cpr)
-                eff_gram = max(1e-9, exp_rub / rate)
-                disc = 0
+                return None, "Покупка монет отключена — монеты начисляются только с подписок и активности"
             else:
                 clean_kind = "PREMIUM"
                 if target_user_id > 0:
@@ -12318,6 +12387,58 @@ body.light-theme .ai-chat-conspect-card{border-color:rgba(217,119,6,.36) !import
   background:linear-gradient(155deg,rgba(254,249,195,.85),#FFFFFF) !important}
 .gift-tab-row{display:grid;grid-template-columns:1fr 1fr;gap:6px;padding:4px;border-radius:14px;background:rgba(3,5,10,.65);border:1px solid var(--border)}
 body.light-theme .gift-tab-row{background:#F1F5F9}
+
+/* Clickable Inline Tier Names (zero button styling) */
+.tier-name-tap{cursor:pointer;display:inline;border:none;background:transparent;padding:0;margin:0;font:inherit;color:inherit;text-decoration:none;-webkit-tap-highlight-color:transparent}
+.tier-name-tap:active{opacity:.72}
+
+/* Liquid Glass Conspectus Droplet + Sideways Slider + Speech Cards */
+.conspect-droplet-stage{position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:6px 0 4px}
+.conspect-droplet-orb{position:relative;width:136px;height:136px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;
+  background:radial-gradient(circle at 30% 24%,rgba(125,211,252,.42),rgba(13,38,77,.86) 58%,rgba(59,24,119,.84));
+  backdrop-filter:blur(26px) saturate(210%);-webkit-backdrop-filter:blur(26px) saturate(210%);
+  border:1.5px solid rgba(186,230,253,.48);
+  box-shadow:0 18px 44px rgba(14,116,144,.42),inset 0 3px 10px rgba(255,255,255,.38),inset 0 -10px 22px rgba(59,24,119,.48);
+  border-radius:46% 54% 52% 48% / 44% 46% 54% 56%;
+  animation:dropletEmerge .5s cubic-bezier(.22,1.28,.36,1) forwards, dropletMorph 4.6s ease-in-out infinite}
+.conspect-droplet-orb.listening::after{content:"";position:absolute;inset:-10px;border-radius:inherit;
+  border:2px solid rgba(56,189,248,.48);animation:dropletRipple 1.7s ease-out infinite;pointer-events:none}
+.conspect-droplet-orb.paused{background:linear-gradient(145deg,rgba(15,23,42,.72),rgba(30,41,59,.88));border-color:rgba(250,204,21,.45);
+  box-shadow:0 12px 30px rgba(0,0,0,.48),inset 0 2px 6px rgba(255,255,255,.22);animation:dropletIdle 3.2s ease-in-out infinite}
+body.light-theme .conspect-droplet-orb{background:radial-gradient(circle at 30% 24%,rgba(186,230,253,.9),rgba(37,99,235,.78) 65%,rgba(91,33,182,.76));
+  border-color:rgba(255,255,255,.78);color:#FFFFFF}
+.conspect-timer-glass{font-size:27px;font-weight:900;letter-spacing:.4px;font-variant-numeric:tabular-nums;color:#F8FAFC;text-shadow:0 2px 12px rgba(0,0,0,.45);line-height:1.1}
+.conspect-orb-sub{font-size:10.5px;font-weight:800;letter-spacing:.6px;text-transform:uppercase;color:#BAE6FD}
+.conspect-droplet-orb.paused .conspect-orb-sub{color:#FDE047}
+.conspect-flow-switch{position:relative;display:grid;grid-template-columns:1fr 1fr;padding:4px;border-radius:16px;
+  background:rgba(5,9,18,.78);border:1px solid rgba(56,189,248,.24);overflow:hidden}
+body.light-theme .conspect-flow-switch{background:#E2E8F0;border-color:rgba(37,99,235,.2)}
+.conspect-flow-thumb{position:absolute;top:4px;left:4px;bottom:4px;width:calc(50% - 4px);border-radius:12px;
+  background:linear-gradient(135deg,rgba(14,116,144,.88),rgba(59,24,119,.86));border:1px solid rgba(125,211,252,.42);
+  box-shadow:0 4px 16px rgba(14,165,233,.25);transition:transform .34s cubic-bezier(.22,1,.36,1);pointer-events:none}
+.conspect-flow-btn{position:relative;z-index:1;min-height:36px;border:none;background:transparent;color:var(--txt2);
+  font-size:12.5px;font-weight:800;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:6px;transition:color .2s}
+.conspect-flow-btn.active{color:#F8FAFC}
+body.light-theme .conspect-flow-btn{color:#334155}
+body.light-theme .conspect-flow-btn.active{color:#FFFFFF}
+.conspect-slider-viewport{overflow:hidden;border-radius:20px;border:1px solid rgba(56,189,248,.24);
+  background:linear-gradient(165deg,rgba(7,12,24,.78),rgba(3,5,10,.92));box-shadow:inset 0 1px 0 rgba(255,255,255,.08)}
+body.light-theme .conspect-slider-viewport{background:linear-gradient(165deg,#F8FAFC,#EFF6FF);border-color:rgba(37,99,235,.2)}
+.conspect-slider-track{display:flex;width:200%;transition:transform .38s cubic-bezier(.22,1,.36,1);will-change:transform}
+.conspect-slide-pane{width:50%;flex-shrink:0;padding:12px;box-sizing:border-box}
+.conspect-chips-wrap{display:flex;flex-wrap:wrap;gap:6px;align-items:flex-start;align-content:flex-start;
+  min-height:118px;max-height:24vh;overflow-y:auto;user-select:none}
+.conspect-phrase-chip{display:inline-flex;align-items:center;gap:5px;padding:6px 10px;border-radius:12px;
+  background:linear-gradient(145deg,rgba(15,28,56,.88),rgba(10,16,32,.92));border:1px solid rgba(56,189,248,.26);
+  color:#E2E8F0;font-size:13px;font-weight:600;line-height:1.35;box-shadow:0 3px 10px rgba(0,0,0,.25)}
+.conspect-phrase-idx{font-size:10px;font-weight:800;color:#38BDF8;opacity:.85}
+.conspect-interim-chip{display:inline-flex;align-items:center;gap:5px;padding:6px 10px;border-radius:12px;
+  background:rgba(59,24,119,.36);border:1px dashed rgba(167,139,250,.55);color:#DDD6FE;font-size:13px;font-weight:600;line-height:1.35}
+body.light-theme .conspect-phrase-chip{background:#FFFFFF;border-color:rgba(37,99,235,.22);color:#0F172A;box-shadow:0 2px 6px rgba(15,23,42,.06)}
+body.light-theme .conspect-interim-chip{background:rgba(124,58,237,.1);border-color:rgba(124,58,237,.45);color:#4C1D95}
+.conspect-progress-card{display:flex;flex-direction:column;gap:10px;min-height:118px;justify-content:center}
+.conspect-bar-track{width:100%;height:10px;border-radius:999px;background:rgba(148,163,184,.18);overflow:hidden;border:1px solid rgba(255,255,255,.08)}
+.conspect-bar-fill{height:100%;border-radius:999px;background:linear-gradient(90deg,#38BDF8,#818CF8,#A855F7);transition:width .5s ease}
 </style>
 </head>
 <body class="glass-on">
@@ -12381,7 +12502,7 @@ const S = {
   subCoinsStars: 25,
   _adDraft: null,
   gift: { q:'', results:[], loading:false, searched:false, recipient:null, tab:'sub', tier:'PLUS', months:1, coins:5 },
-  conspect: { active:false, stage:'idle', modalOpen:false, paused:false, generating:false, startedAtMs:0, pausedAccumMs:0, pauseStartedMs:0, elapsedSec:0, maxMinutes:60, finalText:'', interimText:'', conspectType:'DETAILED', scale:7, error:'', useMediaFallback:false, statusText:'' },
+  conspect: { active:false, stage:'idle', modalOpen:false, paused:false, generating:false, startedAtMs:0, pausedAccumMs:0, pauseStartedMs:0, elapsedSec:0, maxMinutes:60, finalText:'', interimText:'', conspectType:'DETAILED', scale:7, pane:0, error:'', useMediaFallback:false, statusText:'' },
 };
 
 const SUBJECTS = ['Все','Физика','Алгебра','Геометрия','Статистика','Русский язык','География','Химия','История','Информатика'];
@@ -14309,14 +14430,15 @@ function renderCatalogScreen(container){
   const remSec = Math.max(0, 180 - (u.todayActiveSec || 0));
   const activeFiltersCount = (S.matFilter.subject!=='Все'?1:0) + (S.matFilter.category!=='Все'?1:0) + (S.matFilter.schoolClass!=='Все'?1:0) + (S.matFilter.workType!=='Все'?1:0) + (S.matFilter.premiumOnly?1:0);
 
+  const dailyCoinsAmt = _getDailyCoinsForTier(u.subscriptionTier);
   let rightActionHtml = '';
   if (u.isPremium){
-    if (claimedToday){
-      rightActionHtml = `<span class="badge b-prem">${ic('star',12,'#FFD54F')}<span>PREMIUM</span></span>`;
+    if (claimedToday || dailyCoinsAmt <= 0){
+      rightActionHtml = `<span class="badge b-prem">${ic('star',12,'#FFD54F')}<span>${_tierTapHtml(u.subscriptionTier||'PLUS', false)}</span></span>`;
     } else if (remSec === 0){
-      rightActionHtml = `<button class="daily-bubble-btn" onclick="claimDailyCoins(this)">${ic('gift',13,'#110D00')}<span>+3</span>${ic('coin',13,'#110D00')}</button>`;
+      rightActionHtml = `<button class="daily-bubble-btn" onclick="claimDailyCoins(this)">${ic('gift',13,'#110D00')}<span>+${dailyCoinsAmt}</span>${ic('coin',13,'#110D00')}</button>`;
     } else {
-      rightActionHtml = `<button class="badge b-prem" style="cursor:pointer" onclick="claimDailyCoins(this)">${ic('star',12,'#FFD54F')}<span>+3</span>${ic('coin',12,'#FFD54F')}<span>• ${remSec}с</span></button>`;
+      rightActionHtml = `<button class="badge b-prem" style="cursor:pointer" onclick="claimDailyCoins(this)">${ic('star',12,'#FFD54F')}<span>+${dailyCoinsAmt}</span>${ic('coin',12,'#FFD54F')}<span>• ${remSec}с</span></button>`;
     }
   } else {
     rightActionHtml = `<button class="btn btn-gold btn-sm" onclick="openPremiumStoreModal()">${ic('star',13,'#110D00')}<span>Premium</span></button>`;
@@ -14401,8 +14523,8 @@ async function setCatFilter(k, v){
   render();
 }
 
-function fmtGramNum(g){ const n=Number(g||0); if(!isFinite(n)||n<=0) return '0'; return Number(n.toFixed(4)).toString(); }
-function fmtGramExact(g){ const n=Number(g||0); if(!isFinite(n)||n<=0) return '0'; return Number(n.toFixed(9)).toString(); }
+function fmtGramNum(g){ const n=Number(g||0); if(!isFinite(n)||n<=0) return '0.00'; return Math.max(0.01, Number((n+1e-12).toFixed(2))).toFixed(2); }
+function fmtGramExact(g){ return fmtGramNum(g); }
 function floorRub(v){ const n=Number(v||0); if(!isFinite(n)||n<=0) return 0; if(n>=1) return Math.floor(n+1e-9); return Math.max(0.01, Number(n.toFixed(2))); }
 function fmtRubNum(v){ const n=floorRub(v); if(!isFinite(n)||n<=0) return '0'; return n>=1 ? String(Math.floor(n+1e-9)) : Number(n.toFixed(2)).toString(); }
 function fmtSubDateMsk(ms){
@@ -14514,31 +14636,6 @@ function _updateSubExchangeDom(tpc){
     btn.innerHTML = `${ic('swap',15,'#04101B')}<span>Обменять ${val} мон. → +${addTok.toLocaleString('ru-RU')} токенов</span>`;
   }
 }
-function _updateSubGramCoinsDom(cpr, rateGram){
-  const val = Math.max(1, Number(document.getElementById('subGramRubInp')?.value || S.subCoinsRub || 50));
-  S.subCoinsRub = val;
-  document.querySelectorAll('[data-gram-chip]').forEach(el=>{
-    el.classList.toggle('act-gold', Number(el.getAttribute('data-gram-chip')) === val);
-  });
-  const coinsAmt = Math.max(1, Math.round(val * cpr));
-  const gramAmt = Math.max(1e-9, (coinsAmt / cpr) / rateGram);
-  const btn = document.getElementById('subGramCoinsBtn');
-  if (btn && !btn.disabled){
-    btn.innerHTML = `<span>Купить +${coinsAmt} мон. за ${fmtGramExact(gramAmt)} GRAM</span>`;
-  }
-}
-function _updateSubStarsCoinsDom(cps){
-  const val = Math.max(1, Math.round(Number(document.getElementById('subStarsCoinsInp')?.value || S.subCoinsStars || 25)));
-  S.subCoinsStars = val;
-  document.querySelectorAll('[data-stars-chip]').forEach(el=>{
-    el.classList.toggle('act-stars', Number(el.getAttribute('data-stars-chip')) === val);
-  });
-  const coinsAmt = Math.max(1, Math.round(val * cps));
-  const btn = document.getElementById('subStarsCoinsBtn');
-  if (btn && !btn.disabled){
-    btn.innerHTML = `<span>Купить +${coinsAmt} мон. за ★ ${val}</span>`;
-  }
-}
 async function submitSubExchangeTokens(){
   const coins = Math.max(1, Math.round(Number(document.getElementById('subExCoinsInp')?.value || S.subExCoins || 1)));
   const btn = document.getElementById('subExBtn');
@@ -14553,20 +14650,6 @@ async function submitSubExchangeTokens(){
     toast(e.message, 'err');
   }
 }
-function buyCoinsViaGramSub(){
-  const st = S.settings || {};
-  const cpr = Math.max(0.01, Number(st.coinsPerRub || 1.5));
-  const rub = Math.max(1, Number(document.getElementById('subGramRubInp')?.value || S.subCoinsRub || 50));
-  const coinsAmt = Math.max(1, Math.round(rub * cpr));
-  openGramPaymentModal('COINS', 0, coinsAmt, 0, 0);
-}
-function buyCoinsViaStarsSub(){
-  const st = S.settings || {};
-  const cps = Math.max(0.01, Number(st.coinsPerStar || 5));
-  const starsAmt = Math.max(1, Math.round(Number(document.getElementById('subStarsCoinsInp')?.value || S.subCoinsStars || 25)));
-  const coinsAmt = Math.max(1, Math.round(starsAmt * cps));
-  buyViaStars('COINS', coinsAmt, 0, starsAmt);
-}
 function renderSubscriptionsScreen(container){
   const u = S.user || {}, st = S.settings || {};
   const subCfg = st.subscriptionConfig || {};
@@ -14574,7 +14657,6 @@ function renderSubscriptionsScreen(container){
   const plusCfg = subCfg.PLUS || {};
   const ultraCfg = subCfg.ULTRA || {};
   const curTier = String(u.subscriptionTier || 'NONE').toUpperCase();
-  const curTierRu = fmtTierName(curTier, true);
   const selTier = (S.subSelTier === 'PLUS' || S.subSelTier === 'ULTRA') ? S.subSelTier : (curTier === 'ULTRA' ? 'ULTRA' : 'PLUS');
   S.subSelTier = selTier;
   const months = (S.subSelMonths === 3 || S.subSelMonths === 6) ? S.subSelMonths : 1;
@@ -14582,7 +14664,6 @@ function renderSubscriptionsScreen(container){
 
   const rateGram = Math.max(0.0001, Number(st.gramRubRate || 350));
   const cpr = Math.max(0.01, Number(st.coinsPerRub || 1.5));
-  const cps = Math.max(0.01, Number(st.coinsPerStar || 5));
   const starsOff = Boolean(st.payStarsDisabledTg);
   const gramOff = Boolean(st.payGramDisabledTg);
   const coinsOff = Boolean(st.payCoinsDisabledTg);
@@ -14603,7 +14684,7 @@ function renderSubscriptionsScreen(container){
     const rub = baseRub > 0 ? floorRub(Math.max(0.01, baseRub * (100 - dPct) / 100)) : 0;
     const perMonthRub = (rub > 0 && mCount > 0) ? floorRub(rub / mCount) : 0;
     const stars = rub > 0 ? Math.max(1, Math.ceil(rub / 1.3)) : 0;
-    const gram = rub > 0 ? Math.max(0.0001, rub / rateGram) : 0;
+    const gram = rub > 0 ? Math.max(0.01, Number(((rub / rateGram) + 1e-12).toFixed(2))) : 0;
     const coins = rub > 0 ? Math.max(1, Math.round(rub * cpr)) : 0;
     return { tc, dPct, rub, perMonthRub, stars, gram, coins, days: mCount * 30, itemKind: `${tierKey}_${mCount}M` };
   };
@@ -14632,6 +14713,9 @@ function renderSubscriptionsScreen(container){
   const selTokLbl = selCfg.unlimitedTokens ? 'Безлимит' : Number(selCfg.tokenLimit||0).toLocaleString('ru-RU');
   const nonePhoLbl = noneCfg.unlimitedPhotos ? 'Безлимит' : String(Number(noneCfg.dailyPhotoLimit||0));
   const selPhoLbl = selCfg.unlimitedPhotos ? 'Безлимит' : String(Number(selCfg.dailyPhotoLimit||0));
+  const noneDaily = Math.max(0, Number(noneCfg.dailyCoins ?? 0));
+  const selDaily = Math.max(0, Number(selCfg.dailyCoins ?? (isPlusSel ? 1 : 3)));
+  const dailyDiffLbl = (noneDaily <= 0 && selDaily <= 0) ? 'Откл.' : `${noneDaily > 0 ? '+'+noneDaily : '0'} → +${selDaily} мон./день`;
   const noneTpc = Number(noneCfg.tokensPerCoin||0);
   const selTpc = Number(selCfg.tokensPerCoin||0);
   const exDiffLbl = (noneTpc<=0 && selTpc<=0) ? 'Откл.' : `${noneTpc>0?noneTpc.toLocaleString('ru-RU'):'Откл.'} → ${selTpc>0?selTpc.toLocaleString('ru-RU')+' ток./мон.':'Откл.'}`;
@@ -14663,11 +14747,6 @@ function renderSubscriptionsScreen(container){
 
   const curTpc = Math.max(0, Number(q.tokensPerCoin ?? 0));
   const exVal = Math.max(1, Math.round(Number(S.subExCoins || 5)));
-  const rubShopVal = Math.max(1, Number(S.subCoinsRub || 50));
-  const gramShopCoins = Math.max(1, Math.round(rubShopVal * cpr));
-  const gramShopAmount = Math.max(1e-9, (gramShopCoins / cpr) / rateGram);
-  const starsShopVal = Math.max(1, Math.round(Number(S.subCoinsStars || 25)));
-  const starsShopCoins = Math.max(1, Math.round(starsShopVal * cps));
 
   const statusBorder = curTier==='ULTRA' ? 'rgba(250,204,21,.6)' : (curTier==='PLUS' ? 'rgba(34,211,238,.55)' : 'var(--border)');
   const statusBg = curTier==='ULTRA'
@@ -14682,7 +14761,7 @@ function renderSubscriptionsScreen(container){
             ${ic('subBadge',21,curTier==='ULTRA'?'#FACC15':(curTier==='PLUS'?'#22D3EE':'#94A3B8'))}
           </div>
           <div style="min-width:0">
-            <div class="h2" style="font-size:18px;font-weight:800">Тариф: ${esc(curTierRu)}</div>
+            <div class="h2" style="font-size:18px;font-weight:800">Тариф: ${_tierTapHtml(curTier, true)}</div>
             <div class="muted" style="font-size:12px;color:${u.isPremium?(curTier==='ULTRA'?'#FDE047':'#67E8F9'):'var(--txt2)'}">${esc(expText)}</div>
           </div>
         </div>
@@ -14712,7 +14791,7 @@ function renderSubscriptionsScreen(container){
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
         <div class="sub-tier-card ${selTier==='PLUS'?'sel-plus':''}" onclick="_setSubSelection('PLUS',0)">
           <div class="between">
-            <b style="font-size:17px;color:${selTier==='PLUS'?'#22D3EE':'var(--txt)'}">Plus</b>
+            <b style="font-size:17px;color:${selTier==='PLUS'?'#22D3EE':'var(--txt)'}">${_tierTapHtml('PLUS', true, 'Plus')}</b>
             ${curTier==='PLUS'?`<span class="badge" style="background:rgba(16,185,129,.22);color:#6EE7B7;border:1px solid rgba(16,185,129,.5)">Активна</span>`:''}
           </div>
           <div style="font-size:15px;font-weight:800">${plusMin.rub>0?`от ${fmtRubNum(plusMin.rub)} ₽/мес`:'Не настроена'}</div>
@@ -14720,7 +14799,7 @@ function renderSubscriptionsScreen(container){
         </div>
         <div class="sub-tier-card ${selTier==='ULTRA'?'sel-ultra':''}" onclick="_setSubSelection('ULTRA',0)">
           <div class="between">
-            <b style="font-size:17px;color:${selTier==='ULTRA'?'#FACC15':'var(--txt)'}">Ultra</b>
+            <b style="font-size:17px;color:${selTier==='ULTRA'?'#FACC15':'var(--txt)'}">${_tierTapHtml('ULTRA', true, 'Ultra')}</b>
             ${curTier==='ULTRA'?`<span class="badge" style="background:rgba(16,185,129,.22);color:#6EE7B7;border:1px solid rgba(16,185,129,.5)">Активна</span>`:''}
           </div>
           <div style="font-size:15px;font-weight:800">${ultraMin.rub>0?`от ${fmtRubNum(ultraMin.rub)} ₽/мес`:'Не настроена'}</div>
@@ -14730,7 +14809,7 @@ function renderSubscriptionsScreen(container){
     </div>
 
     <div class="col" style="gap:10px">
-      <div class="muted" style="font-size:13.5px;font-weight:700">Срок действия • GDZai ${esc(selTitleShort)}</div>
+      <div class="muted" style="font-size:13.5px;font-weight:700">Срок действия • GDZai ${_tierTapHtml(selTier, true, selTitleShort)}</div>
       <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px">
         ${[1,3,6].map(m=>{
           const p = calcPlan(selTier, m);
@@ -14748,7 +14827,7 @@ function renderSubscriptionsScreen(container){
     </div>
 
     <div class="gcard col" style="gap:8px;border-color:${accentBorder};background:${isPlusSel?'linear-gradient(160deg,rgba(14,58,84,.28),rgba(13,20,34,.86))':'linear-gradient(160deg,rgba(66,50,14,.28),rgba(16,20,32,.86))'}">
-      <div class="h2" style="font-size:16px;color:${accentHex};margin-bottom:2px">Отличия ${esc(selTitleShort)} от Обычного</div>
+      <div class="h2" style="font-size:16px;color:${accentHex};margin-bottom:2px">Отличия ${_tierTapHtml(selTier, true, selTitleShort)} от ${_tierTapHtml('NONE', true, 'Обычного')}</div>
       <div class="sub-diff-row ${hlCls('tokens')}" data-sub-feat="tokens">
         <span class="muted" style="font-size:13px">Лимит токенов/мес</span>
         <b style="color:${accentHex};font-size:13.5px;text-align:right">${esc(noneTokLbl)} → ${esc(selTokLbl)}</b>
@@ -14756,6 +14835,10 @@ function renderSubscriptionsScreen(container){
       <div class="sub-diff-row ${hlCls('photos')}" data-sub-feat="photos">
         <span class="muted" style="font-size:13px">Фото в день</span>
         <b style="color:${accentHex};font-size:13.5px;text-align:right">${esc(nonePhoLbl)} → ${esc(selPhoLbl)}</b>
+      </div>
+      <div class="sub-diff-row ${hlCls('daily')}" data-sub-feat="daily">
+        <span class="muted" style="font-size:13px">Ежедневный бонус</span>
+        <b style="color:${accentHex};font-size:13.5px;text-align:right">${esc(dailyDiffLbl)}</b>
       </div>
       <div class="sub-diff-row ${hlCls('exchange')}" data-sub-feat="exchange">
         <span class="muted" style="font-size:13px">Курс обмена монет</span>
@@ -14778,7 +14861,7 @@ function renderSubscriptionsScreen(container){
             const pillBorder = isTierExcl ? accentBorder : 'rgba(255,255,255,.12)';
             return `<div class="sub-model-pill" style="border-color:${pillBorder}">
               <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(m.customName||m.id)}</span>
-              ${isTierExcl?`<span class="badge" style="font-size:9.5px;background:${isPlusSel?'rgba(34,211,238,.18)':'rgba(250,204,21,.2)'};color:${accentHex}">${esc(mt)}</span>`:''}
+              ${isTierExcl?`<span class="badge" style="font-size:9.5px;background:${isPlusSel?'rgba(34,211,238,.18)':'rgba(250,204,21,.2)'};color:${accentHex}">${_tierTapHtml(mt, false, mt)}</span>`:''}
             </div>`;
           }).join('')}
         </div>` : `<div class="muted" style="font-size:12px">Модели не настроены</div>`}
@@ -14786,7 +14869,7 @@ function renderSubscriptionsScreen(container){
     </div>
 
     <div class="gcard col" style="gap:10px">
-      <div class="h2" style="font-size:16.5px">Оформление ${esc(selTitleShort)} • ${months} мес.</div>
+      <div class="h2" style="font-size:16.5px">Оформление ${_tierTapHtml(selTier, true, selTitleShort)} • ${months} мес.</div>
       ${activeOffer.rub > 0 ? `
         <div style="font-size:13px;font-weight:700;color:#22D3EE">${fmtRubNum(activeOffer.rub)} ₽ • ${fmtGramNum(activeOffer.gram)} GRAM • ★ ${activeOffer.stars}</div>
         <button class="btn ${gramOff?'is-unavail':'btn-cyan'}" style="width:100%" ${gramOff?'disabled':`onclick="openGramPaymentModal('PREMIUM',${activeOffer.days},0,0,0,'${selTier}',${months})"`}>
@@ -14828,42 +14911,6 @@ function renderSubscriptionsScreen(container){
       ` : ''}
     </div>
 
-    <div class="gcard col" style="gap:12px;border-color:rgba(255,193,7,.45)">
-      <div class="row" style="gap:10px;align-items:flex-start">
-        <div style="padding-top:2px">${ic('coin',19,'#FACC15')}</div>
-        <div style="min-width:0">
-          <div class="h2" style="font-size:16.5px">Магазин монет</div>
-          <div class="muted" style="font-size:12px">Пополняйте баланс монет через GRAM или Telegram Stars</div>
-        </div>
-      </div>
-
-      <div class="col" style="gap:8px">
-        <div class="sub-field-box">
-          <span class="sub-field-lbl">Пополнение через GRAM (сумма в ₽)</span>
-          <input id="subGramRubInp" type="number" min="1" class="sub-field-inp" value="${rubShopVal}" oninput="_updateSubGramCoinsDom(${cpr},${rateGram})"/>
-        </div>
-        <div class="sub-chip-row">
-          ${[10,50,100,250].map(r=>`<button type="button" data-gram-chip="${r}" class="sub-qchip ${rubShopVal===r?'act-gold':''}" onclick="document.getElementById('subGramRubInp').value='${r}';_updateSubGramCoinsDom(${cpr},${rateGram})">${r} ₽</button>`).join('')}
-        </div>
-        <button class="btn ${gramOff?'is-unavail':'btn-cyan'}" id="subGramCoinsBtn" style="width:100%" ${gramOff?'disabled':'onclick="buyCoinsViaGramSub()"'}>
-          ${gramOff?'Оплата GRAM временно недоступна':`Купить +${gramShopCoins} мон. за ${fmtGramExact(gramShopAmount)} GRAM`}
-        </button>
-      </div>
-
-      <div class="col" style="gap:8px;padding-top:4px;border-top:1px solid rgba(255,255,255,.08)">
-        <div class="sub-field-box">
-          <span class="sub-field-lbl">Пополнение через Telegram Stars (★)</span>
-          <input id="subStarsCoinsInp" type="number" min="1" class="sub-field-inp" value="${starsShopVal}" oninput="_updateSubStarsCoinsDom(${cps})"/>
-        </div>
-        <div class="sub-chip-row">
-          ${[10,25,50,100].map(s=>`<button type="button" data-stars-chip="${s}" class="sub-qchip ${starsShopVal===s?'act-stars':''}" onclick="document.getElementById('subStarsCoinsInp').value='${s}';_updateSubStarsCoinsDom(${cps})">★ ${s}</button>`).join('')}
-        </div>
-        <button class="btn ${starsOff?'is-unavail':'btn-stars-soft'}" id="subStarsCoinsBtn" style="width:100%" ${starsOff?'disabled':'onclick="buyCoinsViaStarsSub()"'}>
-          ${starsOff?'Оплата Stars временно недоступна':`Купить +${starsShopCoins} мон. за ★ ${starsShopVal}`}
-        </button>
-      </div>
-    </div>
-
     ${renderAdSlotsHtml('subscriptions', ['sub_ad_bottom'])}
   </div>`;
 
@@ -14892,6 +14939,7 @@ function openShopPremiumWindow(selMonths){
   const starsOff = Boolean(st.payStarsDisabledTg);
   const gramOff = Boolean(st.payGramDisabledTg);
   const coinsOff = Boolean(st.payCoinsDisabledTg);
+  const curDaily = _getDailyCoinsForTier(u.subscriptionTier);
   const calcPlan = (tierKey) => {
     const tc = subCfg[tierKey] || {};
     const monthly = Math.max(0, Number(tc.monthlyRubPrice ?? (tierKey === 'PLUS' ? 129 : 249)));
@@ -14899,21 +14947,23 @@ function openShopPremiumWindow(selMonths){
     const baseRub = monthly * months;
     const rub = baseRub > 0 ? floorRub(Math.max(0.01, baseRub * (100 - dPct) / 100)) : 0;
     const stars = rub > 0 ? Math.max(1, Math.ceil(rub / 1.3)) : 0;
-    const gram = rub > 0 ? Math.max(0.0001, rub / rateGram) : 0;
+    const gram = rub > 0 ? Math.max(0.01, Number(((rub / rateGram) + 1e-12).toFixed(2))) : 0;
     const coins = rub > 0 ? Math.max(1, Math.round(rub * cpr)) : 0;
     const tokLbl = tc.unlimitedTokens ? 'Безлимит токенов' : `${Number(tc.tokenLimit ?? 0).toLocaleString('ru-RU')} ток./мес`;
     const phoLbl = tc.unlimitedPhotos ? 'Безлимит фото' : `${Number(tc.dailyPhotoLimit ?? 0)} фото/день`;
-    return { tc, dPct, rub, stars, gram, coins, tokLbl, phoLbl, itemKind: `${tierKey}_${months}M` };
+    const dC = Math.max(0, Number(tc.dailyCoins ?? (tierKey === 'PLUS' ? 1 : 3)));
+    return { tc, dPct, rub, stars, gram, coins, tokLbl, phoLbl, dailyCoins: dC, itemKind: `${tierKey}_${months}M` };
   };
-  const renderCard = (tierKey, title, accent, descLine) => {
+  const renderCard = (tierKey, titleHtml, accent, descLine) => {
     const p = calcPlan(tierKey);
     const configured = p.rub > 0;
+    const dailyStr = p.dailyCoins > 0 ? `+${p.dailyCoins} мон./день • ` : '';
     return `<div class="gcard col" style="gap:9px;border-color:${accent}">
       <div class="between">
-        <div class="row" style="gap:6px">${ic('star',15,tierKey==='ULTRA'?'#FACC15':'#38BDF8')}<b>${title}</b>${p.dPct>0?`<span class="badge b-gold">-${p.dPct}%</span>`:''}</div>
+        <div class="row" style="gap:6px">${ic('star',15,tierKey==='ULTRA'?'#FACC15':'#38BDF8')}<b>${titleHtml}</b>${p.dPct>0?`<span class="badge b-gold">-${p.dPct}%</span>`:''}</div>
         <span class="badge">${configured?`${fmtRubNum(p.rub)} ₽`:'Не настроен'}</span>
       </div>
-      <div class="muted" style="font-size:12px;line-height:1.4">${descLine}<br/>• ${p.tokLbl} • ${p.phoLbl}</div>
+      <div class="muted" style="font-size:12px;line-height:1.4">${descLine}<br/>• ${dailyStr}${p.tokLbl} • ${p.phoLbl}</div>
       ${configured ? `<div class="col" style="gap:6px">
         <div class="row">
           <button class="btn ${starsOff?'is-unavail':'btn-gold'} btn-sm" style="flex:1" ${starsOff?'disabled':`onclick="closeModal(true);buyViaStars('${p.itemKind}',0,0)"`}><span>${p.stars}</span>${ic('star',13,starsOff?'#94A3B8':'#110D00')}</button>
@@ -14928,42 +14978,28 @@ function openShopPremiumWindow(selMonths){
     <div class="modal-hdr"><div class="row" style="gap:7px"><b class="row" style="gap:6px">${ic('star',16,'#FFD54F')}<span>Подписки GDZai</span></b><button type="button" class="icon-circle" style="width:26px;height:26px;font-size:12.5px;font-weight:900;background:rgba(148,163,184,.24);border-color:rgba(148,163,184,.45);color:#E2E8F0;flex-shrink:0" title="Что даёт подписка" onclick="openPremiumHelpModal()">?</button></div><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col" style="gap:11px">
       <div class="gcard col" style="border-color:rgba(255,193,7,.45);gap:6px">
-        <div class="between"><b>Текущий тариф</b><span class="badge ${u.isPremium?'b-prem':''}">${u.isPremium?`${ic('star',11,'#FFD54F')}<span>${esc(fmtTierName(u.subscriptionTier||'PLUS'))}</span>`:'FREE'}</span></div>
-        <div class="muted" style="font-size:12px">Баланс: <b>${u.coins||0}</b> монет • +3 монеты в день и приоритет в жалобах</div>
+        <div class="between"><b>Текущий тариф</b><span class="badge ${u.isPremium?'b-prem':''}">${u.isPremium?`${ic('star',11,'#FFD54F')}<span>${_tierTapHtml(u.subscriptionTier||'PLUS', false)}</span>`:_tierTapHtml('NONE', false, 'FREE')}</span></div>
+        <div class="muted" style="font-size:12px">Баланс: <b>${u.coins||0}</b> монет${curDaily>0?` • +${curDaily} мон. в день и приоритет в жалобах`:' • Монеты начисляются по подписке и рефералам'}</div>
       </div>
       <div class="seg-box">
         <div class="seg-thumb" style="width:calc(33.333% - 3px);transform:translateX(${months===1?0:(months===3?100:200)}%)"></div>
         ${[[1,'1 мес.'],[3,'3 мес.'],[6,'6 мес.']].map(([m,lbl])=>`<button class="seg-btn ${months===m?'active':''}" onclick="openShopPremiumWindow(${m})">${lbl}</button>`).join('')}
       </div>
-      ${renderCard('PLUS','GDZai Plus','rgba(56,189,248,.45)','Расширенные лимиты и модели уровня Plus')}
-      ${renderCard('ULTRA','GDZai Ultra','rgba(250,204,21,.55)','Максимум токенов ИИ, все модели и приоритет')}
+      ${renderCard('PLUS', `GDZai ${_tierTapHtml('PLUS', true, 'Plus')}`,'rgba(56,189,248,.45)','Расширенные лимиты и модели уровня Plus')}
+      ${renderCard('ULTRA', `GDZai ${_tierTapHtml('ULTRA', true, 'Ultra')}`,'rgba(250,204,21,.55)','Максимум токенов ИИ, все модели и приоритет')}
     </div>
   </div>`);
 }
 function openShopCoinsWindow(){
-  const u = S.user, st = S.settings || {};
-  const starsOff = Boolean(st.payStarsDisabledTg);
-  const gramOff = Boolean(st.payGramDisabledTg);
-  openModal(`<div class="modal-sheet">
-    <div class="sheet-handle"></div>
-    <div class="modal-hdr"><b class="row" style="gap:6px">${ic('coin',16,'#FFD54F')}<span>Пополнение монет</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
-    <div class="modal-body col" style="gap:12px">
-      <div class="gcard between"><b>Текущий баланс</b><span class="badge b-gold" style="font-size:13px">${ic('coin',13,'#FFD54F')}<span>${u.coins}</span></span></div>
-      <div class="gcard col" style="gap:8px">
-        <div class="muted">Быстрый выбор количества монет:</div>
-        <div class="wrap">${[50,100,250,500].map(v=>`<button class="chip" onclick="document.getElementById('shopCoinsQty').value='${v}'"><span>${v}</span>${ic('coin',12,'#FFD54F')}</button>`).join('')}</div>
-        <input id="shopCoinsQty" type="number" min="10" class="inp" value="100" placeholder="Количество монет"/>
-      </div>
-      <div class="gcard col" style="gap:8px;border-color:${starsOff?'var(--border)':'rgba(255,193,7,.45)'}">
-        <div class="between"><b class="row" style="gap:6px">${ic('star',15,'#FFD54F')}<span>Купить за Telegram Stars</span></b>${starsOff?`<span class="badge b-admin">${ic('ban',11,'#FCA5A5')}<span>Временно недоступно</span></span>`:''}</div>
-        <button class="btn ${starsOff?'is-unavail':'btn-gold'}" ${starsOff?'disabled':`onclick="buyViaStars('COINS',Number(document.getElementById('shopCoinsQty').value||100))"`}>${starsOff?`${ic('ban',14,'#94A3B8')}<span>Оплата Stars временно недоступна</span>`:`${ic('star',15,'#110D00')}<span>Оплатить через Telegram Stars</span>`}</button>
-      </div>
-      <div class="gcard col" style="gap:8px;border-color:${gramOff?'var(--border)':'rgba(34,211,238,.45)'}">
-        <div class="between"><b class="row" style="gap:6px">${ic('gem',15,'#38BDF8')}<span>Купить за GRAM (TON)</span></b>${gramOff?`<span class="badge b-admin">${ic('ban',11,'#FCA5A5')}<span>Временно недоступно</span></span>`:''}</div>
-        <button class="btn ${gramOff?'is-unavail':'btn-cyan'}" ${gramOff?'disabled':`onclick="openGramPaymentModal('COINS',0,Number(document.getElementById('shopCoinsQty').value||100),0,0)"`}>${gramOff?`${ic('ban',14,'#94A3B8')}<span>Оплата GRAM временно недоступна</span>`:`${ic('gem',15,'#04101B')}<span>Оплатить через GRAM</span>`}</button>
-      </div>
+  const u = S.user || {};
+  openModal(`<div class="modal-dialog">
+    <div class="modal-hdr"><b class="row" style="gap:6px">${ic('coin',16,'#FFD54F')}<span>Как получить монеты</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
+    <div class="modal-body col" style="gap:10px">
+      <div class="gcard between"><b>Ваш баланс</b><span class="badge b-gold" style="font-size:13px">${ic('coin',13,'#FFD54F')}<span>${u.coins||0}</span></span></div>
+      <div class="gcard muted" style="font-size:12.5px;line-height:1.45">Прямая покупка монет отключена. Монеты начисляются как ежедневный бонус по подпискам GDZai Plus и Ultra, за серию дней и по реферальной программе.</div>
+      <button class="btn btn-cyan" onclick="closeModal(true);switchTab('subscriptions')">Перейти к подпискам</button>
     </div>
-  </div>`);
+  </div>`, false);
 }
 function openShopBackgroundsWindow(){
   if (!Boolean(S.user?.isAdmin) && Boolean(S.settings?.bgTabDisabled)) return toast('Раздел фонов временно отключён администратором', 'err');
@@ -15355,6 +15391,102 @@ function fmtTierName(t, niceCase=false){
   if (k==='PLUS') return niceCase ? 'Plus' : 'PLUS';
   return 'FREE';
 }
+function _getDailyCoinsForTier(t){
+  const k = String(t||'NONE').toUpperCase();
+  const norm = (k==='ULTRA'||k==='PLUS') ? k : 'NONE';
+  const cfgAll = (S.settings && S.settings.subscriptionConfig) || {};
+  const tc = cfgAll[norm] || {};
+  const def = norm === 'ULTRA' ? 3 : (norm === 'PLUS' ? 1 : 0);
+  return Math.max(0, Number(tc.dailyCoins ?? def));
+}
+function _tierTapHtml(tierKey, niceCase=true, customLabel=''){
+  const k = String(tierKey||'NONE').toUpperCase();
+  const norm = (k==='ULTRA'||k==='PLUS') ? k : 'NONE';
+  const label = customLabel || fmtTierName(norm, niceCase);
+  return `<span class="tier-name-tap" role="button" tabindex="0" onclick="event.stopPropagation();openTierInfoModal('${norm}')">${esc(label)}</span>`;
+}
+function openTierInfoModal(tierKey){
+  const k = String(tierKey||'NONE').toUpperCase();
+  const norm = (k==='ULTRA'||k==='PLUS') ? k : 'NONE';
+  const st = S.settings || {}, u = S.user || {};
+  const subCfg = st.subscriptionConfig || {};
+  const tc = subCfg[norm] || {};
+  const curTier = String(u.subscriptionTier || 'NONE').toUpperCase();
+  const isCurrent = (curTier === norm);
+  const titleFull = norm === 'ULTRA' ? 'GDZai Ultra' : (norm === 'PLUS' ? 'GDZai Plus' : 'Тариф FREE (Обычный)');
+  const accent = norm === 'ULTRA' ? '#FACC15' : (norm === 'PLUS' ? '#22D3EE' : '#94A3B8');
+  const rateGram = Math.max(0.0001, Number(st.gramRubRate || 350));
+  const cpr = Math.max(0.01, Number(st.coinsPerRub || 1.5));
+
+  const tokStr = tc.unlimitedTokens ? 'Безлимит' : `${Number(tc.tokenLimit ?? (norm==='NONE'?100000:(norm==='PLUS'?500000:0))).toLocaleString('ru-RU')} / мес.`;
+  const phoStr = tc.unlimitedPhotos ? 'Безлимит' : `${Number(tc.dailyPhotoLimit ?? (norm==='NONE'?3:(norm==='PLUS'?10:0)))} / день`;
+  const dailyCoins = _getDailyCoinsForTier(norm);
+  const dailyStr = dailyCoins > 0 ? `+${dailyCoins} мон. каждый день (3+ мин. в приложении)` : 'Откл.';
+  const tpc = Number(tc.tokensPerCoin ?? 0);
+  const exStr = tpc > 0 ? `1 монета = ${tpc.toLocaleString('ru-RU')} токенов ИИ` : 'Отключён для этого тарифа';
+  const modesStr = tc.aiDisabledForTier ? 'ИИ отключён на тарифе' : `${tc.allowDetailedMode!==false?'Развёрнутый':'—'} / ${tc.allowBriefMode!==false?'Краткий':'—'}`;
+
+  const cOn = tc.conspectEnabled !== false;
+  const cMin = Math.max(1, Number(tc.conspectMaxMinutes ?? 60));
+  const cS1 = Math.max(1, Math.min(10, Number(tc.conspectMinScale ?? 1)));
+  const cS2 = Math.max(cS1, Math.min(10, Number(tc.conspectMaxScale ?? 10)));
+  const cTypes = [tc.conspectAllowBrief!==false?'Краткий':'', tc.conspectAllowDetailed!==false?'Развёрнутый':''].filter(Boolean).join(', ') || 'Нет';
+  const conspectStr = cOn ? `Вкл. • до ${cMin} мин. • ${cTypes} • масштаб ${cS1}–${cS2}/10` : 'Отключён на этом тарифе';
+
+  const monthly = norm === 'NONE' ? 0 : Math.max(0, Number(tc.monthlyRubPrice ?? (norm==='PLUS'?129:249)));
+  const pricesHtml = norm === 'NONE'
+    ? `<div class="gcard between"><span>Стоимость</span><b style="color:#6EE7B7">Бесплатно</b></div>`
+    : (monthly > 0 ? `<div class="gcard col" style="gap:6px;border-color:${norm==='ULTRA'?'rgba(250,204,21,.45)':'rgba(34,211,238,.45)'}">
+        <b>Стоимость и скидки</b>
+        ${[1,3,6].map(m=>{
+          const dPct = m===3 ? Math.max(0,Math.min(99,Number(tc.discount3mPercent??0))) : (m===6 ? Math.max(0,Math.min(99,Number(tc.discount6mPercent??0))) : 0);
+          const rub = floorRub(Math.max(0.01, monthly * m * (100 - dPct) / 100));
+          const stars = Math.max(1, Math.ceil(rub / 1.3));
+          const gram = Math.max(0.01, Number(((rub / rateGram) + 1e-12).toFixed(2)));
+          const coins = Math.max(1, Math.round(rub * cpr));
+          return `<div class="between" style="font-size:12.5px;border-top:1px solid rgba(255,255,255,.06);padding-top:5px">
+            <span>${m} мес.${dPct>0?` <span class="badge b-gold">-${dPct}%</span>`:''}</span>
+            <b style="color:${accent};text-align:right">${fmtRubNum(rub)} ₽ • ${fmtGramNum(gram)} GRAM • ★ ${stars} • ${coins} мон.</b>
+          </div>`;
+        }).join('')}
+      </div>` : `<div class="gcard muted">Цена тарифа не настроена администратором</div>`);
+
+  const rnk = _aiTierRank(norm);
+  const models = _getAvailableAiModels().filter(m => u.isAdmin || _aiTierRank(m.minTier) <= rnk);
+
+  openModal(`<div class="modal-sheet">
+    <div class="sheet-handle"></div>
+    <div class="modal-hdr">
+      <div class="row" style="gap:8px">${ic('subBadge',18,accent)}<b style="font-size:16.5px;color:${accent}">${esc(titleFull)}</b>${isCurrent?'<span class="badge b-prem">Ваш тариф</span>':''}</div>
+      <button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button>
+    </div>
+    <div class="modal-body col" style="gap:10px">
+      ${pricesHtml}
+      <div class="gcard col" style="gap:7px">
+        <b style="font-size:13.5px">Лимиты и возможности</b>
+        <div class="between" style="font-size:12.5px"><span class="muted">Токены ИИ</span><b>${esc(tokStr)}</b></div>
+        <div class="between" style="font-size:12.5px"><span class="muted">Фото в день</span><b>${esc(phoStr)}</b></div>
+        <div class="between" style="font-size:12.5px"><span class="muted">Ежедневный бонус</span><b style="color:#FACC15">${esc(dailyStr)}</b></div>
+        <div class="between" style="font-size:12.5px"><span class="muted">Обмен монет</span><b>${esc(exStr)}</b></div>
+        <div class="between" style="font-size:12.5px"><span class="muted">Режимы ответа</span><b>${esc(modesStr)}</b></div>
+        <div class="between" style="font-size:12.5px;gap:8px"><span class="muted">Режим конспекта</span><b style="text-align:right">${esc(conspectStr)}</b></div>
+        ${norm!=='NONE'?`
+          <div class="between" style="font-size:12.5px"><span class="muted">Цветной ник (градиент)</span><b style="color:#6EE7B7">Открыт</b></div>
+          <div class="between" style="font-size:12.5px"><span class="muted">Приоритет в жалобах (!)</span><b style="color:#FACC15">Включён</b></div>
+          <div class="between" style="font-size:12.5px"><span class="muted">Premium-материалы</span><b style="color:#38BDF8">Бесплатно</b></div>
+        `:''}
+      </div>
+      <div class="gcard col" style="gap:7px">
+        <b style="font-size:13.5px">Доступные модели ИИ (${models.length})</b>
+        ${models.length ? `<div style="display:grid;grid-template-columns:1fr 1fr;gap:7px">${models.map(m=>`<div class="sub-model-pill"><span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(m.customName||m.id)}</span></div>`).join('')}</div>` : '<div class="muted" style="font-size:12px">Нет доступных моделей</div>'}
+      </div>
+      ${norm!=='NONE' ? `<div class="row" style="gap:8px">
+        <button class="btn ${norm==='ULTRA'?'btn-gold':'btn-cyan'}" style="flex:1" onclick="openSubscriptionFeature('tokens','${norm}')">${isCurrent?'Продлить тариф':'Выбрать тариф'}</button>
+        <button class="btn btn-ghost" onclick="S.gift.tier='${norm}';closeModal(true);openGiftModal()">${ic('gift',15,'#38BDF8')}<span>Подарить</span></button>
+      </div>` : ''}
+    </div>
+  </div>`);
+}
 function _aiTierRank(t){ const k = String(t||'NONE').toUpperCase(); return k==='ULTRA'?2:(k==='PLUS'?1:0); }
 function _getAvailableAiModels(){
   const u = S.user || {}, st = S.settings || {};
@@ -15392,7 +15524,7 @@ function openAiTokenExchangeModal(){
     <div class="modal-hdr"><b class="row" style="gap:6px">${ic('bolt',15,'#22D3EE')}<span>Лимит и обмен токенов ИИ</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col" style="gap:10px">
       <div class="gcard col" style="gap:5px">
-        <div class="between"><span class="muted">Тариф:</span><b>${esc(fmtTierName(q.tier))}</b></div>
+        <div class="between"><span class="muted">Тариф:</span><b>${_tierTapHtml(q.tier, false)}</b></div>
         <div class="between"><span class="muted">Потрачено в этом месяце:</span><b>${q.used.toLocaleString('ru-RU')}</b></div>
         <div class="between"><span class="muted">Доступно сейчас:</span><b style="color:var(--cyan)">${q.unlim ? 'Безлимит' : q.left.toLocaleString('ru-RU') + ' ток.'}</b></div>
         <div class="between"><span class="muted">Курс обмена:</span><b>${exchangeOff ? 'Отключён для вашего тарифа' : `1 монета = ${tpc.toLocaleString('ru-RU')} токенов`}</b></div>
@@ -15449,11 +15581,12 @@ function openAiModelSelectModal(){
         const locked = !(S.user?.isAdmin) && _aiTierRank(m.minTier) > uRank;
         const active = S.aiCurrent.modelId === m.id;
         const mt = String(m.minTier||'ALL').toUpperCase();
+        const mtKey = (mt==='ALL'||mt==='NONE') ? 'NONE' : mt;
         const mtLbl = (mt==='ALL'||mt==='NONE') ? 'FREE' : mt;
         return `<div class="gcard pressable between" style="cursor:pointer;opacity:${locked?.72:1};border-color:${active?'var(--cyan)':(locked?'rgba(255,193,7,.42)':'var(--border)')}" onclick="onAiModelSelectClick(${idx})">
           <div class="col" style="gap:2px;flex:1">
             <b>${esc(m.customName || m.id)}</b>
-            <div class="muted" style="font-size:11px">Тариф: ${esc(mtLbl)}${m.supportsMedia===false?' • без фото':''}</div>
+            <div class="muted" style="font-size:11px">Тариф: ${_tierTapHtml(mtKey, false, mtLbl)}${m.supportsMedia===false?' • без фото':''}</div>
           </div>
           ${locked?ic('lock',15,'#FBBF24'):(active?ic('check',16,'#22D3EE'):'')}
         </div>`;
@@ -16039,6 +16172,42 @@ function _conspectStopHardware(){
     _conspectRt.mediaStream = null;
   }
 }
+function _conspectSetPane(idx){
+  S.conspect.pane = idx === 1 ? 1 : 0;
+  const trk = document.getElementById('conspectSliderTrack');
+  if (trk) trk.style.transform = `translateX(${S.conspect.pane ? '-50%' : '0%'})`;
+  const thm = document.getElementById('conspectFlowThumb');
+  if (thm) thm.style.transform = `translateX(${S.conspect.pane ? '100%' : '0%'})`;
+  document.querySelectorAll('[data-con-pane]').forEach(b=>{
+    b.classList.toggle('active', Number(b.getAttribute('data-con-pane')) === S.conspect.pane);
+  });
+}
+function _conspectRenderSpeechChipsHtml(finalText, interimText){
+  const f = String(finalText || '').trim();
+  const itr = String(interimText || '').trim();
+  if (!f && !itr){
+    return `<div class="muted" style="margin:auto;text-align:center;padding:18px 8px;font-size:13px;line-height:1.45">Положите телефон рядом с учителем или говорите — распознанные фразы появятся здесь карточками</div>`;
+  }
+  const chunks = [];
+  if (f){
+    const sents = f.split(/(?<=[.!?])\s+/).filter(Boolean);
+    for (const s of sents){
+      const words = s.split(/\s+/).filter(Boolean);
+      if (words.length <= 6){
+        chunks.push(words.join(' '));
+      } else {
+        for (let i = 0; i < words.length; i += 5){
+          chunks.push(words.slice(i, i + 5).join(' '));
+        }
+      }
+    }
+  }
+  let html = chunks.map((ch, idx)=>`<span class="conspect-phrase-chip"><span class="conspect-phrase-idx">${idx+1}</span><span>${esc(ch)}</span></span>`).join('');
+  if (itr){
+    html += `<span class="conspect-interim-chip">${ic('mic',11,'#DDD6FE')}<span>${esc(itr)}</span></span>`;
+  }
+  return html;
+}
 function _conspectStartClock(){
   if (_conspectRt.timerId) clearInterval(_conspectRt.timerId);
   _conspectRt.timerId = setInterval(()=>{
@@ -16055,10 +16224,23 @@ function _conspectStartClock(){
         return;
       }
     }
+    const fmt = _fmtConspectTimer(c.elapsedSec);
     const fabTimer = document.getElementById('conspectFabTime');
-    if (fabTimer) fabTimer.textContent = _fmtConspectTimer(c.elapsedSec);
+    if (fabTimer) fabTimer.textContent = fmt;
     const modTimer = document.getElementById('conspectTimerVal');
-    if (modTimer) modTimer.textContent = _fmtConspectTimer(c.elapsedSec);
+    if (modTimer) modTimer.textContent = fmt;
+    const pTime = document.getElementById('conspectProgressTime');
+    if (pTime) pTime.textContent = `${fmt} / ${c.maxMinutes}:00`;
+    const pBar = document.getElementById('conspectProgressBar');
+    if (pBar){
+      const pct = Math.min(100, Math.round((c.elapsedSec / Math.max(60, Number(c.maxMinutes||60)*60)) * 100));
+      pBar.style.width = pct + '%';
+    }
+    const pRem = document.getElementById('conspectProgressRemain');
+    if (pRem){
+      const rem = Math.max(0, Math.max(60, Number(c.maxMinutes||60)*60) - c.elapsedSec);
+      pRem.textContent = `Осталось ${_fmtConspectTimer(rem)}`;
+    }
   }, 1000);
 }
 async function _conspectFlushChunk(blob){
@@ -16192,17 +16374,18 @@ function _conspectSyncStateDom(){
   renderConspectFloatingUi();
 }
 function _syncConspectLiveDom(){
-  const box = document.getElementById('conspectPreviewBox');
+  const c = S.conspect;
+  const wrap = document.getElementById('conspectChipsWrap');
   const txt = _conspectRecognizedText();
-  if (box){
-    box.textContent = txt || 'Говорите или положите телефон рядом с учителем — речь записывается автоматически...';
-    box.scrollTop = box.scrollHeight;
+  if (wrap){
+    wrap.innerHTML = _conspectRenderSpeechChipsHtml(c.finalText, c.interimText);
+    wrap.scrollTop = wrap.scrollHeight;
   }
+  const wc = txt ? txt.split(/\s+/).filter(Boolean).length : 0;
   const wEl = document.getElementById('conspectWordCnt');
-  if (wEl){
-    const wc = txt ? txt.split(/\s+/).filter(Boolean).length : 0;
-    wEl.textContent = `${wc} сл.`;
-  }
+  if (wEl) wEl.textContent = `${wc} сл.`;
+  const wTab = document.getElementById('conspectWordTabCnt');
+  if (wTab) wTab.textContent = String(wc);
 }
 function openConspectHelpModal(){
   const q = _getAiQuotaInfo();
@@ -16250,7 +16433,7 @@ function openConspectModal(){
       active: true, stage: 'recording', modalOpen: true, paused: false, generating: false,
       startedAtMs: Date.now(), pausedAccumMs: 0, pauseStartedMs: 0, elapsedSec: 0,
       maxMinutes: maxMin, finalText: '', interimText: '',
-      conspectType: defType, scale: defScale, error: '', useMediaFallback: false,
+      conspectType: defType, scale: defScale, pane: 0, error: '', useMediaFallback: false,
       statusText: 'Подключение микрофона...',
     });
     _conspectStartClock();
@@ -16317,7 +16500,7 @@ function cancelConspectRecording(){
   Object.assign(S.conspect, {
     active:false, stage:'idle', modalOpen:false, paused:false, generating:false,
     startedAtMs:0, pausedAccumMs:0, pauseStartedMs:0, elapsedSec:0,
-    finalText:'', interimText:'', error:'', useMediaFallback:false, statusText:'',
+    finalText:'', interimText:'', pane:0, error:'', useMediaFallback:false, statusText:'',
   });
   const root = document.getElementById('overlayRoot');
   if (root) root.innerHTML = '';
@@ -16458,6 +16641,10 @@ function renderConspectOverlay(){
   const allowDet = S.user?.isAdmin || q.tc.conspectAllowDetailed !== false;
 
   if (c.stage === 'recording'){
+    const maxSec = Math.max(60, Number(c.maxMinutes || 60) * 60);
+    const pct = Math.min(100, Math.round((c.elapsedSec / maxSec) * 100));
+    const remSec = Math.max(0, maxSec - c.elapsedSec);
+    const curPane = c.pane === 1 ? 1 : 0;
     root.innerHTML = `<div class="voice-backdrop" id="conspectBd">
       <div class="conspect-sheet">
         <div class="between" style="gap:8px">
@@ -16465,32 +16652,61 @@ function renderConspectOverlay(){
             <span class="conspect-rec-dot ${c.paused?'paused':''}"></span>
             <div class="col" style="gap:1px">
               <b style="font-size:15.5px">Режим конспекта</b>
-              <div class="muted" style="font-size:11.5px">Лимит: до ${c.maxMinutes} мин. • Без ручного редактирования</div>
+              <div id="conspectStatusLbl" class="muted" style="font-size:11.5px;color:${c.paused?'#FACC15':'#7DD3FC'}">${esc(c.statusText || 'Слушаю урок...')}</div>
             </div>
           </div>
           <button type="button" class="btn btn-ghost btn-sm" onclick="minimizeConspectToBg()">${ic('chevD',15)}<span>Свернуть</span></button>
         </div>
-        <div class="between gcard" style="padding:10px 13px;border-color:rgba(56,189,248,.32)">
-          <div class="col" style="gap:2px">
-            <div class="muted" style="font-size:11px">Длительность записи</div>
-            <b id="conspectTimerVal" style="font-size:22px;font-variant-numeric:tabular-nums;color:#38BDF8">${_fmtConspectTimer(c.elapsedSec)}</b>
-          </div>
-          <div class="col" style="align-items:flex-end;gap:2px">
-            <span class="badge" style="background:rgba(13,38,77,.6);color:#BAE6FD">Распознано</span>
-            <b id="conspectWordCnt" style="font-size:14px">${wc} сл.</b>
+
+        <div class="conspect-droplet-stage">
+          <div class="conspect-droplet-orb ${c.paused?'paused':'listening'}">
+            <span class="conspect-orb-sub">${c.paused?'Пауза':'Live'}</span>
+            <b id="conspectTimerVal" class="conspect-timer-glass">${_fmtConspectTimer(c.elapsedSec)}</b>
+            <span id="conspectWordCnt" style="font-size:11px;font-weight:800;color:#E0F2FE;opacity:.92">${wc} сл.</span>
           </div>
         </div>
-        <div id="conspectStatusLbl" style="font-size:12px;font-weight:700;color:${c.paused?'#FACC15':'#38BDF8'}">${esc(c.statusText || 'Слушаю урок...')}</div>
-        <div id="conspectPreviewBox" class="conspect-preview-box">${esc(txt || 'Говорите или положите телефон рядом с учителем — речь записывается автоматически...')}</div>
+
+        <div class="conspect-flow-switch">
+          <div id="conspectFlowThumb" class="conspect-flow-thumb" style="transform:translateX(${curPane?'100%':'0%'})"></div>
+          <button type="button" data-con-pane="0" class="conspect-flow-btn ${curPane===0?'active':''}" onclick="_conspectSetPane(0)">
+            ${ic('notes',13,'#38BDF8')}<span>Слова (<b id="conspectWordTabCnt">${wc}</b>)</span>
+          </button>
+          <button type="button" data-con-pane="1" class="conspect-flow-btn ${curPane===1?'active':''}" onclick="_conspectSetPane(1)">
+            ${ic('bolt',13,'#A78BFA')}<span>Ход урока</span>
+          </button>
+        </div>
+
+        <div class="conspect-slider-viewport">
+          <div id="conspectSliderTrack" class="conspect-slider-track" style="transform:translateX(${curPane?'-50%':'0%'})">
+            <div class="conspect-slide-pane">
+              <div id="conspectChipsWrap" class="conspect-chips-wrap">${_conspectRenderSpeechChipsHtml(c.finalText, c.interimText)}</div>
+            </div>
+            <div class="conspect-slide-pane">
+              <div class="conspect-progress-card">
+                <div class="between" style="font-size:12.5px">
+                  <span class="muted">Лимит записи урока</span>
+                  <b id="conspectProgressTime" style="color:#38BDF8">${_fmtConspectTimer(c.elapsedSec)} / ${c.maxMinutes}:00</b>
+                </div>
+                <div class="conspect-bar-track"><div id="conspectProgressBar" class="conspect-bar-fill" style="width:${pct}%"></div></div>
+                <div class="between" style="font-size:12px">
+                  <span id="conspectProgressRemain" class="muted">Осталось ${_fmtConspectTimer(remSec)}</span>
+                  <span class="badge" style="background:rgba(56,189,248,.16);color:#7DD3FC">${c.useMediaFallback?'Потоковый аудио-движок':'Живая диктовка'}</span>
+                </div>
+                <div class="muted" style="font-size:11.5px;line-height:1.4">Запись идёт автоматически без ручного редактирования. Сырая расшифровка удалится из БД через 12 часов после создания конспекта.</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <div class="row" style="gap:8px">
-          <button type="button" class="btn btn-ghost" style="flex:1" onclick="toggleConspectPause()">${ic(c.paused?'play':'pause',15,c.paused?'#38BDF8':'#FACC15')}<span>${c.paused?'Продолжить':'Пауза'}</span></button>
-          <button type="button" class="btn btn-cyan" style="flex:1.25" onclick="finishConspectRecording()">${ic('check',15,'#04101B')}<span>Завершить запись</span></button>
+          <button type="button" class="btn btn-ghost" style="flex:1;min-height:44px" onclick="toggleConspectPause()">${ic(c.paused?'play':'pause',15,c.paused?'#38BDF8':'#FACC15')}<span>${c.paused?'Продолжить':'Пауза'}</span></button>
+          <button type="button" class="btn btn-cyan" style="flex:1.3;min-height:44px" onclick="finishConspectRecording()">${ic('check',16,'#04101B')}<span>Завершить</span></button>
         </div>
         <button type="button" class="btn btn-danger btn-sm" onclick="cancelConspectRecording()">${ic('trash',14,'#FCA5A5')}<span>Отменить запись</span></button>
       </div>
     </div>`;
-    const box = document.getElementById('conspectPreviewBox');
-    if (box) box.scrollTop = box.scrollHeight;
+    const wrap = document.getElementById('conspectChipsWrap');
+    if (wrap) wrap.scrollTop = wrap.scrollHeight;
   } else {
     root.innerHTML = `<div class="voice-backdrop" id="conspectBd">
       <div class="conspect-sheet">
@@ -16899,7 +17115,7 @@ async function openUserProfileModal(uid){
           <div style="font-size:19px">${renderNickHtml(p.fullName, p.nickColor1, p.nickColor2)} ${renderRoleBadgeHtml(p)}</div>
           <div class="muted">@${esc(p.login)} • ${esc(p.schoolClass)} • ${p.online?`<span class="row" style="gap:4px;display:inline-flex">${ic('orbGreen',9)}<span>в сети</span></span>`:'был(а) '+esc(p.lastSeen)}</div>
           <div class="wrap" style="justify-content:center">
-            ${p.isPremium?`<span class="badge b-prem">${ic('star',11,'#FFD54F')}<span>${esc(p.subscriptionTier||'PLUS')}</span></span>`:''}
+            <span class="badge ${p.isPremium?'b-prem':''}">${p.isPremium?ic('star',11,'#FFD54F'):''}<span>${_tierTapHtml(p.subscriptionTier||'NONE', false)}</span></span>
             <span class="badge b-gold">${ic('bolt',11,'#FFD54F')}<span>Серия ${p.streakDays} дн.</span></span>
           </div>
         </div>
@@ -17251,7 +17467,6 @@ function openPayRequestModal(){
     <div class="modal-body col">
       <button class="btn btn-gold" onclick="sendPayReq('PREMIUM_10',0)">Premium 10 дней (100 монет)</button>
       <button class="btn btn-gold" onclick="sendPayReq('PREMIUM_30',0)">Premium 30 дней (190 монет)</button>
-      <div class="row"><input id="prCoins" type="number" class="inp" value="50"/><button class="btn btn-cyan" onclick="sendPayReq('COINS',Number(document.getElementById('prCoins').value))">Запросить монеты</button></div>
     </div>
   </div>`, false);
 }
@@ -17416,7 +17631,7 @@ function renderSettingsScreen(container){
       <div class="between" style="position:relative;z-index:2;margin-top:auto;padding-top:12px;align-items:flex-end">
         <div class="wrap" style="flex:1">
           <span class="badge b-gold">${ic('coin',12,'#FBBF24')} ${u.coins}</span>
-          ${u.isPremium?`<span class="badge b-prem">${ic('star',12,'#FFD54F')} ${esc(u.subscriptionTier||'PLUS')}</span>`:''}
+          <span class="badge ${u.isPremium?'b-prem':''}">${u.isPremium?ic('star',12,'#FFD54F'):''} ${_tierTapHtml(u.subscriptionTier||'NONE', false)}</span>
           <button class="badge" style="background:rgba(239,68,68,.18);color:#FCA5A5;border:1px solid rgba(239,68,68,.4)" onclick="openMyWarningsModal()">${ic('alert',12,'#FCA5A5')} Предупр.: ${u.warningCount||0}/3</button>
           <span class="badge" style="background:rgba(250,204,21,.15);color:#FACC15" onclick="openAvatarAndStreakModal()">${ic('bolt',12,'#FACC15')} ${u.streakDays} дн. (${pct}%)</span>
         </div>
@@ -17469,31 +17684,24 @@ function renderSettingsScreen(container){
       </div>
     ` : `
       <div class="col" style="gap:12px">
-        ${u.isPremium?`<div class="gcard between" style="border-color:rgba(255,193,7,.5)">
-          <div><b class="row" style="gap:6px">${ic('gift',15,'#FBBF24')}<span>Ежедневный бонус подписки</span></b><div class="muted">Забирайте +3 монеты каждый день!</div></div>
-          <button class="btn btn-gold btn-sm" id="dailyClaimBtn" onclick="claimDailyCoins(this)">+3 ${ic('coin',12,'#110D00')}</button>
-        </div>`:''}
+        ${(()=>{
+          const curDaily = _getDailyCoinsForTier(u.subscriptionTier);
+          if (!u.isPremium || curDaily <= 0) return '';
+          return `<div class="gcard between" style="border-color:rgba(255,193,7,.5)">
+            <div><b class="row" style="gap:6px">${ic('gift',15,'#FBBF24')}<span>Ежедневный бонус подписки</span></b><div class="muted">Забирайте +${curDaily} мон. каждый день!</div></div>
+            <button class="btn btn-gold btn-sm" id="dailyClaimBtn" onclick="claimDailyCoins(this)">+${curDaily} ${ic('coin',12,'#110D00')}</button>
+          </div>`;
+        })()}
 
         <div class="gcard pressable between" style="cursor:pointer;border-color:rgba(255,193,7,.5)" onclick="openShopPremiumWindow()">
           <div class="row" style="gap:10px;flex:1;min-width:0">
             <div style="flex-shrink:0">${heroArt('premium')}</div>
             <div style="min-width:0">
-              <div class="row" style="gap:6px"><b>GDZai Plus & Ultra</b>${disc>0?`<span class="badge b-gold">-${disc}%</span>`:''}<button type="button" class="icon-circle" style="width:24px;height:24px;font-size:12px;font-weight:900;background:rgba(148,163,184,.24);border-color:rgba(148,163,184,.45);color:#E2E8F0;flex-shrink:0" title="Что даёт подписка" onclick="event.stopPropagation();openPremiumHelpModal()">?</button></div>
-              <div class="muted">${u.isPremium?'Подписка активна • продлить':'Больше токенов ИИ, модели и бонус +3 монеты'}</div>
+              <div class="row" style="gap:6px"><b>GDZai ${_tierTapHtml('PLUS',true,'Plus')} & ${_tierTapHtml('ULTRA',true,'Ultra')}</b>${disc>0?`<span class="badge b-gold">-${disc}%</span>`:''}<button type="button" class="icon-circle" style="width:24px;height:24px;font-size:12px;font-weight:900;background:rgba(148,163,184,.24);border-color:rgba(148,163,184,.45);color:#E2E8F0;flex-shrink:0" title="Что даёт подписка" onclick="event.stopPropagation();openPremiumHelpModal()">?</button></div>
+              <div class="muted">${u.isPremium?'Подписка активна • продлить':`Больше токенов ИИ, модели и бонус +${_getDailyCoinsForTier('PLUS')}/+${_getDailyCoinsForTier('ULTRA')} мон./день`}</div>
             </div>
           </div>
           ${ic('arrowR',16,'var(--gold)')}
-        </div>
-
-        <div class="gcard pressable between" style="cursor:pointer;border-color:rgba(34,211,238,.45)" onclick="openShopCoinsWindow()">
-          <div class="row" style="gap:10px;flex:1;min-width:0">
-            <div style="flex-shrink:0">${heroArt('coins')}</div>
-            <div style="min-width:0">
-              <b>Пополнение монет</b>
-              <div class="muted row" style="gap:4px"><span>Баланс: ${u.coins}</span>${ic('coin',12,'#FBBF24')}<span>• Telegram Stars и GRAM</span></div>
-            </div>
-          </div>
-          ${ic('arrowR',16,'var(--cyan)')}
         </div>
 
         ${canShowBgs?`<div class="gcard pressable between" style="cursor:pointer;border-color:rgba(167,139,250,.45)" onclick="openShopBackgroundsWindow()">
@@ -17555,20 +17763,22 @@ function openReferralHelpModal(){
 }
 
 function openPremiumHelpModal(){
+  const pCoins = _getDailyCoinsForTier('PLUS');
+  const uCoins = _getDailyCoinsForTier('ULTRA');
   openModal(`<div class="modal-dialog">
     <div class="modal-hdr"><b class="row" style="gap:6px">${ic('crown',15,'#FFD54F')}<span>Что даёт подписка GDZai</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col" style="gap:10px;line-height:1.45">
       <div class="gcard col" style="gap:5px;border-color:rgba(255,193,7,.4)">
         <b style="color:var(--gold)">1. Увеличенный лимит токенов ИИ и фото</b>
-        <div class="muted">Тарифы Plus и Ultra дают значительно больше токенов в месяц, фото в сутки и открывают доступ к продвинутым моделям.</div>
+        <div class="muted">Тарифы ${_tierTapHtml('PLUS',true,'Plus')} и ${_tierTapHtml('ULTRA',true,'Ultra')} дают значительно больше токенов в месяц, фото в сутки и открывают доступ к продвинутым моделям.</div>
       </div>
       <div class="gcard col" style="gap:5px;border-color:rgba(255,193,7,.4)">
         <b style="color:var(--gold)">2. Возможность делать цветной ник</b>
         <div class="muted">Настраивайте красивый градиент из 2 цветов для вашего ника — его видно в профиле и рейтингах.</div>
       </div>
       <div class="gcard col" style="gap:5px;border-color:rgba(255,193,7,.4)">
-        <b style="color:var(--gold)">3. +3 монеты каждый день (3+ мин. в приложении)</b>
-        <div class="muted">Заходите и проводите в приложении от 3 минут в сутки, чтобы забирать ежедневный бонус <b>+3 монеты</b>. Монеты можно обменивать на токены ИИ!</div>
+        <b style="color:var(--gold)">3. Ежедневный бонус монет (3+ мин. в приложении)</b>
+        <div class="muted">Проводите в приложении от 3 минут в сутки и забирайте: для <b>${_tierTapHtml('PLUS',true,'Plus')}</b> — <b>+${pCoins} мон./день</b>, для <b>${_tierTapHtml('ULTRA',true,'Ultra')}</b> — <b>+${uCoins} мон./день</b>. Монеты можно обменивать на токены ИИ!</div>
       </div>
       <div class="gcard col" style="gap:5px;border-color:rgba(239,68,68,.45)">
         <b style="color:var(--gold)">4. Приоритетный ответ в жалобах</b>
@@ -17584,40 +17794,70 @@ function openPremiumHelpModal(){
 let _giftSearchTimer = null;
 function openGiftModal(){
   S.gift.loading = false;
+  S.gift.error = '';
   renderGiftModal();
 }
-function searchGiftUsers(val){
-  S.gift.q = val;
-  if (_giftSearchTimer) clearTimeout(_giftSearchTimer);
-  const clean = String(val || '').trim().replace(/^@/, '');
-  if (clean.length < 2){
+async function _runGiftSearch(clean, immediate=false){
+  if (!clean){
     S.gift.results = [];
     S.gift.searched = false;
+    S.gift.error = '';
     _renderGiftResultsDom();
     return;
   }
   S.gift.loading = true;
+  S.gift.error = '';
   _renderGiftResultsDom();
-  _giftSearchTimer = setTimeout(async ()=>{
-    try{
-      const r = await api('/api/gift/find-user?q=' + encodeURIComponent(clean));
-      S.gift.results = r.users || [];
-      S.gift.searched = true;
-    }catch(_){
-      S.gift.results = [];
-    }finally{
-      S.gift.loading = false;
-      _renderGiftResultsDom();
+  try{
+    const r = await api('/api/gift/find-user?q=' + encodeURIComponent(clean));
+    S.gift.results = r.users || [];
+    S.gift.searched = true;
+    if (immediate && S.gift.results.length){
+      const low = clean.toLowerCase();
+      const exact = S.gift.results.find(u => String(u.login||'').toLowerCase() === low || String(u.id) === clean);
+      const chosen = exact || (S.gift.results.length === 1 ? S.gift.results[0] : null);
+      if (chosen){
+        S.gift.recipient = chosen;
+        S.gift.loading = false;
+        renderGiftModal();
+        return;
+      }
     }
-  }, 260);
+  }catch(e){
+    S.gift.results = [];
+    S.gift.searched = true;
+    S.gift.error = e.message || 'Ошибка поиска пользователя';
+    if (immediate) toast(S.gift.error, 'err');
+  }finally{
+    S.gift.loading = false;
+    _renderGiftResultsDom();
+  }
+}
+function searchGiftUsers(val, immediate=false){
+  S.gift.q = val;
+  if (_giftSearchTimer) clearTimeout(_giftSearchTimer);
+  const clean = String(val || '').trim().replace(/^@/, '');
+  if (clean.length < 1){
+    S.gift.results = [];
+    S.gift.searched = false;
+    S.gift.error = '';
+    _renderGiftResultsDom();
+    return;
+  }
+  if (immediate){
+    _runGiftSearch(clean, true);
+    return;
+  }
+  _giftSearchTimer = setTimeout(()=> _runGiftSearch(clean, false), 220);
 }
 function _renderGiftResultsDom(){
   const host = document.getElementById('giftSearchResults');
   if (!host) return;
   const g = S.gift;
   if (g.loading){ host.innerHTML = '<div class="muted" style="font-size:12px">Поиск пользователя...</div>'; return; }
+  if (g.error){ host.innerHTML = `<div style="font-size:12px;color:#FCA5A5">${esc(g.error)}</div>`; return; }
   if (!g.results.length){
-    host.innerHTML = g.searched ? '<div class="muted" style="font-size:12px">Пользователь не найден</div>' : '';
+    host.innerHTML = g.searched ? '<div class="muted" style="font-size:12px">Пользователь не найден — проверьте @ник или ID</div>' : '';
     return;
   }
   host.innerHTML = g.results.map(u=>`<div class="gcard pressable between" style="padding:9px 11px;cursor:pointer;border-color:${g.recipient?.id===u.id?'#38BDF8':'var(--border)'}" onclick="selectGiftRecipient(${u.id})">
@@ -17625,10 +17865,10 @@ function _renderGiftResultsDom(){
       ${renderAvatarHtml(u,34,false,true)}
       <div class="col" style="gap:1px;min-width:0">
         <b style="font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(u.fullName || u.login)}</b>
-        <div class="muted" style="font-size:11px">@${esc(u.login)} • ${esc(fmtTierName(u.subscriptionTier, true))}</div>
+        <div class="muted" style="font-size:11px">@${esc(u.login)} • ${_tierTapHtml(u.subscriptionTier, true)}</div>
       </div>
     </div>
-    ${g.recipient?.id===u.id ? ic('check',16,'#38BDF8') : ic('arrowR',14,'#94A3B8')}
+    <span class="row" style="gap:4px;font-size:11.5px;font-weight:700;color:#38BDF8"><span>Выбрать</span>${ic('arrowR',14,'#38BDF8')}</span>
   </div>`).join('');
 }
 function selectGiftRecipient(uid){
@@ -17641,28 +17881,56 @@ function clearGiftRecipient(){
   S.gift.recipient = null;
   renderGiftModal();
 }
-async function submitGiftSubscriptionCoins(){
+async function _ensureGiftRecipient(){
   const g = S.gift;
-  if (!g.recipient) return toast('Сначала выберите получателя', 'err');
+  if (g.recipient) return g.recipient;
+  const typed = String(document.getElementById('giftSearchInp')?.value || g.q || '').trim().replace(/^@/, '');
+  if (!typed){
+    toast('Введите @ник или имя друга выше', 'err');
+    document.getElementById('giftSearchInp')?.focus();
+    return null;
+  }
+  await _runGiftSearch(typed, true);
+  if (S.gift.recipient) return S.gift.recipient;
+  toast(S.gift.results.length ? 'Нажмите «Выбрать» на найденном друге выше' : 'Друг с таким ником не найден', 'err');
+  return null;
+}
+async function submitGiftSubscriptionCoins(){
+  const rec = await _ensureGiftRecipient();
+  if (!rec) return;
+  const g = S.gift;
   const btn = document.getElementById('giftSubCoinsBtn');
   if (btn) btn.disabled = true;
   try{
     const r = await api('/api/gift/subscription/coins', {
       method: 'POST',
-      body: JSON.stringify({ targetUserId: g.recipient.id, tier: g.tier, months: g.months }),
+      body: JSON.stringify({ targetUserId: rec.id, tier: g.tier, months: g.months }),
     });
     if (r.user) S.user = r.user;
     closeModal(true);
-    toast(`Подарок отправлен @${r.targetLogin || g.recipient.login}!`, 'gold');
+    toast(`Подарок отправлен @${r.targetLogin || rec.login}!`, 'gold');
     render();
   }catch(e){
     if (btn) btn.disabled = false;
     toast(e.message || 'Ошибка подарка', 'err');
   }
 }
+async function submitGiftSubGram(days, tier, months){
+  const rec = await _ensureGiftRecipient();
+  if (!rec) return;
+  closeModal(true);
+  openGramPaymentModal('PREMIUM', days, 0, 0, 0, tier, months, rec.id);
+}
+async function submitGiftSubStars(itemKind){
+  const rec = await _ensureGiftRecipient();
+  if (!rec) return;
+  closeModal(true);
+  buyViaStars(itemKind, 0, 0, 0, rec.id);
+}
 async function submitGiftTokensCoins(){
+  const rec = await _ensureGiftRecipient();
+  if (!rec) return;
   const g = S.gift;
-  if (!g.recipient) return toast('Сначала выберите получателя', 'err');
   const coins = Math.max(1, Math.round(Number(document.getElementById('giftTokCoinsInp')?.value || g.coins || 1)));
   g.coins = coins;
   const btn = document.getElementById('giftTokBtn');
@@ -17670,11 +17938,11 @@ async function submitGiftTokensCoins(){
   try{
     const r = await api('/api/gift/tokens/coins', {
       method: 'POST',
-      body: JSON.stringify({ targetUserId: g.recipient.id, coins }),
+      body: JSON.stringify({ targetUserId: rec.id, coins }),
     });
     if (r.user) S.user = r.user;
     closeModal(true);
-    toast(`Подарено +${Number(r.addedTokens||0).toLocaleString('ru-RU')} токенов @${r.targetLogin || g.recipient.login}!`, 'gold');
+    toast(`Подарено +${Number(r.addedTokens||0).toLocaleString('ru-RU')} токенов @${r.targetLogin || rec.login}!`, 'gold');
     render();
   }catch(e){
     if (btn) btn.disabled = false;
@@ -17697,7 +17965,7 @@ function renderGiftModal(){
     const baseRub = monthly * mCount;
     const rub = baseRub > 0 ? floorRub(Math.max(0.01, baseRub * (100 - dPct) / 100)) : 0;
     const stars = rub > 0 ? Math.max(1, Math.ceil(rub / 1.3)) : 0;
-    const gram = rub > 0 ? Math.max(0.0001, rub / rateGram) : 0;
+    const gram = rub > 0 ? Math.max(0.01, Number(((rub / rateGram) + 1e-12).toFixed(2))) : 0;
     const coins = rub > 0 ? Math.max(1, Math.round(rub * cpr)) : 0;
     return { dPct, rub, stars, gram, coins, days: mCount * 30, itemKind: `${tierKey}_${mCount}M` };
   };
@@ -17714,9 +17982,10 @@ function renderGiftModal(){
     <div class="modal-hdr"><b class="row" style="gap:6px">${ic('gift',16,'#38BDF8')}<span>Подарить другу</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
     <div class="modal-body col" style="gap:11px">
       ${!rec ? `
-        <div class="muted" style="font-size:12.5px">Введите @ник или имя пользователя, чтобы подарить подписку или докупить токены ИИ за монеты:</div>
+        <div class="muted" style="font-size:12.5px">Введите @ник, имя или ID друга и нажмите «Найти»:</div>
         <div class="row" style="gap:8px">
-          <input id="giftSearchInp" class="inp" style="flex:1" placeholder="@ник или имя друга..." value="${esc(g.q||'')}" oninput="searchGiftUsers(this.value)"/>
+          <input id="giftSearchInp" class="inp" style="flex:1" placeholder="@ник, имя или ID..." value="${esc(g.q||'')}" oninput="searchGiftUsers(this.value)" onkeydown="if(event.key==='Enter'){event.preventDefault();searchGiftUsers(this.value,true)}"/>
+          <button type="button" class="btn btn-cyan btn-sm" style="min-height:40px;padding:0 13px" onclick="searchGiftUsers(document.getElementById('giftSearchInp')?.value||'',true)">Найти</button>
         </div>
         <div id="giftSearchResults" class="col" style="gap:7px"></div>
       ` : `
@@ -17725,70 +17994,81 @@ function renderGiftModal(){
             ${renderAvatarHtml(rec,36,false,true)}
             <div class="col" style="gap:1px;min-width:0">
               <b style="font-size:14px">${esc(rec.fullName || rec.login)}</b>
-              <div class="muted" style="font-size:11.5px">@${esc(rec.login)} • Тариф ${esc(fmtTierName(recTier, true))}</div>
+              <div class="muted" style="font-size:11.5px">@${esc(rec.login)} • Тариф ${_tierTapHtml(recTier, true)}</div>
             </div>
           </div>
           <button type="button" class="btn btn-ghost btn-sm" onclick="clearGiftRecipient()">Сменить</button>
         </div>
+      `}
 
-        <div class="gift-tab-row">
-          <button type="button" class="btn btn-sm ${g.tab==='sub'?'btn-cyan':'btn-ghost'}" onclick="S.gift.tab='sub';renderGiftModal()">Подписка</button>
-          <button type="button" class="btn btn-sm ${g.tab==='tokens'?'btn-gold':'btn-ghost'}" onclick="S.gift.tab='tokens';renderGiftModal()">Токены за монеты</button>
+      <div class="gift-tab-row">
+        <button type="button" class="btn btn-sm ${g.tab==='sub'?'btn-cyan':'btn-ghost'}" onclick="S.gift.tab='sub';renderGiftModal()">Подписка</button>
+        <button type="button" class="btn btn-sm ${g.tab==='tokens'?'btn-gold':'btn-ghost'}" onclick="S.gift.tab='tokens';renderGiftModal()">Токены за монеты</button>
+      </div>
+
+      ${g.tab === 'sub' ? `
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+          <div class="sub-tier-card ${g.tier==='PLUS'?'sel-plus':''}" style="padding:10px;cursor:pointer" onclick="S.gift.tier='PLUS';renderGiftModal()">
+            <b style="color:${g.tier==='PLUS'?'#22D3EE':'var(--txt)'}">GDZai ${_tierTapHtml('PLUS',true,'Plus')}</b>
+            <span class="muted" style="font-size:11.5px">${fmtRubNum(calcGiftOffer('PLUS',1).rub)} ₽/мес</span>
+          </div>
+          <div class="sub-tier-card ${g.tier==='ULTRA'?'sel-ultra':''}" style="padding:10px;cursor:pointer" onclick="S.gift.tier='ULTRA';renderGiftModal()">
+            <b style="color:${g.tier==='ULTRA'?'#FACC15':'var(--txt)'}">GDZai ${_tierTapHtml('ULTRA',true,'Ultra')}</b>
+            <span class="muted" style="font-size:11.5px">${fmtRubNum(calcGiftOffer('ULTRA',1).rub)} ₽/мес</span>
+          </div>
         </div>
-
-        ${g.tab === 'sub' ? `
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
-            <button type="button" class="sub-tier-card ${g.tier==='PLUS'?'sel-plus':''}" style="padding:10px" onclick="S.gift.tier='PLUS';renderGiftModal()">
-              <b style="color:${g.tier==='PLUS'?'#22D3EE':'var(--txt)'}">GDZai Plus</b>
-              <span class="muted" style="font-size:11.5px">${fmtRubNum(calcGiftOffer('PLUS',1).rub)} ₽/мес</span>
+        <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:7px">
+          ${[1,3,6].map(m=>{
+            const o = calcGiftOffer(g.tier, m);
+            const sel = g.months===m ? (g.tier==='PLUS'?'sel-plus':'sel-ultra') : '';
+            return `<button type="button" class="sub-dur-card ${sel}" style="min-height:84px;padding:9px 6px" onclick="S.gift.months=${m};renderGiftModal()">
+              <b style="font-size:12px">${m} мес.</b>
+              ${o.dPct>0?`<span class="badge b-gold">-${o.dPct}%</span>`:''}
+              <b style="font-size:14px">${o.rub>0?fmtRubNum(o.rub)+' ₽':'—'}</b>
+            </button>`;
+          }).join('')}
+        </div>
+        ${offer.rub > 0 ? `
+          <div class="col" style="gap:7px">
+            <button id="giftSubCoinsBtn" type="button" class="btn ${coinsOff?'is-unavail':'btn-gold'}" style="width:100%" ${coinsOff?'disabled':'onclick="submitGiftSubscriptionCoins()"'}>
+              ${ic('coin',15,coinsOff?'#94A3B8':'#110D00')}<span>${coinsOff?'Оплата монетами отключена':`Подарить за ${offer.coins} монет (у вас: ${Number(u.coins||0)})`}</span>
             </button>
-            <button type="button" class="sub-tier-card ${g.tier==='ULTRA'?'sel-ultra':''}" style="padding:10px" onclick="S.gift.tier='ULTRA';renderGiftModal()">
-              <b style="color:${g.tier==='ULTRA'?'#FACC15':'var(--txt)'}">GDZai Ultra</b>
-              <span class="muted" style="font-size:11.5px">${fmtRubNum(calcGiftOffer('ULTRA',1).rub)} ₽/мес</span>
+            <button type="button" class="btn ${gramOff?'is-unavail':'btn-cyan'}" style="width:100%" ${gramOff?'disabled':`onclick="submitGiftSubGram(${offer.days},'${g.tier}',${g.months})"`}>
+              ${ic('swap',15,gramOff?'#94A3B8':'#04101B')}<span>${gramOff?'Оплата GRAM отключена':`Подарить за ${fmtGramNum(offer.gram)} GRAM`}</span>
+            </button>
+            <button type="button" class="btn ${starsOff?'is-unavail':'btn-stars-soft'}" style="width:100%" ${starsOff?'disabled':`onclick="submitGiftSubStars('${offer.itemKind}')"`}>
+              ${ic('star',15,starsOff?'#94A3B8':'#FACC15')}<span>${starsOff?'Оплата Stars отключена':`Подарить за ★ ${offer.stars} (Stars)`}</span>
             </button>
           </div>
-          <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:7px">
-            ${[1,3,6].map(m=>{
-              const o = calcGiftOffer(g.tier, m);
-              const sel = g.months===m ? (g.tier==='PLUS'?'sel-plus':'sel-ultra') : '';
-              return `<button type="button" class="sub-dur-card ${sel}" style="min-height:84px;padding:9px 6px" onclick="S.gift.months=${m};renderGiftModal()">
-                <b style="font-size:12px">${m} мес.</b>
-                ${o.dPct>0?`<span class="badge b-gold">-${o.dPct}%</span>`:''}
-                <b style="font-size:14px">${o.rub>0?fmtRubNum(o.rub)+' ₽':'—'}</b>
-              </button>`;
-            }).join('')}
-          </div>
-          ${offer.rub > 0 ? `
-            <div class="col" style="gap:7px">
-              <button id="giftSubCoinsBtn" type="button" class="btn ${coinsOff?'is-unavail':'btn-gold'}" style="width:100%" ${coinsOff?'disabled':'onclick="submitGiftSubscriptionCoins()"'}>
-                ${ic('coin',15,coinsOff?'#94A3B8':'#110D00')}<span>${coinsOff?'Оплата монетами отключена':`Подарить за ${offer.coins} монет (у вас: ${Number(u.coins||0)})`}</span>
-              </button>
-              <button type="button" class="btn ${gramOff?'is-unavail':'btn-cyan'}" style="width:100%" ${gramOff?'disabled':`onclick="closeModal(true);openGramPaymentModal('PREMIUM',${offer.days},0,0,0,'${g.tier}',${g.months},${rec.id})"`}>
-                ${ic('swap',15,gramOff?'#94A3B8':'#04101B')}<span>${gramOff?'Оплата GRAM отключена':`Подарить за ${fmtGramNum(offer.gram)} GRAM`}</span>
-              </button>
-              <button type="button" class="btn ${starsOff?'is-unavail':'btn-stars-soft'}" style="width:100%" ${starsOff?'disabled':`onclick="closeModal(true);buyViaStars('${offer.itemKind}',0,0,0,${rec.id})"`}>
-                ${ic('star',15,starsOff?'#94A3B8':'#FACC15')}<span>${starsOff?'Оплата Stars отключена':`Подарить за ★ ${offer.stars} (Stars)`}</span>
-              </button>
+        ` : '<div class="muted" style="font-size:12.5px">Цена этого тарифа не настроена</div>'}
+      ` : `
+        ${!rec ? `
+          <div class="gcard col" style="gap:9px">
+            <div class="muted" style="font-size:12px">Выберите получателя выше — курс токенов зависит от его тарифа</div>
+            <div class="sub-chip-row">
+              ${[1,5,10,25].map(v=>`<button type="button" class="sub-qchip ${tokCoins===v?'act-gold':''}" onclick="S.gift.coins=${v};renderGiftModal()">${v} мон.</button>`).join('')}
             </div>
-          ` : '<div class="muted" style="font-size:12.5px">Цена этого тарифа не настроена</div>'}
+            <input id="giftTokCoinsInp" type="number" min="1" class="inp" value="${tokCoins}" oninput="S.gift.coins=Math.max(1,Math.round(Number(this.value||1)));"/>
+            <button id="giftTokBtn" type="button" class="btn ${coinsOff?'is-unavail':'btn-gold'}" style="width:100%" ${coinsOff?'disabled':'onclick="submitGiftTokensCoins()"'}>
+              ${ic('coin',15,coinsOff?'#94A3B8':'#110D00')}<span>${coinsOff?'Оплата монетами отключена':`Подарить токены за ${tokCoins} мон.`}</span>
+            </button>
+          </div>
+        ` : (recUnlim ? `
+          <div class="gcard" style="font-size:13px">У @${esc(rec.login)} уже безлимитные токены ИИ.</div>
+        ` : (recTpc <= 0 ? `
+          <div class="gcard" style="font-size:13px">Для тарифа ${_tierTapHtml(recTier, true)} обмен монет на токены отключён.</div>
         ` : `
-          ${recUnlim ? `
-            <div class="gcard" style="font-size:13px">У @${esc(rec.login)} уже безлимитные токены ИИ.</div>
-          ` : (recTpc <= 0 ? `
-            <div class="gcard" style="font-size:13px">Для тарифа ${esc(fmtTierName(recTier, true))} обмен монет на токены отключён.</div>
-          ` : `
-            <div class="gcard col" style="gap:9px">
-              <div class="between"><span class="muted">Курс для тарифа получателя:</span><b>1 мон. = ${recTpc.toLocaleString('ru-RU')} ток.</b></div>
-              <div class="sub-chip-row">
-                ${[1,5,10,25].map(v=>`<button type="button" class="sub-qchip ${tokCoins===v?'act-gold':''}" onclick="S.gift.coins=${v};renderGiftModal()">${v} мон.</button>`).join('')}
-              </div>
-              <input id="giftTokCoinsInp" type="number" min="1" class="inp" value="${tokCoins}" oninput="S.gift.coins=Math.max(1,Math.round(Number(this.value||1)));const b=document.getElementById('giftTokBtn');if(b){b.querySelector('span').textContent='Подарить +'+(S.gift.coins*${recTpc}).toLocaleString('ru-RU')+' ток. за '+S.gift.coins+' мон.';}"/>
-              <button id="giftTokBtn" type="button" class="btn ${coinsOff?'is-unavail':'btn-gold'}" style="width:100%" ${coinsOff?'disabled':'onclick="submitGiftTokensCoins()"'}>
-                ${ic('coin',15,coinsOff?'#94A3B8':'#110D00')}<span>${coinsOff?'Оплата монетами отключена':`Подарить +${(tokCoins*recTpc).toLocaleString('ru-RU')} ток. за ${tokCoins} мон.`}</span>
-              </button>
+          <div class="gcard col" style="gap:9px">
+            <div class="between"><span class="muted">Курс для тарифа получателя:</span><b>1 мон. = ${recTpc.toLocaleString('ru-RU')} ток.</b></div>
+            <div class="sub-chip-row">
+              ${[1,5,10,25].map(v=>`<button type="button" class="sub-qchip ${tokCoins===v?'act-gold':''}" onclick="S.gift.coins=${v};renderGiftModal()">${v} мон.</button>`).join('')}
             </div>
-          `)}
-        `}
+            <input id="giftTokCoinsInp" type="number" min="1" class="inp" value="${tokCoins}" oninput="S.gift.coins=Math.max(1,Math.round(Number(this.value||1)));const b=document.getElementById('giftTokBtn');if(b){b.querySelector('span').textContent='Подарить +'+(S.gift.coins*${recTpc}).toLocaleString('ru-RU')+' ток. за '+S.gift.coins+' мон.';}"/>
+            <button id="giftTokBtn" type="button" class="btn ${coinsOff?'is-unavail':'btn-gold'}" style="width:100%" ${coinsOff?'disabled':'onclick="submitGiftTokensCoins()"'}>
+              ${ic('coin',15,coinsOff?'#94A3B8':'#110D00')}<span>${coinsOff?'Оплата монетами отключена':`Подарить +${(tokCoins*recTpc).toLocaleString('ru-RU')} ток. за ${tokCoins} мон.`}</span>
+            </button>
+          </div>
+        `))}
       `}
     </div>
   </div>`);
@@ -17823,7 +18103,7 @@ async function claimDailyCoins(btn){
     spawnBubbleDroplets(btn, '+' + r.added);
     S.user.coins = r.coins;
     S.user.lastBonusDay = mskTodayStr();
-    toast('Получено +3 монеты!','gold');
+    toast(`Получено +${r.added} мон.!`,'gold');
     render();
   }catch(e){ toast(e.message,'err'); }
 }
@@ -18287,7 +18567,7 @@ async function openUserAuditModal(uid){
         <div>Логин: <b>@${esc(ux.login)}</b> • Класс: <b>${esc(ux.schoolClass)}</b></div>
         <div>Роль: <b>${ux.isAdmin?'Администратор':(ux.isModerator?'Модератор':'Ученик')}</b> • Права: <b>${ux.activePermsCount}</b> ${ux.hideRolePrefix?'• Префикс скрыт':''}</div>
         <div class="row" style="gap:5px"><span>Монеты: <b>${ux.coins}</b></span>${ic('coin',12,'#FBBF24')}<span>• Серия: <b>${ux.streakDays} дн.</b></span>${ic('bolt',12,'#FACC15')}</div>
-        <div>Тариф: <b>${esc(fmtTierName(ux.subscriptionTier))}</b> • ИИ токены: <b>${Number(ux.aiTokensUsed||0).toLocaleString('ru-RU')}</b> (бонус: +${Number(ux.aiTokensBonus||0).toLocaleString('ru-RU')})</div>
+        <div>Тариф: <b>${_tierTapHtml(ux.subscriptionTier, false)}</b> • ИИ токены: <b>${Number(ux.aiTokensUsed||0).toLocaleString('ru-RU')}</b> (бонус: +${Number(ux.aiTokensBonus||0).toLocaleString('ru-RU')})</div>
         <div>Код безопасности: <b style="color:var(--cyan);font-family:monospace">${esc(ux.securityCode||'—')}</b></div>
         <div>Устройство: <b>${esc(ux.deviceModel||'—')} (${esc(ux.deviceOs||'—')})</b></div>
         <div>Wi-Fi: <b>${esc(ux.lastWifiSsid||'—')}</b></div>
@@ -18879,6 +19159,7 @@ async function renderAdminSpecialSection(container){
               <b>Тариф ${t==='NONE'?'FREE':t}</b>
               <div class="row"><input id="scTok_${t}" type="number" min="0" class="inp" title="Токены/мес (0 = откл)" placeholder="Токены/мес" value="${c.tokenLimit??0}"/><input id="scCpc_${t}" type="number" min="0" class="inp" title="Токенов за 1 монету (0 = откл)" placeholder="Ток./монета" value="${c.tokensPerCoin??0}"/></div>
               <div class="row"><input id="scPho_${t}" type="number" min="0" class="inp" title="Фото/день (0 = откл)" placeholder="Фото/день" value="${c.dailyPhotoLimit??0}"/><input id="scRub_${t}" type="number" min="0" class="inp" title="Цена ₽/мес" placeholder="Цена ₽" value="${c.monthlyRubPrice??0}"/></div>
+              <div class="row"><span class="muted" style="font-size:12px;flex:1">Бонус монет в день (0 = нет):</span><input id="scDaily_${t}" type="number" min="0" class="inp" style="max-width:110px" title="Ежедневный бонус монет" placeholder="Мон./день" value="${c.dailyCoins??(t==='ULTRA'?3:(t==='PLUS'?1:0))}"/></div>
               ${t!=='NONE'?`<div class="row"><input id="scD3_${t}" type="number" min="0" max="99" class="inp" title="Скидка за 3 мес (%)" placeholder="Скидка 3м %" value="${c.discount3mPercent??0}"/><input id="scD6_${t}" type="number" min="0" max="99" class="inp" title="Скидка за 6 мес (%)" placeholder="Скидка 6м %" value="${c.discount6mPercent??0}"/></div>`:''}
               <div class="row">
                 <label class="row" style="flex:1;cursor:pointer"><span>Безлим. ток.</span>${renderToggleHtml(`id="scUnl_${t}"`, !!c.unlimitedTokens)}</label>
@@ -18989,6 +19270,7 @@ function saveAdmSubConfig(){
     cfg[t].tokensPerCoin = Math.round(numOr('scCpc_'+t, Number(prev.tokensPerCoin ?? 0)));
     cfg[t].dailyPhotoLimit = Math.round(numOr('scPho_'+t, Number(prev.dailyPhotoLimit ?? 0)));
     cfg[t].monthlyRubPrice = numOr('scRub_'+t, Number(prev.monthlyRubPrice ?? 0));
+    cfg[t].dailyCoins = Math.round(numOr('scDaily_'+t, Number(prev.dailyCoins ?? (t==='ULTRA'?3:(t==='PLUS'?1:0)))));
     if (t !== 'NONE') {
       cfg[t].discount3mPercent = Math.min(99, Math.round(numOr('scD3_'+t, Number(prev.discount3mPercent ?? 0))));
       cfg[t].discount6mPercent = Math.min(99, Math.round(numOr('scD6_'+t, Number(prev.discount6mPercent ?? 0))));
