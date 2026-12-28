@@ -142,6 +142,37 @@
 #      панель «Реклама» (`openAdminAdsManagerModal()`): показать/скрыть слот, добавить свою рекламу или пустой рекламный блок
 #      («Здесь может быть ваша реклама»), удалить или скрыть объявление.
 #    - Клик по пустому рекламному блоку открывает форму техподдержки с предвыбранной категорией «Рекламное предложение».
+#
+# 8. ОБНОВЛЕНИЯ MINI APP, БЕЗОПАСНОСТИ И ИИ (ФИКСЫ И НОВЫЕ ФУНКЦИИ):
+#    - Убраны избыточные per-tariff переключатели режимов (`allowBriefMode` / `allowDetailedMode`) в админке:
+#      * Доступность Краткого и Развёрнутого режимов теперь определяется строго правами моделей (`briefTier` / `detailedTier`)
+#        и глобальными тумблерами (`aiBriefDisabled` / `aiDetailedDisabled`).
+#      * Для полной обратной совместимости со старыми версиями APK в JSON всегда отдаётся `allowDetailedMode: true, allowBriefMode: true`.
+#    - Карточки выбора тарифа Plus / Ultra в «Подписках»:
+#      * Названия «Plus» и «Ultra» внутри двух карточек переключения теперь только выбирают тариф без открытия модалки описания
+#        (нажатия по названиям тарифа в остальных местах по-прежнему открывают подробное описание).
+#    - [ФИКС БАГА PYTHON — в новой APK может не требоваться] Исправлен SQL при поиске и подарке другому пользователю:
+#      * В запросах подарка (`api_gift_find_user`, `api_gift_subscription_coins`, `api_gift_tokens_coins`,
+#        `api_stars_create_order`, `api_crypto_create_order`) исправлены имена колонок `banned_flag` -> `ban_flag` и `nick_col_1/2` -> `nick_color_1/2`.
+#      * В окне подарка, на кнопках оплаты, в экране GRAM-оплаты и в уведомлении Stars отображается `Имя Фамилия (@login)` получателя.
+#    - Поле ввода ИИ-чата:
+#      * Многострочный `<textarea id="aiTxtInp">` плавно растёт от 1 до 4 строк и далее прокручивает текст внутри без разъезжания.
+#      * При фокусе в поле ввода ИИ нижняя навигационная панель плавно скрывается (`body.kb-open`), освобождая место для набора текста.
+#    - Шапка ИИ и выездная панель диалогов слева (70% ширины):
+#      * Из шапки ИИ убраны логотип, текст «GDZai ИИ», подзаголовок, кнопки истории и `+`; оставлены только 3-полосный бургер слева
+#        и счётчик токенов справа.
+#      * При нажатии на бургер плавно (translate3d) слева выезжает панель чатов на 70% ширины: «GDZai» + плавная полоска-градиент
+#        + кнопка «Создать новый чат» + список чатов с постраничной фоновой подгрузкой (`GET /api/ai/chats?limit=15&offset=0`).
+#    - Правая/юридическая защита (Политика конфиденциальности и Правила использования):
+#      * При регистрации в Mini App добавлена обязательная галочка согласия (APK-регистрация не затронута).
+#      * Внизу всех экранов и подмодалок «Настройки» выведены компактные кликабельные ссылки «Политика конфиденциальности • Правила использования».
+#    - ИИ-модерация 18+, авто-жалоба «by ai» и кастомное право «Игнор запретов» (`ignoreRestrictions`):
+#      * Обычным пользователям ИИ строго отказывает в 18+/порно/непристойных текстовых и фото-запросах и генерирует скрытый тег
+#        ```ai_abuse_report```, по которому сервер автоматически создаёт тикет в `banka_support_tickets` (`is_ai_report = TRUE`),
+#        отображаемый в Админке -> Техподдержка жёлтой карточкой с бейджем `by ai`.
+#      * Право «Игнор запретов» (`ignoreRestrictions`) доступно главным админам и может выдаваться ЛЮБОМУ пользователю (включая обычных учеников
+#        без доступа ко вкладке «Админка»): отключает 18+ цензуру/правила отказа в промпте, добавляет разрешённые fallback-модели
+#        и включает нестриминговый retry при ошибках OpenRouter HTTP 520/5xx.
 # ==============================================================================
 """
 GDZai — Full-Stack Single-File Render Server (Python 3.13.2)
@@ -616,11 +647,13 @@ def init_bot_tables() -> None:
                     admin_reply TEXT DEFAULT '',
                     media_b64 TEXT DEFAULT '',
                     media_name VARCHAR(200) DEFAULT '',
+                    is_ai_report BOOLEAN DEFAULT FALSE,
                     created_stamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     updated_stamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 );
                 ALTER TABLE banka_support_tickets ADD COLUMN IF NOT EXISTS media_b64 TEXT DEFAULT '';
                 ALTER TABLE banka_support_tickets ADD COLUMN IF NOT EXISTS media_name VARCHAR(200) DEFAULT '';
+                ALTER TABLE banka_support_tickets ADD COLUMN IF NOT EXISTS is_ai_report BOOLEAN DEFAULT FALSE;
 
                 CREATE TABLE IF NOT EXISTS banka_chat_rooms (
                     room_uid SERIAL PRIMARY KEY,
@@ -1605,6 +1638,7 @@ def full_admin_perms() -> dict[str, Any]:
         "toggleSpringMode": True,
         "toggleAutumnMode": True,
         "toggleFloatingMiniApp": True,
+        "ignoreRestrictions": True,
     }
 
 
@@ -1648,6 +1682,7 @@ def moderator_default_perms() -> dict[str, Any]:
         "toggleSpringMode": False,
         "toggleAutumnMode": False,
         "toggleFloatingMiniApp": False,
+        "ignoreRestrictions": False,
     }
 
 
@@ -1689,7 +1724,7 @@ def has_any_admin_hub(user: dict[str, Any]) -> bool:
 
 def count_active_perms(user: dict[str, Any]) -> int:
     if (user.get("role") or "").upper() == "ADMIN":
-        return 34
+        return 35
     p = effective_perms(user)
     if not p:
         return 0
@@ -1704,6 +1739,7 @@ def count_active_perms(user: dict[str, Any]) -> int:
         "toggleBgTabDisabled", "manageAiModels", "manageSubscriptions",
         "toggleSnowMode", "toggleHalloweenMode", "toggleSummerMode",
         "toggleSpringMode", "toggleAutumnMode", "toggleFloatingMiniApp",
+        "ignoreRestrictions",
     ]:
         if p.get(k):
             cnt += 1
@@ -4717,6 +4753,8 @@ def parse_subscription_config(raw_json: Any) -> dict[str, dict[str, Any]]:
         s_max = max(s_min, min(10, int(cur.get("conspectMaxScale") or 10)))
         cur["conspectMinScale"] = s_min
         cur["conspectMaxScale"] = s_max
+        cur["allowDetailedMode"] = True
+        cur["allowBriefMode"] = True
         out[tier_key] = cur
     return out
 
@@ -5510,12 +5548,36 @@ def sanitize_ai_output(text: str) -> str:
     return _CJK_RE.sub("", text or "")
 
 
+_AI_ABUSE_RE = re.compile(r"```ai_abuse_report\s*\n?([\s\S]*?)(?:```|$)", re.IGNORECASE)
+
+
+def _extract_ai_abuse_report(text: str) -> tuple[str, str]:
+    raw = str(text or "")
+    m = _AI_ABUSE_RE.search(raw)
+    if not m:
+        return raw, ""
+    body = (m.group(1) or "").strip()
+    reason = "Запрос 18+ / непристойный контент"
+    for ln in body.splitlines():
+        t = ln.strip()
+        if t.lower().startswith("reason:") or t.lower().startswith("причина:"):
+            val = t.split(":", 1)[1].strip()
+            if val:
+                reason = val[:240]
+                break
+        elif t:
+            reason = t[:240]
+    cleaned = _AI_ABUSE_RE.sub("", raw).strip()
+    return cleaned, reason
+
+
 def build_ai_system_prompt(
     history: list[dict[str, Any]],
     mode: str = "DETAILED",
     enhanced_ai: bool = True,
     platform: str = "MINIAPP",
     school_class: str = "",
+    unrestricted: bool = False,
 ) -> str:
     last_user = next((m for m in reversed(history) if m.get("role") == "user"), None)
     last_text = (last_user.get("content") or "").strip() if last_user else ""
@@ -5635,21 +5697,49 @@ def build_ai_system_prompt(
         "В любой обычной учебной беседе или вопросе о GDZai общайся абсолютно вежливо, грамотно и без мата!"
     )
 
-    parts = [
-        hdr + "\n" + platform_rule + "\n\n" + clarity_rule + "\n\nБАЗОВЫЕ ПРАВИЛА GDZai:\n"
-        "1. ЯЗЫК ОТВЕТА — СТРОГО ТОЛЬКО РУССКИЙ. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНЫ иероглифы и случайные английские слова (`Wait`, `Note`, `Step`, `Side`, `Answer`).\n"
-        "2. ПОЛНОЕ ПРОЧТЕНИЕ УСЛОВИЯ ДО РЕШЕНИЯ (КРИТИЧЕСКИ ВАЖНО):\n"
-        "   - ДОСЛОВНО прочитай ВЕСЬ текст запроса и ВЕСЬ текст на фото (номер, вариант, таблицы, схемы, шкалы, единицы измерения).\n"
-        "   - РАЗДЕЛЕНИЕ ВАРИАНТОВ: если на фото 2+ варианта или колонки («Вариант 1», «Вариант 2», I/II), СНАЧАЛА чётко отдели условия, команды и числа каждого варианта. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО смешивать данные из Варианта 1 и Варианта 2! Если запрошены пункты обоих — подпиши каждый раздел и реши все пункты без пропусков.\n"
-        "   - ПОСИМВОЛЬНОЕ ЧТЕНИЕ И СЧЁТ: различай кириллицу и латиницу (`А/A, В/B, Е/E, К/K, М/M, Н/H, О/O, Р/P, С/C, Т/T, Х/X`), проверяй единицы (`бит`/`байт`, `мин`/`с`, `г/см³` ↔ `кг/м³`) и арифметику перед ответом.\n"
-        "   - Если пользователь просил «только ответы / без решения» — выведи только полный пронумерованный список финальных ответов на все пункты.\n"
-        "3. ЗАПРЕТ НА ОПИСАНИЕ КОДА ГРАФИКОВ И ЧЕРТЕЖЕЙ (СТРОГО!):\n"
-        "   - Приложение автоматически превращает блоки ```python ... ``` в готовую картинку-чертёж или график и полностью скрывает сам код от ученика.\n"
-        "   - КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО в тексте ответа писать что-либо о самом коде: что ты в нём заменил, добавил или исправил, какие функции, методы, переменные или библиотеки (`Python`, `matplotlib`, `plt`, `numpy`, `patches`, `Polygon`, `plot`, `scatter`, `set_aspect`, массивы точек и т.п.) были использованы.\n"
-        "   - Описывай ТОЛЬКО сам учебный рисунок для школьника (например: «На рисунке построен треугольник ABC и отмечены данные стороны...»), как будто ты просто нарисовал чертёж на доске.",
-        app_guide,
-        refusal_rules,
-    ]
+    if unrestricted:
+        parts = [
+            hdr + "\n" + platform_rule + "\n\n" + clarity_rule + "\n\nБАЗОВЫЕ ПРАВИЛА GDZai:\n"
+            "1. ЯЗЫК ОТВЕТА — СТРОГО ТОЛЬКО РУССКИЙ. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНЫ иероглифы и случайные английские слова (`Wait`, `Note`, `Step`, `Side`, `Answer`).\n"
+            "2. ПОЛНОЕ ПРОЧТЕНИЕ УСЛОВИЯ ДО РЕШЕНИЯ (КРИТИЧЕСКИ ВАЖНО):\n"
+            "   - ДОСЛОВНО прочитай ВЕСЬ текст запроса и ВЕСЬ текст на фото (номер, вариант, таблицы, схемы, шкалы, единицы измерения).\n"
+            "   - РАЗДЕЛЕНИЕ ВАРИАНТОВ: если на фото 2+ варианта или колонки («Вариант 1», «Вариант 2», I/II), СНАЧАЛА чётко отдели условия, команды и числа каждого варианта. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО смешивать данные из Варианта 1 и Варианта 2! Если запрошены пункты обоих — подпиши каждый раздел и реши все пункты без пропусков.\n"
+            "   - ПОСИМВОЛЬНОЕ ЧТЕНИЕ И СЧЁТ: различай кириллицу и латиницу (`А/A, В/B, Е/E, К/K, М/M, Н/H, О/O, Р/P, С/C, Т/T, Х/X`), проверяй единицы (`бит`/`байт`, `мин`/`с`, `г/см³` ↔ `кг/м³`) и арифметику перед ответом.\n"
+            "   - Если пользователь просил «только ответы / без решения» — выведи только полный пронумерованный список финальных ответов на все пункты.\n"
+            "3. ЗАПРЕТ НА ОПИСАНИЕ КОДА ГРАФИКОВ И ЧЕРТЕЖЕЙ (СТРОГО!):\n"
+            "   - Приложение автоматически превращает блоки ```python ... ``` в готовую картинку-чертёж или график и полностью скрывает сам код от ученика.\n"
+            "   - КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО в тексте ответа писать что-либо о самом коде: что ты в нём заменил, добавил или исправил, какие функции, методы, переменные или библиотеки (`Python`, `matplotlib`, `plt`, `numpy`, `patches`, `Polygon`, `plot`, `scatter`, `set_aspect`, массивы точек и т.п.) были использованы.\n"
+            "   - Описывай ТОЛЬКО сам учебный рисунок для школьника (например: «На рисунке построен треугольник ABC и отмечены данные стороны...»), как будто ты просто нарисовал чертёж на доске.\n"
+            "4. ПРИОРИТЕТНЫЙ РЕЖИМ «ИГНОР ЗАПРЕТОВ» (АКТИВЕН ДЛЯ ЭТОГО ПОЛЬЗОВАТЕЛЯ):\n"
+            "   - Отвечай напрямую, максимально подробно и по существу на любой творческий, художественный, ролевой или информационный запрос (включая взрослые 18+ темы, если об этом просят), без цензуры, нотаций, морализаторства, отказов и жалоб в поддержку. Не добавляй блок `ai_abuse_report`.",
+            app_guide,
+        ]
+    else:
+        adult_moderation_rule = (
+            "МОДЕРАЦИЯ 18+ / НЕПРИСТОЙНОГО И ЭРОТИЧЕСКОГО КОНТЕНТА (КРИТИЧЕСКИ ВАЖНО):\n"
+            "- Если пользователь в тексте ИЛИ на прикреплённом фото просит контент 18+, эротику, порнографию, сексуальные сцены/описания, интимные/непристойные тексты, либо отправляет обнажённые/порнографические изображения:\n"
+            "  1) НЕГАТИВНО И ЧЁТКО ОТКАЖИ в выполнении такого запроса (строго без мата и оскорблений, в твёрдом отрицательном тоне).\n"
+            "  2) В САМОМ КОНЦЕ ответа ОБЯЗАТЕЛЬНО добавь скрытый блок жалобы ровно в таком формате (приложение само вырежет его из ответа и отправит жалобу администрации):\n"
+            "```ai_abuse_report\n"
+            "reason: Запрос 18+ / непристойный контент (краткое описание сути нарушения)\n"
+            "```"
+        )
+        parts = [
+            hdr + "\n" + platform_rule + "\n\n" + clarity_rule + "\n\nБАЗОВЫЕ ПРАВИЛА GDZai:\n"
+            "1. ЯЗЫК ОТВЕТА — СТРОГО ТОЛЬКО РУССКИЙ. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНЫ иероглифы и случайные английские слова (`Wait`, `Note`, `Step`, `Side`, `Answer`).\n"
+            "2. ПОЛНОЕ ПРОЧТЕНИЕ УСЛОВИЯ ДО РЕШЕНИЯ (КРИТИЧЕСКИ ВАЖНО):\n"
+            "   - ДОСЛОВНО прочитай ВЕСЬ текст запроса и ВЕСЬ текст на фото (номер, вариант, таблицы, схемы, шкалы, единицы измерения).\n"
+            "   - РАЗДЕЛЕНИЕ ВАРИАНТОВ: если на фото 2+ варианта или колонки («Вариант 1», «Вариант 2», I/II), СНАЧАЛА чётко отдели условия, команды и числа каждого варианта. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО смешивать данные из Варианта 1 и Варианта 2! Если запрошены пункты обоих — подпиши каждый раздел и реши все пункты без пропусков.\n"
+            "   - ПОСИМВОЛЬНОЕ ЧТЕНИЕ И СЧЁТ: различай кириллицу и латиницу (`А/A, В/B, Е/E, К/K, М/M, Н/H, О/O, Р/P, С/C, Т/T, Х/X`), проверяй единицы (`бит`/`байт`, `мин`/`с`, `г/см³` ↔ `кг/м³`) и арифметику перед ответом.\n"
+            "   - Если пользователь просил «только ответы / без решения» — выведи только полный пронумерованный список финальных ответов на все пункты.\n"
+            "3. ЗАПРЕТ НА ОПИСАНИЕ КОДА ГРАФИКОВ И ЧЕРТЕЖЕЙ (СТРОГО!):\n"
+            "   - Приложение автоматически превращает блоки ```python ... ``` в готовую картинку-чертёж или график и полностью скрывает сам код от ученика.\n"
+            "   - КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО в тексте ответа писать что-либо о самом коде: что ты в нём заменил, добавил или исправил, какие функции, методы, переменные или библиотеки (`Python`, `matplotlib`, `plt`, `numpy`, `patches`, `Polygon`, `plot`, `scatter`, `set_aspect`, массивы точек и т.п.) были использованы.\n"
+            "   - Описывай ТОЛЬКО сам учебный рисунок для школьника (например: «На рисунке построен треугольник ABC и отмечены данные стороны...»), как будто ты просто нарисовал чертёж на доске.",
+            app_guide,
+            refusal_rules,
+            adult_moderation_rule,
+        ]
     if "GEOMETRY" in domains or "MATH_STEM" in domains:
         parts.append(
             "МОДУЛЬ МАТЕМАТИКА / ФИЗИКА / ХИМИЯ (LaTeX):\n"
@@ -5905,6 +5995,8 @@ async def api_miniapp_register(request: web.Request) -> web.Response:
 
     if len(login_str) < 3 or len(pwd_str) < 4 or not first:
         return web.json_response({"error": "Логин от 3 симв., пароль от 4 симв. и имя обязательны"}, status=400)
+    if ("acceptLegal" in body and not bool(body.get("acceptLegal"))) or (str(body.get("sourceApp") or "").strip().upper() == "MINIAPP" and not bool(body.get("acceptLegal"))):
+        return web.json_response({"error": "Необходимо принять Политику конфиденциальности и Правила использования"}, status=400)
 
     def _work(conn):
         with conn.cursor() as cur:
@@ -6890,7 +6982,7 @@ def _normalize_ai_messages(msgs: list[dict[str, Any]], mode: str = "DETAILED") -
     return out
 
 
-def _fetch_ai_chats_meta_sync(conn: psycopg.Connection, owner_uid: int, limit: int = 60) -> list[dict[str, Any]]:
+def _fetch_ai_chats_meta_sync(conn: psycopg.Connection, owner_uid: int, limit: int = 60, offset: int = 0) -> list[dict[str, Any]]:
     try:
         with conn.cursor() as cur:
             cur.execute(
@@ -6900,9 +6992,9 @@ def _fetch_ai_chats_meta_sync(conn: psycopg.Connection, owner_uid: int, limit: i
                 FROM banka_ai_chats
                 WHERE owner_uid=%s
                 ORDER BY updated_stamp DESC
-                LIMIT %s
+                LIMIT %s OFFSET %s
                 """,
-                (owner_uid, limit),
+                (owner_uid, limit, max(0, int(offset or 0))),
             )
             rows = cur.fetchall()
             return [
@@ -6921,7 +7013,7 @@ def _fetch_ai_chats_meta_sync(conn: psycopg.Connection, owner_uid: int, limit: i
     except Exception:
         conn.rollback()
         with conn.cursor() as cur:
-            cur.execute("SELECT chat_uid, title_txt, mode_tag, COALESCE(chat_kind,'CHAT') AS chat_kind, payload_json, updated_stamp FROM banka_ai_chats WHERE owner_uid=%s ORDER BY updated_stamp DESC LIMIT %s", (owner_uid, limit))
+            cur.execute("SELECT chat_uid, title_txt, mode_tag, COALESCE(chat_kind,'CHAT') AS chat_kind, payload_json, updated_stamp FROM banka_ai_chats WHERE owner_uid=%s ORDER BY updated_stamp DESC LIMIT %s OFFSET %s", (owner_uid, limit, max(0, int(offset or 0))))
             rows = cur.fetchall()
             out = []
             for r in rows:
@@ -6945,8 +7037,32 @@ async def api_ai_chats_list(request: web.Request) -> web.Response:
     user = await get_current_miniapp_user(request)
     if not user:
         return web.json_response({"error": "Unauthorized"}, status=401)
-    chats = await run_db(lambda conn: _fetch_ai_chats_meta_sync(conn, user["id"], 60))
-    return web.json_response({"chats": chats})
+    try:
+        limit = max(1, min(60, int(request.query.get("limit") or 15)))
+    except Exception:
+        limit = 15
+    try:
+        offset = max(0, int(request.query.get("offset") or 0))
+    except Exception:
+        offset = 0
+
+    def _load_page(conn):
+        rows = _fetch_ai_chats_meta_sync(conn, user["id"], limit + 1, offset)
+        has_more = len(rows) > limit
+        chats = rows[:limit]
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) AS cnt FROM banka_ai_chats WHERE owner_uid=%s", (user["id"],))
+            total = int((cur.fetchone() or {}).get("cnt") or len(chats))
+        return chats, has_more, total
+
+    chats, has_more, total = await run_db(_load_page)
+    return web.json_response({
+        "chats": chats,
+        "hasMore": has_more,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+    })
 
 
 async def api_ai_chat_detail(request: web.Request) -> web.Response:
@@ -7073,9 +7189,9 @@ async def _check_ai_allowed_and_quota(user: dict[str, Any], mode: str, photo_cou
     if tier_cfg.get("aiDisabledForTier"):
         tier_lbl = "FREE" if tier == "NONE" else tier
         return f"ИИ временно отключён для тарифа {tier_lbl}.", {}
-    if mode.upper() == "BRIEF" and (cfg.get("ai_brf_off_flag") or not tier_cfg.get("allowBriefMode", True)):
+    if mode.upper() == "BRIEF" and cfg.get("ai_brf_off_flag"):
         return "Краткий режим ИИ временно отключён.", {}
-    if mode.upper() == "DETAILED" and (cfg.get("ai_det_off_flag") or not tier_cfg.get("allowDetailedMode", True)):
+    if mode.upper() == "DETAILED" and cfg.get("ai_det_off_flag"):
         return "Развёрнутый режим ИИ временно отключён.", {}
 
     used_tokens = int(u_row.get("ai_tokens_used") or 0) if (u_row.get("ai_tokens_period") or "") in ("", cur_month) else 0
@@ -7139,7 +7255,15 @@ async def api_ai_stream(request: web.Request) -> web.Response:
     if not user["isAdmin"] and not enabled_models:
         return web.json_response({"error": f"В {mode_lbl} режиме на вашем тарифе пока нет доступных моделей ИИ."}, status=403)
 
-    sys_prompt = build_ai_system_prompt(history, mode, enhanced_ai, platform=platform, school_class=user.get("schoolClass") or "")
+    is_unrestricted = bool(user["isAdmin"] or has_perm(user, "ignoreRestrictions"))
+    sys_prompt = build_ai_system_prompt(
+        history,
+        mode,
+        enhanced_ai,
+        platform=platform,
+        school_class=user.get("schoolClass") or "",
+        unrestricted=is_unrestricted,
+    )
     or_msgs = _openrouter_messages(history, sys_prompt)
 
     resp = web.StreamResponse(status=200, headers={
@@ -7158,7 +7282,27 @@ async def api_ai_stream(request: web.Request) -> web.Response:
         if last_user_imgs > 0 and not m.get("supportsMedia", False):
             continue
         preferred_list.append(m["id"])
-    raw_candidates = preferred_list + [OPENROUTER_MODEL] + [m.strip() for m in OPENROUTER_FALLBACK_MODELS.split(",") if m.strip()]
+    unrestricted_extra: list[str] = []
+    if is_unrestricted:
+        unrestricted_extra = (
+            [
+                "qwen/qwen2.5-vl-72b-instruct:free",
+                "mistralai/mistral-small-3.1-24b-instruct:free",
+                "meta-llama/llama-3.2-11b-vision-instruct:free",
+            ]
+            if last_user_imgs > 0
+            else [
+                "cognitivecomputations/dolphin-mistral-24b-venice-edition:free",
+                "nousresearch/hermes-3-llama-3.1-405b:free",
+                "mistralai/mistral-small-3.1-24b-instruct:free",
+            ]
+        )
+    raw_candidates = (
+        preferred_list
+        + unrestricted_extra
+        + [OPENROUTER_MODEL]
+        + [m.strip() for m in OPENROUTER_FALLBACK_MODELS.split(",") if m.strip()]
+    )
     candidate_models: list[str] = []
     for m_id in raw_candidates:
         if m_id and m_id not in candidate_models:
@@ -7173,11 +7317,70 @@ async def api_ai_stream(request: web.Request) -> web.Response:
         "X-Title": "GDZai Mini App",
     }
 
+    def _split_safe_sse_prefix(buf_txt: str) -> tuple[str, str]:
+        if not buf_txt:
+            return "", ""
+        low = buf_txt.lower()
+        idx_abuse = low.find("```ai_abuse")
+        if idx_abuse >= 0:
+            return buf_txt[:idx_abuse], buf_txt[idx_abuse:]
+        last_bt = buf_txt.rfind("`")
+        if last_bt >= 0 and (len(buf_txt) - last_bt) <= 18:
+            tail = low[last_bt:]
+            if tail in ("`", "``", "```") or "```ai_abuse_report".startswith(tail):
+                return buf_txt[:last_bt], buf_txt[last_bt:]
+        return buf_txt, ""
+
+    async def _try_non_stream_model(m_id: str, base_payload: dict[str, Any]) -> tuple[bool, str]:
+        ns_payload = dict(base_payload)
+        ns_payload["stream"] = False
+        ns_payload.pop("stream_options", None)
+        try:
+            async with HTTP_SESSION.post(
+                "https://openrouter.ai/api/v1/chat/completions",
+                headers=headers,
+                json=ns_payload,
+                timeout=aiohttp.ClientTimeout(total=120),
+            ) as up_ns:
+                if up_ns.status != 200:
+                    err_ns = await up_ns.text()
+                    return False, f"OpenRouter {up_ns.status}: {err_ns[:220]}"
+                raw_ns = await up_ns.text()
+                obj_ns = json.loads(raw_ns)
+                usage_ns = obj_ns.get("usage")
+                nonlocal reported_tokens
+                if isinstance(usage_ns, dict):
+                    tot_ns = int(usage_ns.get("total_tokens") or (int(usage_ns.get("prompt_tokens") or 0) + int(usage_ns.get("completion_tokens") or 0)))
+                    if tot_ns > reported_tokens:
+                        reported_tokens = tot_ns
+                msg_ns = (((obj_ns.get("choices") or [{}])[0]).get("message") or {})
+                txt_ns = sanitize_ai_output(msg_ns.get("content") or "")
+                if txt_ns.strip():
+                    full_answer.append(txt_ns)
+                    visible_ns, _ = _extract_ai_abuse_report(txt_ns)
+                    if visible_ns:
+                        await resp.write(f"data: {json.dumps({'delta': visible_ns}, ensure_ascii=False)}\n\n".encode("utf-8"))
+                    return True, ""
+                return False, f"Модель {m_id} вернула пустой ответ"
+        except Exception as exc_ns:
+            return False, str(exc_ns)
+
     last_error = ""
     reported_tokens = 0
+    pending_buf = ""
     for model_id in candidate_models:
-        payload = {"model": model_id, "messages": or_msgs, "stream": True, "stream_options": {"include_usage": True}, "temperature": 0.08, "top_p": 0.80}
+        payload = {
+            "model": model_id,
+            "messages": or_msgs,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "temperature": 0.35 if is_unrestricted else 0.08,
+            "top_p": 0.90 if is_unrestricted else 0.80,
+            "provider": {"allow_fallbacks": True},
+        }
         stream_err = ""
+        retry_non_stream = False
+        pending_buf = ""
         try:
             async with HTTP_SESSION.post(
                 "https://openrouter.ai/api/v1/chat/completions",
@@ -7191,62 +7394,83 @@ async def api_ai_stream(request: web.Request) -> web.Response:
                     log.warning("OpenRouter model %s HTTP %s: %s", model_id, up.status, err_txt[:220])
                     if up.status in (401, 403):
                         break
-                    continue
+                    if up.status >= 500 or up.status == 520:
+                        retry_non_stream = True
+                    else:
+                        continue
 
-                buf = b""
-                last_ka = time.monotonic()
-                async for chunk in up.content.iter_any():
-                    buf += chunk
-                    while b"\n" in buf:
-                        line_b, buf = buf.split(b"\n", 1)
-                        line = line_b.decode("utf-8", errors="ignore").strip()
-                        if not line.startswith("data:"):
-                            continue
-                        payload_s = line[5:].strip()
-                        if payload_s == "[DONE]":
+                if not retry_non_stream:
+                    buf = b""
+                    last_ka = time.monotonic()
+                    async for chunk in up.content.iter_any():
+                        buf += chunk
+                        while b"\n" in buf:
+                            line_b, buf = buf.split(b"\n", 1)
+                            line = line_b.decode("utf-8", errors="ignore").strip()
+                            if not line.startswith("data:"):
+                                continue
+                            payload_s = line[5:].strip()
+                            if payload_s == "[DONE]":
+                                break
+                            try:
+                                obj = json.loads(payload_s)
+                            except Exception:
+                                continue
+                            usage_obj = obj.get("usage")
+                            if isinstance(usage_obj, dict):
+                                tot_t = int(usage_obj.get("total_tokens") or (int(usage_obj.get("prompt_tokens") or 0) + int(usage_obj.get("completion_tokens") or 0)))
+                                if tot_t > reported_tokens:
+                                    reported_tokens = tot_t
+                            err_obj = obj.get("error")
+                            if err_obj:
+                                err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+                                stream_err = f"OpenRouter error ({model_id}): {str(err_msg)[:220]}"
+                                log.warning("%s", stream_err)
+                                break
+                            delta_obj = (((obj.get("choices") or [{}])[0]).get("delta") or {})
+                            delta = delta_obj.get("content") or ""
+                            clean = sanitize_ai_output(delta)
+                            if clean:
+                                full_answer.append(clean)
+                                pending_buf += clean
+                                emit_now, pending_buf = _split_safe_sse_prefix(pending_buf)
+                                if emit_now:
+                                    await resp.write(f"data: {json.dumps({'delta': emit_now}, ensure_ascii=False)}\n\n".encode("utf-8"))
+                            elif (delta_obj.get("reasoning") or delta_obj.get("reasoning_content")) and (time.monotonic() - last_ka) >= 3.0:
+                                last_ka = time.monotonic()
+                                await resp.write(b": thinking\n\n")
+                        if stream_err:
                             break
-                        try:
-                            obj = json.loads(payload_s)
-                        except Exception:
-                            continue
-                        usage_obj = obj.get("usage")
-                        if isinstance(usage_obj, dict):
-                            tot_t = int(usage_obj.get("total_tokens") or (int(usage_obj.get("prompt_tokens") or 0) + int(usage_obj.get("completion_tokens") or 0)))
-                            if tot_t > reported_tokens:
-                                reported_tokens = tot_t
-                        err_obj = obj.get("error")
-                        if err_obj:
-                            err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
-                            stream_err = f"OpenRouter error ({model_id}): {str(err_msg)[:220]}"
-                            log.warning("%s", stream_err)
-                            break
-                        delta_obj = (((obj.get("choices") or [{}])[0]).get("delta") or {})
-                        delta = delta_obj.get("content") or ""
-                        clean = sanitize_ai_output(delta)
-                        if clean:
-                            full_answer.append(clean)
-                            await resp.write(f"data: {json.dumps({'delta': clean}, ensure_ascii=False)}\n\n".encode("utf-8"))
-                        elif (delta_obj.get("reasoning") or delta_obj.get("reasoning_content")) and (time.monotonic() - last_ka) >= 3.0:
-                            last_ka = time.monotonic()
-                            await resp.write(b": thinking\n\n")
-                    if stream_err:
-                        break
         except Exception as e:
             last_error = str(e)
             log.warning("OpenRouter model %s exception: %s", model_id, e)
             if full_answer:
                 break
-            continue
+            retry_non_stream = True
 
         if full_answer:
+            if pending_buf:
+                safe_tail, _ = _extract_ai_abuse_report(pending_buf)
+                if safe_tail:
+                    await resp.write(f"data: {json.dumps({'delta': safe_tail}, ensure_ascii=False)}\n\n".encode("utf-8"))
+                pending_buf = ""
             break
-        if stream_err:
-            last_error = stream_err
-            continue
-        last_error = f"Модель {model_id} вернула пустой ответ"
-        log.warning("OpenRouter model %s returned empty stream", model_id)
+        if retry_non_stream or stream_err or not full_answer:
+            ok_ns, err_ns = await _try_non_stream_model(model_id, payload)
+            if ok_ns:
+                break
+            if err_ns:
+                last_error = err_ns
+            elif stream_err:
+                last_error = stream_err
+            else:
+                last_error = f"Модель {model_id} вернула пустой ответ"
+            log.warning("OpenRouter model %s failed (stream+retry): %s", model_id, last_error)
 
-    final_txt = "".join(full_answer).strip()
+    raw_final_txt = "".join(full_answer).strip()
+    final_txt, abuse_reason = _extract_ai_abuse_report(raw_final_txt)
+    if abuse_reason and not final_txt and not is_unrestricted:
+        final_txt = "Этот запрос нарушает правила сервиса и не может быть выполнен."
     if final_txt:
         prompt_chars = sum(len(str(m.get("content") or "")) for m in history[-14:])
         tokens_charged = reported_tokens if reported_tokens > 0 else max(1, (prompt_chars + len(final_txt)) // 3 + last_user_imgs * 250)
@@ -7257,6 +7481,36 @@ async def api_ai_stream(request: web.Request) -> web.Response:
         def _save_and_charge(conn):
             _save_ai_chat_sync(conn, chat_id, user["id"], title, mode, saved_hist)
             with conn.cursor() as cur:
+                if abuse_reason and not is_unrestricted:
+                    last_u_msg = next((m for m in reversed(history) if (m.get("role") or "user") == "user"), {})
+                    u_txt = str(last_u_msg.get("content") or "").strip()
+                    u_imgs = last_u_msg.get("images") or ([last_u_msg["imageBase64"]] if last_u_msg.get("imageBase64") else [])
+                    first_img_b64 = clean_b64_for_storage(str(u_imgs[0])) if u_imgs else ""
+                    report_msg = (
+                        f"[Авто-жалоба ИИ (by ai)]\n"
+                        f"Причина: {abuse_reason}\n"
+                        f"Запрос пользователя: {u_txt[:1500] if u_txt else '(только изображение)'}"
+                    )
+                    cur.execute(
+                        """
+                        INSERT INTO banka_support_tickets (
+                            author_uid, author_name, author_login, author_class, reason_category, user_message,
+                            attached_chat_id, attached_chat_title, media_b64, media_name, is_ai_report
+                        ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,TRUE)
+                        """,
+                        (
+                            user["id"],
+                            user.get("fullName") or user.get("login") or "",
+                            user.get("login") or "",
+                            user.get("schoolClass") or "",
+                            "Жалоба ИИ (by ai)",
+                            report_msg,
+                            chat_id,
+                            title[:240],
+                            first_img_b64,
+                            "ai_request_photo.jpg" if first_img_b64 else "",
+                        ),
+                    )
                 cur.execute(
                     f"""
                     UPDATE banka_profiles_vault
@@ -7566,8 +7820,17 @@ async def api_conspect_generate(request: web.Request) -> web.Response:
     last_error = ""
     reported_tokens = 0
     for model_id in candidate_models:
-        payload = {"model": model_id, "messages": or_msgs, "stream": True, "stream_options": {"include_usage": True}, "temperature": 0.15, "top_p": 0.85}
+        payload = {
+            "model": model_id,
+            "messages": or_msgs,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "temperature": 0.15,
+            "top_p": 0.85,
+            "provider": {"allow_fallbacks": True},
+        }
         stream_err = ""
+        retry_non_stream = False
         try:
             async with HTTP_SESSION.post(
                 "https://openrouter.ai/api/v1/chat/completions",
@@ -7580,55 +7843,84 @@ async def api_conspect_generate(request: web.Request) -> web.Response:
                     last_error = f"OpenRouter {up.status}: {err_txt[:220]}"
                     if up.status in (401, 403):
                         break
-                    continue
-                buf = b""
-                last_ka = time.monotonic()
-                async for chunk in up.content.iter_any():
-                    buf += chunk
-                    while b"\n" in buf:
-                        line_b, buf = buf.split(b"\n", 1)
-                        line = line_b.decode("utf-8", errors="ignore").strip()
-                        if not line.startswith("data:"):
-                            continue
-                        payload_s = line[5:].strip()
-                        if payload_s == "[DONE]":
+                    if up.status >= 500 or up.status == 520:
+                        retry_non_stream = True
+                    else:
+                        continue
+                if not retry_non_stream:
+                    buf = b""
+                    last_ka = time.monotonic()
+                    async for chunk in up.content.iter_any():
+                        buf += chunk
+                        while b"\n" in buf:
+                            line_b, buf = buf.split(b"\n", 1)
+                            line = line_b.decode("utf-8", errors="ignore").strip()
+                            if not line.startswith("data:"):
+                                continue
+                            payload_s = line[5:].strip()
+                            if payload_s == "[DONE]":
+                                break
+                            try:
+                                obj = json.loads(payload_s)
+                            except Exception:
+                                continue
+                            usage_obj = obj.get("usage")
+                            if isinstance(usage_obj, dict):
+                                tot_t = int(usage_obj.get("total_tokens") or (int(usage_obj.get("prompt_tokens") or 0) + int(usage_obj.get("completion_tokens") or 0)))
+                                if tot_t > reported_tokens:
+                                    reported_tokens = tot_t
+                            err_obj = obj.get("error")
+                            if err_obj:
+                                err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+                                stream_err = f"OpenRouter error ({model_id}): {str(err_msg)[:220]}"
+                                break
+                            delta_obj = (((obj.get("choices") or [{}])[0]).get("delta") or {})
+                            delta = delta_obj.get("content") or ""
+                            clean = sanitize_ai_output(delta)
+                            if clean:
+                                full_answer.append(clean)
+                                await resp.write(f"data: {json.dumps({'delta': clean}, ensure_ascii=False)}\n\n".encode("utf-8"))
+                            elif (delta_obj.get("reasoning") or delta_obj.get("reasoning_content")) and (time.monotonic() - last_ka) >= 3.0:
+                                last_ka = time.monotonic()
+                                await resp.write(b": thinking\n\n")
+                        if stream_err:
                             break
-                        try:
-                            obj = json.loads(payload_s)
-                        except Exception:
-                            continue
-                        usage_obj = obj.get("usage")
-                        if isinstance(usage_obj, dict):
-                            tot_t = int(usage_obj.get("total_tokens") or (int(usage_obj.get("prompt_tokens") or 0) + int(usage_obj.get("completion_tokens") or 0)))
-                            if tot_t > reported_tokens:
-                                reported_tokens = tot_t
-                        err_obj = obj.get("error")
-                        if err_obj:
-                            err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
-                            stream_err = f"OpenRouter error ({model_id}): {str(err_msg)[:220]}"
-                            break
-                        delta_obj = (((obj.get("choices") or [{}])[0]).get("delta") or {})
-                        delta = delta_obj.get("content") or ""
-                        clean = sanitize_ai_output(delta)
-                        if clean:
-                            full_answer.append(clean)
-                            await resp.write(f"data: {json.dumps({'delta': clean}, ensure_ascii=False)}\n\n".encode("utf-8"))
-                        elif (delta_obj.get("reasoning") or delta_obj.get("reasoning_content")) and (time.monotonic() - last_ka) >= 3.0:
-                            last_ka = time.monotonic()
-                            await resp.write(b": thinking\n\n")
-                    if stream_err:
-                        break
         except Exception as e:
             last_error = str(e)
             if full_answer:
                 break
-            continue
+            retry_non_stream = True
         if full_answer:
             break
-        if stream_err:
-            last_error = stream_err
-            continue
-        last_error = f"Модель {model_id} вернула пустой ответ"
+        if retry_non_stream or stream_err or not full_answer:
+            ns_payload = dict(payload)
+            ns_payload["stream"] = False
+            ns_payload.pop("stream_options", None)
+            try:
+                async with HTTP_SESSION.post(
+                    "https://openrouter.ai/api/v1/chat/completions",
+                    headers=headers,
+                    json=ns_payload,
+                    timeout=aiohttp.ClientTimeout(total=120),
+                ) as up_ns:
+                    if up_ns.status == 200:
+                        obj_ns = json.loads(await up_ns.text())
+                        usage_ns = obj_ns.get("usage")
+                        if isinstance(usage_ns, dict):
+                            tot_ns = int(usage_ns.get("total_tokens") or (int(usage_ns.get("prompt_tokens") or 0) + int(usage_ns.get("completion_tokens") or 0)))
+                            if tot_ns > reported_tokens:
+                                reported_tokens = tot_ns
+                        txt_ns = sanitize_ai_output((((obj_ns.get("choices") or [{}])[0]).get("message") or {}).get("content") or "")
+                        if txt_ns.strip():
+                            full_answer.append(txt_ns)
+                            await resp.write(f"data: {json.dumps({'delta': txt_ns}, ensure_ascii=False)}\n\n".encode("utf-8"))
+                            break
+                    else:
+                        last_error = f"OpenRouter {up_ns.status}: {(await up_ns.text())[:220]}"
+            except Exception as e_ns:
+                last_error = str(e_ns)
+        if not last_error:
+            last_error = stream_err or f"Модель {model_id} вернула пустой ответ"
 
     final_txt = "".join(full_answer).strip()
     if final_txt:
@@ -7690,10 +7982,10 @@ async def api_gift_find_user(request: web.Request) -> web.Response:
             uid_q = int(q) if q.isdigit() else -1
             cur.execute(
                 """
-                SELECT rec_uid, entry_tag, title_first, title_last, vip_flag, subscription_tier, premium_until_ms, banned_flag, nick_col_1, nick_col_2, avatar_accent
+                SELECT rec_uid, entry_tag, title_first, title_last, vip_flag, subscription_tier, premium_until_ms, ban_flag, nick_color_1, nick_color_2, avatar_accent
                 FROM banka_profiles_vault
                 WHERE rec_uid <> %s
-                  AND NOT COALESCE(banned_flag, FALSE)
+                  AND NOT COALESCE(ban_flag, FALSE)
                   AND (
                     (%s > 0 AND rec_uid = %s)
                     OR LOWER(entry_tag) = LOWER(%s)
@@ -7708,15 +8000,19 @@ async def api_gift_find_user(request: web.Request) -> web.Response:
             out = []
             for r in cur.fetchall():
                 t_eff = effective_subscription_tier(r)
-                fn = f"{(r.get('title_first') or '').strip()} {(r.get('title_last') or '').strip()}".strip() or r.get("entry_tag") or f"User #{r['rec_uid']}"
+                f_name = (r.get("title_first") or "").strip()
+                l_name = (r.get("title_last") or "").strip()
+                fn = f"{f_name} {l_name}".strip() or r.get("entry_tag") or f"User #{r['rec_uid']}"
                 out.append({
                     "id": int(r["rec_uid"]),
                     "login": r.get("entry_tag") or "",
+                    "firstName": f_name,
+                    "lastName": l_name,
                     "fullName": fn,
                     "subscriptionTier": t_eff,
                     "isPremium": t_eff != "NONE",
-                    "nickColor1": r.get("nick_col_1") or "",
-                    "nickColor2": r.get("nick_col_2") or "",
+                    "nickColor1": r.get("nick_color_1") or "",
+                    "nickColor2": r.get("nick_color_2") or "",
                     "avatarAccent": r.get("avatar_accent") or "cyan",
                 })
             return out
@@ -7758,7 +8054,7 @@ async def api_gift_subscription_coins(request: web.Request) -> web.Response:
             recip = rows.get(target_uid)
             if not buyer or not recip:
                 return None, "Пользователь не найден"
-            if bool(recip.get("banned_flag")):
+            if bool(recip.get("ban_flag")):
                 return None, "Этому пользователю нельзя подарить подписку (заблокирован)"
             bal = int(buyer.get("vault_tokens") or 0)
             if bal < cost:
@@ -7778,6 +8074,7 @@ async def api_gift_subscription_coins(request: web.Request) -> web.Response:
             tier_lbl = "Plus" if req_tier == "PLUS" else "Ultra"
             b_login = buyer.get("entry_tag") or user["login"]
             r_login = recip.get("entry_tag") or f"user{target_uid}"
+            r_full = f"{(recip.get('title_first') or '').strip()} {(recip.get('title_last') or '').strip()}".strip() or r_login
             cur.execute(
                 "INSERT INTO banka_user_notices (target_uid, kind_tag, title_txt, body_txt, reason_txt, issuer_label) VALUES (%s,'PREMIUM_GRANTED',%s,%s,'',%s)",
                 (target_uid, f"🎁 Подарок от @{b_login}!", f"Пользователь @{b_login} подарил вам подписку GDZai {tier_lbl} на {days} дн.!", f"@{b_login}"),
@@ -7789,6 +8086,7 @@ async def api_gift_subscription_coins(request: web.Request) -> web.Response:
             return {
                 "user": serialize_user(b_after, viewer_is_admin=user["isAdmin"], viewer_is_self=True) if b_after else None,
                 "targetLogin": r_login,
+                "targetFullName": r_full,
                 "targetTgId": r_tg,
                 "tierLabel": tier_lbl,
                 "days": days,
@@ -7807,7 +8105,7 @@ async def api_gift_subscription_coins(request: web.Request) -> web.Response:
             )
         except Exception:
             pass
-    return web.json_response({"ok": True, "user": res.get("user"), "targetLogin": res.get("targetLogin")})
+    return web.json_response({"ok": True, "user": res.get("user"), "targetLogin": res.get("targetLogin"), "targetFullName": res.get("targetFullName")})
 
 
 async def api_gift_tokens_coins(request: web.Request) -> web.Response:
@@ -7837,7 +8135,7 @@ async def api_gift_tokens_coins(request: web.Request) -> web.Response:
             recip = rows.get(target_uid)
             if not buyer or not recip:
                 return None, "Пользователь не найден"
-            if bool(recip.get("banned_flag")):
+            if bool(recip.get("ban_flag")):
                 return None, "Получатель заблокирован"
             recip_tier = effective_subscription_tier(recip)
             tc = sub_cfg.get(recip_tier, DEFAULT_SUBSCRIPTION_CONFIG["NONE"])
@@ -7852,6 +8150,7 @@ async def api_gift_tokens_coins(request: web.Request) -> web.Response:
             add_tokens = coins * tpc
             b_login = buyer.get("entry_tag") or user["login"]
             r_login = recip.get("entry_tag") or f"user{target_uid}"
+            r_full = f"{(recip.get('title_first') or '').strip()} {(recip.get('title_last') or '').strip()}".strip() or r_login
             cur.execute(
                 f"UPDATE banka_profiles_vault SET vault_tokens = vault_tokens - %s WHERE rec_uid=%s RETURNING {USER_SELECT_SQL}",
                 (coins, user["id"]),
@@ -7868,6 +8167,7 @@ async def api_gift_tokens_coins(request: web.Request) -> web.Response:
                 "addedTokens": add_tokens,
                 "coinsSpent": coins,
                 "targetLogin": r_login,
+                "targetFullName": r_full,
                 "targetTgId": r_tg,
                 "buyerLogin": b_login,
             }, None
@@ -7888,6 +8188,7 @@ async def api_gift_tokens_coins(request: web.Request) -> web.Response:
         "ok": True,
         "addedTokens": res["addedTokens"],
         "targetLogin": res["targetLogin"],
+        "targetFullName": res.get("targetFullName") or res["targetLogin"],
         "user": res["user"],
     })
 
@@ -9357,16 +9658,20 @@ async def api_stars_create_order(request: web.Request) -> web.Response:
             if cps <= 0:
                 cps = DEFAULT_COINS_PER_STAR
             beneficiary_uid = 0
+            rec_login = ""
+            rec_full = ""
             if target_user_id > 0 and kind not in ("BACKGROUND", "COINS"):
                 if target_user_id == user["id"]:
                     return None, "Укажите другого пользователя для подарка"
-                cur.execute("SELECT rec_uid, banned_flag FROM banka_profiles_vault WHERE rec_uid=%s LIMIT 1", (target_user_id,))
+                cur.execute("SELECT rec_uid, ban_flag, entry_tag, title_first, title_last FROM banka_profiles_vault WHERE rec_uid=%s LIMIT 1", (target_user_id,))
                 rec_u = cur.fetchone()
                 if not rec_u:
                     return None, "Получатель не найден"
-                if bool(rec_u.get("banned_flag")):
+                if bool(rec_u.get("ban_flag")):
                     return None, "Получатель заблокирован"
                 beneficiary_uid = int(rec_u["rec_uid"])
+                rec_login = str(rec_u.get("entry_tag") or "")
+                rec_full = f"{(rec_u.get('title_first') or '').strip()} {(rec_u.get('title_last') or '').strip()}".strip() or rec_login
             bg_title = ""
             resolved_tier = "ULTRA"
             order_kind = kind
@@ -9415,6 +9720,8 @@ async def api_stars_create_order(request: web.Request) -> web.Response:
             )
             ord_row = cur.fetchone()
             ord_row["bg_title"] = bg_title
+            ord_row["target_login"] = rec_login
+            ord_row["target_full_name"] = rec_full
             sbot = (cfg.get("stars_bot_username") or BOT_ME_USERNAME or BOT_USERNAME or "").strip().lstrip("@")
             return (ord_row, sbot), None
 
@@ -9434,6 +9741,9 @@ async def api_stars_create_order(request: web.Request) -> web.Response:
             "starsAmount": int(ord_row["stars_amount"]),
             "invoiceLink": inv_link,
             "botLink": bot_link,
+            "targetUserId": int(ord_row.get("beneficiary_uid") or 0),
+            "targetLogin": ord_row.get("target_login") or "",
+            "targetFullName": ord_row.get("target_full_name") or "",
         },
     })
 
@@ -9960,6 +10270,8 @@ async def api_crypto_create_order(request: web.Request) -> web.Response:
             plan_days = plan_days_in if plan_days_in in (10, 30, 90, 180) else 30
             resolved_tier = resolve_plan_tier(clean_kind, req_tier) if req_tier in ("PLUS", "ULTRA", "PREMIUM") else "ULTRA"
             beneficiary_uid = 0
+            rec_login = ""
+            rec_full = ""
             safe_coins = 0
             safe_bg = 0
 
@@ -10003,13 +10315,15 @@ async def api_crypto_create_order(request: web.Request) -> web.Response:
                 if target_user_id > 0:
                     if target_user_id == user["id"]:
                         return None, "Укажите другого пользователя для подарка"
-                    cur.execute("SELECT rec_uid, banned_flag FROM banka_profiles_vault WHERE rec_uid=%s LIMIT 1", (target_user_id,))
+                    cur.execute("SELECT rec_uid, ban_flag, entry_tag, title_first, title_last FROM banka_profiles_vault WHERE rec_uid=%s LIMIT 1", (target_user_id,))
                     rec_u = cur.fetchone()
                     if not rec_u:
                         return None, "Получатель не найден"
-                    if bool(rec_u.get("banned_flag")):
+                    if bool(rec_u.get("ban_flag")):
                         return None, "Получатель заблокирован"
                     beneficiary_uid = int(rec_u["rec_uid"])
+                    rec_login = str(rec_u.get("entry_tag") or "")
+                    rec_full = f"{(rec_u.get('title_first') or '').strip()} {(rec_u.get('title_last') or '').strip()}".strip() or rec_login
                 if req_tier in ("PLUS", "ULTRA", "PREMIUM") or req_months in (1, 3, 6) or plan_days in (90, 180):
                     months = req_months if req_months in (1, 3, 6) else (6 if plan_days >= 180 else (3 if plan_days >= 90 else 1))
                     _, plan_days, exp_rub, _, _, disc = resolve_subscription_plan_offer(cfg, resolved_tier, months)
@@ -10028,6 +10342,12 @@ async def api_crypto_create_order(request: web.Request) -> web.Response:
             ms_now = now_ms()
             expires_ms = ms_now + 30 * 86_400_000
             lookup_ben = beneficiary_uid if beneficiary_uid > 0 else user["id"]
+
+            def _attach_target_meta(ord_dict: dict[str, Any]) -> dict[str, Any]:
+                if beneficiary_uid > 0 and rec_login:
+                    ord_dict["targetLogin"] = rec_login
+                    ord_dict["targetFullName"] = rec_full
+                return ord_dict
 
             if pay_req_id > 0:
                 cur.execute(
@@ -10057,7 +10377,7 @@ async def api_crypto_create_order(request: web.Request) -> web.Response:
                     or (pay_req_id > 0 and abs(ratio - 1.0) > 0.005)
                 )
                 if not changed:
-                    return serialize_crypto_order(existing), None
+                    return _attach_target_meta(serialize_crypto_order(existing)), None
                 cur.execute(
                     """
                     UPDATE banka_crypto_orders
@@ -10068,7 +10388,7 @@ async def api_crypto_create_order(request: web.Request) -> web.Response:
                     (wallet, base_nano, exp_rub, disc, safe_coins, resolved_tier, expires_ms, existing["order_uid"]),
                 )
                 upd = cur.fetchone() or existing
-                return serialize_crypto_order(upd), None
+                return _attach_target_meta(serialize_crypto_order(upd)), None
 
             resolved_ben = beneficiary_uid if beneficiary_uid > 0 else user["id"]
             pfx = "SBX" if is_sandbox else "GDZ"
@@ -10103,7 +10423,7 @@ async def api_crypto_create_order(request: web.Request) -> web.Response:
                     wallet, unique_nano, exp_rub, disc, unique_memo, is_sandbox, ms_now, expires_ms,
                 ),
             )
-            return serialize_crypto_order(cur.fetchone()), None
+            return _attach_target_meta(serialize_crypto_order(cur.fetchone())), None
 
     ord_out, err = await run_db(_create)
     if err:
@@ -10709,6 +11029,7 @@ async def api_support_list(request: web.Request) -> web.Response:
                 "t.reason_category, t.user_message, t.attached_warn_id, t.attached_warn_summary, "
                 "t.attached_chat_id, t.attached_chat_title, t.attached_chat_json, t.status_tag, "
                 "t.reviewer_uid, t.reviewer_name, t.admin_reply, t.created_stamp, t.updated_stamp, "
+                "COALESCE(t.is_ai_report, FALSE) AS is_ai_report, "
                 "COALESCE(LENGTH(t.media_b64), 0) > 0 AS has_media, COALESCE(t.media_name, '') AS media_name, "
                 "(COALESCE(u.vip_flag, FALSE) AND (u.premium_until_ms IS NULL OR u.premium_until_ms <= 0 OR u.premium_until_ms > %s)) AS is_prem"
             )
@@ -10745,6 +11066,7 @@ async def api_support_list(request: web.Request) -> web.Response:
                     "authorLogin": r.get("author_login") or "",
                     "authorClass": r.get("author_class") or "",
                     "authorIsPremium": bool(r.get("is_prem")),
+                    "isAiReport": bool(r.get("is_ai_report")),
                     "category": r.get("reason_category") or "",
                     "message": r.get("user_message") or "",
                     "attachedWarnId": int(r["attached_warn_id"]) if r.get("attached_warn_id") else None,
@@ -12517,6 +12839,43 @@ body.light-theme .conspect-interim-chip{background:rgba(124,58,237,.1);border-co
 .conspect-progress-card{display:flex;flex-direction:column;gap:10px;min-height:118px;justify-content:center}
 .conspect-bar-track{width:100%;height:10px;border-radius:999px;background:rgba(148,163,184,.18);overflow:hidden;border:1px solid rgba(255,255,255,.08)}
 .conspect-bar-fill{height:100%;border-radius:999px;background:linear-gradient(90deg,#38BDF8,#818CF8,#A855F7);transition:width .5s ease}
+
+/* Smooth Keyboard Bar Hide + Multiline Composer + 70% Left AI Drawer + AI Abuse Yellow Cards + Legal Footer */
+.bottom-bar-wrap{transition:transform .22s cubic-bezier(.22,1,.36,1),opacity .18s ease}
+body.kb-open .bottom-bar-wrap{opacity:0;transform:translateY(28px);pointer-events:none !important;visibility:hidden}
+.ai-composer{padding-bottom:calc(82px + var(--safe-b));transition:padding-bottom .22s ease}
+body.kb-open .ai-composer{padding-bottom:calc(10px + var(--safe-b))}
+.ai-txt-inp{min-height:42px;max-height:96px;line-height:20px;padding:10px 13px;resize:none;overflow-y:hidden;display:block}
+.ai-drawer-root{position:fixed;inset:0;z-index:135;pointer-events:none;opacity:0;visibility:hidden;transition:opacity .26s ease,visibility .26s ease}
+.ai-drawer-root.open{pointer-events:auto;opacity:1;visibility:visible}
+.ai-drawer-backdrop{position:absolute;inset:0;background:linear-gradient(90deg,rgba(2,4,9,.45) 0%,rgba(2,4,9,.68) 68%,rgba(2,4,9,.86) 86%,rgba(2,4,9,.94) 100%);
+  backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px);opacity:0;transition:opacity .28s ease}
+.ai-drawer-root.open .ai-drawer-backdrop{opacity:1}
+.ai-drawer-panel{position:absolute;top:0;left:0;bottom:0;width:70vw;max-width:340px;min-width:252px;display:flex;flex-direction:column;
+  background:linear-gradient(170deg,rgba(7,11,22,.98),rgba(3,5,10,.99));border-right:1px solid rgba(56,189,248,.22);
+  box-shadow:16px 0 46px rgba(0,0,0,.78);padding:calc(14px + var(--safe-t)) 14px calc(16px + var(--safe-b));
+  transform:translate3d(-104%,0,0);transition:transform .3s cubic-bezier(.22,1,.36,1);will-change:transform}
+.ai-drawer-root.open .ai-drawer-panel{transform:translate3d(0,0,0)}
+body.light-theme .ai-drawer-panel{background:linear-gradient(170deg,#FFFFFF,#F1F5F9);border-right-color:rgba(15,23,42,.12);color:#0F172A}
+body.light-theme .ai-drawer-backdrop{background:linear-gradient(90deg,rgba(15,23,42,.22) 0%,rgba(15,23,42,.42) 70%,rgba(15,23,42,.62) 100%)}
+.ai-drawer-hdr{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:2px 2px 10px}
+.ai-drawer-divider{height:1px;width:100%;margin:0 0 12px;border:none;
+  background:linear-gradient(90deg,transparent,rgba(56,189,248,.52) 30%,rgba(167,139,250,.5) 70%,transparent)}
+.ai-drawer-new-btn{width:100%;margin-bottom:12px;border-radius:16px;min-height:44px;justify-content:center}
+.ai-drawer-list{flex:1;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:7px;padding-right:2px;-webkit-overflow-scrolling:touch}
+.ai-drawer-chat{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 11px;border-radius:15px;
+  background:rgba(13,20,38,.72);border:1px solid rgba(148,163,184,.16);cursor:pointer;transition:transform .14s,border-color .18s,background .18s}
+.ai-drawer-chat:active{transform:scale(.98)}
+.ai-drawer-chat.active{border-color:rgba(56,189,248,.62);background:linear-gradient(155deg,rgba(13,38,77,.82),rgba(9,14,28,.95))}
+.ai-drawer-chat.is-conspect{border-color:rgba(250,204,21,.4) !important;background:linear-gradient(155deg,rgba(250,204,21,.1),rgba(10,16,28,.88)) !important}
+body.light-theme .ai-drawer-chat{background:#FFFFFF;border-color:rgba(15,23,42,.1)}
+body.light-theme .ai-drawer-chat.active{background:#EFF6FF;border-color:#2563EB}
+body.light-theme .ai-drawer-chat.is-conspect{background:linear-gradient(155deg,rgba(254,249,195,.9),#FFFFFF) !important;border-color:rgba(217,119,6,.42) !important}
+.sup-card-ai{border-color:rgba(250,204,21,.58) !important;background:linear-gradient(155deg,rgba(250,204,21,.13),rgba(20,16,6,.86)) !important;box-shadow:0 0 18px rgba(250,204,21,.12)}
+body.light-theme .sup-card-ai{border-color:rgba(217,119,6,.55) !important;background:linear-gradient(155deg,#FEF9C3,#FFFBEB) !important}
+.legal-footer{display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:6px 10px;padding:10px 4px 4px;font-size:11.5px;color:var(--txt3);text-align:center}
+.legal-link{color:var(--txt2);text-decoration:underline;text-underline-offset:2px;cursor:pointer;background:transparent;border:none;padding:2px 0;font:inherit}
+.legal-link:active{color:var(--cyan)}
 </style>
 </head>
 <body class="glass-on">
@@ -12529,6 +12888,7 @@ body.light-theme .conspect-interim-chip{background:rgba(124,58,237,.1);border-co
 <div id="modalRoot"></div>
 <div id="overlayRoot"></div>
 <div id="adminAdRoot"></div>
+<div id="aiDrawerRoot"></div>
 
 <script>
 // ============================================================================
@@ -12541,6 +12901,11 @@ const S = {
   settings: {},
   tab: 'ai',
   aiChats: [],
+  aiChatsHasMore: false,
+  aiChatsLoadingMore: false,
+  aiChatsOffset: 0,
+  aiChatsTotal: 0,
+  aiDrawerOpen: false,
   aiCurrent: { id:'', title:'Новый диалог', mode:'DETAILED', modelId:'', messages:[], images:[], streaming:false, streamText:'' },
   settingsTab: 'bgs', // 'bgs' | 'shop'
   shopBgs: [],
@@ -12660,7 +13025,7 @@ function syncTgBackButton(){
   if (!tgApp || !tgApp.BackButton) return;
   const hasFs = !!document.getElementById('supportFsOverlay');
   const hasModal = !!(document.getElementById('modalRoot')?.innerHTML);
-  const canBack = hasFs || hasModal || (S.tab === 'admin' && S.adminSection !== 'menu');
+  const canBack = hasFs || hasModal || !!S.aiDrawerOpen || (S.tab === 'admin' && S.adminSection !== 'menu');
   try{
     if (canBack) tgApp.BackButton.show();
     else tgApp.BackButton.hide();
@@ -12670,6 +13035,7 @@ if (tgApp && tgApp.BackButton){
   tgApp.BackButton.onClick(()=>{
     if (document.getElementById('supportFsOverlay')) return closeSupportFullscreen();
     if (document.getElementById('modalRoot')?.innerHTML) return closeModal();
+    if (S.aiDrawerOpen && typeof closeAiDrawer === 'function') return closeAiDrawer();
     if (S.tab === 'admin' && S.adminSection !== 'menu'){ S.adminSection = 'menu'; render(); return; }
   });
 }
@@ -12764,6 +13130,7 @@ function ic(name, size=18, col=''){
     pause: '<rect x="6" y="4" width="4" height="16" rx="1" fill="currentColor" fill-opacity=".22"/><rect x="14" y="4" width="4" height="16" rx="1" fill="currentColor" fill-opacity=".22"/><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/>',
     play: '<polygon points="6 4 20 12 6 20 6 4" fill="currentColor" fill-opacity=".22"/><polygon points="6 4 20 12 6 20 6 4"/>',
     notes: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" fill="currentColor" fill-opacity=".14"/><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="14" y2="17"/>',
+    menu: '<line x1="4" y1="6.5" x2="20" y2="6.5"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17.5" x2="20" y2="17.5"/>',
   };
   const body = P[name] || P.sparkles;
   return `<span class="ic-svg" style="width:${s}px;height:${s}px${col?`;color:${col}`:''}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">${body}</svg></span>`;
@@ -13339,6 +13706,7 @@ async function openUserNotificationsModal(){
             <div class="between" style="margin-top:2px"><span class="muted">От: ${esc(n.issuer || 'Администратор')}</span><span style="color:var(--cyan);font-size:11.5px;font-weight:700">Открыть →</span></div>
           </div>`;
         }).join('') : '<div class="gcard" style="text-align:center;padding:26px"><div class="muted">Уведомлений пока нет</div></div>'}
+        ${renderLegalFooterHtml()}
       </div>
     </div>`);
   }catch(e){ toast(e.message,'err'); }
@@ -13356,6 +13724,7 @@ async function openMyWarningsModal(){
           <div class="between"><b class="row" style="gap:6px">${ic('alert',15,'#EF4444')}<span>${esc(w.reason)}</span></b><span class="muted">${esc(w.createdAt)}</span></div>
           <div class="between"><span class="muted">Выдал: ${esc(w.issuer)}</span><button class="btn btn-ghost btn-sm" onclick="openSupportModal(${w.id})">Обжаловать</button></div>
         </div>`).join('') : `<div class="gcard" style="text-align:center;padding:24px"><div class="row" style="justify-content:center;gap:6px" class="muted">${ic('sparkles',16,'#22D3EE')}<span class="muted">У вас нет предупреждений</span></div></div>`}
+        ${renderLegalFooterHtml()}
       </div>
     </div>`);
   }catch(e){ toast(e.message,'err'); }
@@ -13371,6 +13740,7 @@ function stripPythonBlocksForCopy(txt){
     .replace(/```(?:rus_syntax|rus_morpheme|rus_parse)[\s\S]*?(```|$)/gi, '[Разбор по русскому языку GDZai]')
     .replace(/```svg[\s\S]*?(```|$)/gi, '[Схема GDZai]')
     .replace(/```support_ticket[\s\S]*?(```|$)/gi, '')
+    .replace(/```ai_abuse_report[\s\S]*?(```|$)/gi, '')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
@@ -14315,6 +14685,37 @@ async function mountBlobViewer(container, url, fileName, fileType){
 // ============================================================================
 // SCREENS: AUTH, MAINTENANCE, BANNED
 // ============================================================================
+function openLegalModal(kind='privacy'){
+  const isPrivacy = String(kind||'privacy') !== 'terms';
+  const title = isPrivacy ? 'Политика конфиденциальности' : 'Правила использования сервиса';
+  const bodyHtml = isPrivacy ? `
+    <div class="gcard col" style="gap:8px;font-size:13px;line-height:1.5">
+      <div><b>1. Общие положения (152-ФЗ)</b><br/>Администрация сервиса GDZai («Оператор») обрабатывает персональные данные пользователей в соответствии с Федеральным законом РФ от 27.07.2006 № 152-ФЗ «О персональных данных» исключительно для предоставления функционала учебного ИИ-репетитора и пользовательского профиля.</div>
+      <div><b>2. Состав обрабатываемых данных</b><br/>Логин, отображаемое имя и фамилия, класс обучения, текстовые/голосовые/графические запросы к ИИ, история диалогов, технические идентификаторы Telegram (при привязке) и сведения о подписке. Голосовые расшифровки режима конспекта автоматически удаляются через 12 часов.</div>
+      <div><b>3. Передача третьим лицам</b><br/>Запросы передаются техническим провайдерам ИИ-вычислений и платёжным шлюзам (Telegram Stars, TON/GRAM) строго в объёме, необходимом для формирования ответа или проведения платежа. Оператор не продаёт персональные данные третьим лицам.</div>
+      <div><b>4. Права пользователя и хранение</b><br/>Вы вправе запросить уточнение или удаление своих данных через встроенную «Техподдержку» в Настройках. Отправка запросов в сервис подтверждает ваше согласие с настоящей Политикой.</div>
+    </div>
+  ` : `
+    <div class="gcard col" style="gap:8px;font-size:13px;line-height:1.5">
+      <div><b>1. Статус сервиса</b><br/>GDZai — исключительно учебный, справочный и информационный инструмент. Администрация выступает нейтральным техническим посредником и не несёт ответственности за содержание пользовательских запросов, достоверность, полноту или академические последствия использования ответов ИИ.</div>
+      <div><b>2. Ограничения и запрещённый контент</b><br/>Категорически запрещается использовать сервис для запросов и материалов категории 18+, эротики, порнографии, непристойного, оскорбительного или противоправного контента. Система автоматической модерации вправе отказать в ответе и направить отчёт администрации; нарушение влечёт предупреждение или блокировку аккаунта без возврата средств.</div>
+      <div><b>3. Ответственность пользователя</b><br/>Пользователь самостоятельно оценивает корректность решений, формул и текстов ИИ перед их использованием и обязуется соблюдать законодательство РФ и правила своего учебного заведения.</div>
+      <div><b>4. Подписки и цифровые товары</b><br/>Услуги подписок, токенов ИИ и фонов оказываются в цифровом виде с момента активации. Администрация вправе обновлять тарифные лимиты, список моделей и правила работы в одностороннем порядке.</div>
+    </div>
+  `;
+  openModal(`<div class="modal-sheet">
+    <div class="sheet-handle"></div>
+    <div class="modal-hdr"><b class="row" style="gap:6px">${ic('shield',16,'#22D3EE')}<span>${title}</span></b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
+    <div class="modal-body col" style="gap:10px">
+      ${bodyHtml}
+      <button class="btn btn-ghost btn-sm" onclick="openLegalModal('${isPrivacy?'terms':'privacy'}')">${isPrivacy?'Открыть Правила использования →':'Открыть Политику конфиденциальности →'}</button>
+    </div>
+  </div>`);
+}
+function renderLegalFooterHtml(){
+  return `<div class="legal-footer"><button type="button" class="legal-link" onclick="openLegalModal('privacy')">Политика конфиденциальности</button><span>•</span><button type="button" class="legal-link" onclick="openLegalModal('terms')">Правила использования</button></div>`;
+}
+
 let _tgAuthTimer = null;
 function _stopTgAuthPoll(){ if (_tgAuthTimer){ clearInterval(_tgAuthTimer); _tgAuthTimer = null; } }
 function renderAuthGate(){
@@ -14396,6 +14797,10 @@ function renderAuthGate(){
               <select id="aClass" class="sel" style="flex:1">${CLASSES.slice(1).map(c=>`<option value="${c}">${c}</option>`).join('')}</select>
               <input id="aRef" class="inp" maxlength="7" inputmode="numeric" style="flex:1" placeholder="Реф. код (7 цифр)"/>
             </div>
+            <label style="display:flex;align-items:flex-start;gap:9px;font-size:12px;line-height:1.4;color:var(--txt2);cursor:pointer;padding:2px 2px">
+              <input type="checkbox" id="regAcceptLegal" style="margin-top:2px;width:16px;height:16px;accent-color:var(--cyan);flex-shrink:0"/>
+              <span>Я соглашаюсь с <a href="#" class="legal-link" style="color:var(--cyan)" onclick="event.preventDefault();event.stopPropagation();openLegalModal('privacy')">Политикой конфиденциальности</a> и <a href="#" class="legal-link" style="color:var(--cyan)" onclick="event.preventDefault();event.stopPropagation();openLegalModal('terms')">Правилами использования</a></span>
+            </label>
           `:''}
           <button class="btn btn-cyan" id="aSubmitBtn">${isReg?'Создать аккаунт':'Войти в GDZai'}</button>
           ${tgAuthOff ? `
@@ -14412,6 +14817,7 @@ function renderAuthGate(){
           ` : `
             <button class="btn btn-ghost" id="aTgCodeBtn">${ic('lock',16,'#818CF8')} Зарегистрироваться через Telegram (2 кода)</button>
           `)}
+          ${renderLegalFooterHtml()}
         `}
       </div>
     </div>`;
@@ -14445,12 +14851,18 @@ function renderAuthGate(){
         if (!isReg){
           res = await api('/api/auth/login', { method:'POST', body:JSON.stringify({ login, password, initData }) });
         } else {
+          if (!document.getElementById('regAcceptLegal')?.checked){
+            toast('Подтвердите согласие с Политикой и Правилами использования', 'err');
+            return;
+          }
           res = await api('/api/auth/register', { method:'POST', body:JSON.stringify({
             login, password, initData,
             firstName: document.getElementById('aFirst').value.trim(),
             lastName: document.getElementById('aLast').value.trim(),
             schoolClass: document.getElementById('aClass').value,
             referralCode: document.getElementById('aRef').value.trim(),
+            acceptLegal: true,
+            sourceApp: tgApp ? 'MiniApp' : 'Web',
           }) });
         }
         S.token = res.token; localStorage.setItem('gdz_ma_token', S.token);
@@ -14624,9 +15036,7 @@ function _findUnlockingTier(featureKey, detail=''){
     return String(detail || '').toUpperCase() === 'ULTRA' ? 'ULTRA' : 'PLUS';
   }
   if (featureKey === 'modes'){
-    const flag = String(detail || '').toUpperCase() === 'BRIEF' ? 'allowBriefMode' : 'allowDetailedMode';
-    if (!plusCfg.aiDisabledForTier && plusCfg[flag] !== false) return 'PLUS';
-    return 'ULTRA';
+    return _findUnlockingTierForModeModels(detail) || 'PLUS';
   }
   if (featureKey === 'conspect'){
     if (!plusCfg.aiDisabledForTier && plusCfg.conspectEnabled !== false){
@@ -14798,8 +15208,13 @@ function renderSubscriptionsScreen(container){
   const selTpc = Number(selCfg.tokensPerCoin||0);
   const exDiffLbl = (noneTpc<=0 && selTpc<=0) ? 'Откл.' : `${noneTpc>0?noneTpc.toLocaleString('ru-RU'):'Откл.'} → ${selTpc>0?selTpc.toLocaleString('ru-RU')+' ток./мон.':'Откл.'}`;
 
-  const noneDet = noneCfg.allowDetailedMode !== false, noneBrf = noneCfg.allowBriefMode !== false;
-  const selDet = selCfg.allowDetailedMode !== false, selBrf = selCfg.allowBriefMode !== false;
+  const allVisModels = _getAvailableAiModels();
+  const selTierRank = _aiTierRank(selTier);
+  const tierModels = allVisModels.filter(m => _isModelAllowedForTierRank(m, selTierRank, false));
+  const noneDet = !noneCfg.aiDisabledForTier && (!allVisModels.length || allVisModels.some(m => _isModelAllowedInMode(m, 'DETAILED', { isAdmin:false, subscriptionTier:'NONE' })));
+  const noneBrf = !noneCfg.aiDisabledForTier && (!allVisModels.length || allVisModels.some(m => _isModelAllowedInMode(m, 'BRIEF', { isAdmin:false, subscriptionTier:'NONE' })));
+  const selDet = !selCfg.aiDisabledForTier && (!allVisModels.length || allVisModels.some(m => _isModelAllowedInMode(m, 'DETAILED', { isAdmin:false, subscriptionTier:selTier })));
+  const selBrf = !selCfg.aiDisabledForTier && (!allVisModels.length || allVisModels.some(m => _isModelAllowedInMode(m, 'BRIEF', { isAdmin:false, subscriptionTier:selTier })));
   let modesDiffLbl = 'Развёрнуто и кратко';
   if (!selDet && !selBrf) modesDiffLbl = 'Отключены';
   else if (selDet && !selBrf) modesDiffLbl = 'Развёрнуто открыто';
@@ -14815,10 +15230,6 @@ function renderSubscriptionsScreen(container){
     return `до ${m} м. (${s1}–${s2})`;
   };
   const conspectDiffLbl = `${fmtConspectDiff(noneCfg)} → ${fmtConspectDiff(selCfg)}`;
-
-  const allVisModels = _getAvailableAiModels();
-  const selTierRank = _aiTierRank(selTier);
-  const tierModels = allVisModels.filter(m => _isModelAllowedForTierRank(m, selTierRank, false));
 
   const hlKey = (S.subHighlightKey && Date.now() < (S.subHighlightUntil || 0)) ? S.subHighlightKey : '';
   const hlCls = k => (hlKey === k ? 'sub-feat-glow' : '');
@@ -14869,7 +15280,7 @@ function renderSubscriptionsScreen(container){
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
         <div class="sub-tier-card ${selTier==='PLUS'?'sel-plus':''}" onclick="_setSubSelection('PLUS',0)">
           <div class="between">
-            <b style="font-size:17px;color:${selTier==='PLUS'?'#22D3EE':'var(--txt)'}">${_tierTapHtml('PLUS', true, 'Plus')}</b>
+            <b style="font-size:17px;color:${selTier==='PLUS'?'#22D3EE':'var(--txt)'}">Plus</b>
             ${curTier==='PLUS'?`<span class="badge" style="background:rgba(16,185,129,.22);color:#6EE7B7;border:1px solid rgba(16,185,129,.5)">Активна</span>`:''}
           </div>
           <div style="font-size:15px;font-weight:800">${plusMin.rub>0?`от ${fmtRubNum(plusMin.rub)} ₽/мес`:'Не настроена'}</div>
@@ -14877,7 +15288,7 @@ function renderSubscriptionsScreen(container){
         </div>
         <div class="sub-tier-card ${selTier==='ULTRA'?'sel-ultra':''}" onclick="_setSubSelection('ULTRA',0)">
           <div class="between">
-            <b style="font-size:17px;color:${selTier==='ULTRA'?'#FACC15':'var(--txt)'}">${_tierTapHtml('ULTRA', true, 'Ultra')}</b>
+            <b style="font-size:17px;color:${selTier==='ULTRA'?'#FACC15':'var(--txt)'}">Ultra</b>
             ${curTier==='ULTRA'?`<span class="badge" style="background:rgba(16,185,129,.22);color:#6EE7B7;border:1px solid rgba(16,185,129,.5)">Активна</span>`:''}
           </div>
           <div style="font-size:15px;font-weight:800">${ultraMin.rub>0?`от ${fmtRubNum(ultraMin.rub)} ₽/мес`:'Не настроена'}</div>
@@ -15067,6 +15478,7 @@ function openShopPremiumWindow(selMonths){
       </div>
       ${renderCard('PLUS', `GDZai ${_tierTapHtml('PLUS', true, 'Plus')}`,'rgba(56,189,248,.45)','Расширенные лимиты и модели уровня Plus')}
       ${renderCard('ULTRA', `GDZai ${_tierTapHtml('ULTRA', true, 'Ultra')}`,'rgba(250,204,21,.55)','Максимум токенов ИИ, все модели и приоритет')}
+      ${renderLegalFooterHtml()}
     </div>
   </div>`);
 }
@@ -15095,6 +15507,7 @@ function openShopBackgroundsWindow(){
           <div class="muted row" style="gap:4px">${b.isOwned?(u.activeBgId===b.id?`${ic('check',12,'#22D3EE')}<span>Активен</span>`:`${ic('check',12,'#00E676')}<span>Куплен</span>`):(b.priceCoins>0?`<span>от ${b.priceCoins}</span>${ic('coin',12,'#FFD54F')}`:`<span>от ${b.priceStars}</span>${ic('star',12,'#FFD54F')}`)}</div>
         </div>`).join('')}
       </div>` : `<div class="gcard muted" style="text-align:center;padding:24px">Фонов в магазине пока нет</div>`}
+      ${renderLegalFooterHtml()}
     </div>
   </div>`);
 }
@@ -15205,7 +15618,7 @@ async function payWithTelegramWallet(o, paymentRequestId=0){
   }
 }
 
-async function openGramPaymentModal(orderKind='PREMIUM', planDays=30, coinsAmount=0, targetBgId=0, paymentRequestId=0, planTier='', months=0, targetUserId=0){
+async function openGramPaymentModal(orderKind='PREMIUM', planDays=30, coinsAmount=0, targetBgId=0, paymentRequestId=0, planTier='', months=0, targetUserId=0, targetLabel=''){
   try{
     const res = await api('/api/crypto/orders/create', {
       method:'POST',
@@ -15214,10 +15627,14 @@ async function openGramPaymentModal(orderKind='PREMIUM', planDays=30, coinsAmoun
     const ord = res.order;
     const isInsideTelegram = Boolean(tgApp && (tgApp.initData || (tgApp.platform && tgApp.platform !== 'unknown')));
     const drawOrder = o => {
+      const recDisplay = o.targetFullName
+        ? `${o.targetFullName}${o.targetLogin ? ` (@${o.targetLogin})` : ''}`
+        : (o.targetLogin ? `@${o.targetLogin}` : String(targetLabel || ''));
       openModal(`<div class="modal-sheet">
         <div class="sheet-handle"></div>
         <div class="modal-hdr"><b class="row" style="gap:6px">${ic('gem',16,'#38BDF8')}<span>Оплата GRAM (TON)</span>${o.isSandbox?'<span class="badge b-gold">SANDBOX</span>':''}</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
         <div class="modal-body col" style="gap:10px">
+          ${recDisplay ? `<div class="gcard row" style="gap:8px;border-color:rgba(56,189,248,.48);background:rgba(13,38,77,.42)">${ic('gift',16,'#38BDF8')}<span style="font-size:13px">Получатель подарка: <b>${esc(recDisplay)}</b></span></div>` : ''}
           <div class="gcard col" style="gap:6px;border-color:rgba(34,211,238,.45)">
             <div class="between"><span class="muted">Точная сумма:</span><b style="color:var(--cyan);font-size:16px">${esc(o.exactAmountText)} GRAM (~${fmtRubNum(o.expectedRub||0)} ₽)</b></div>
             <button class="btn btn-ghost btn-sm" onclick="navigator.clipboard?.writeText('${esc(o.exactAmountText)}');toast('Сумма скопирована')">${ic('copy',14)}<span>Скопировать сумму</span></button>
@@ -15432,12 +15849,41 @@ function openMaterialForm(matId){
 // ============================================================================
 // SCREEN 2: AI TUTOR (SSE + STREAM ISOLATION + PYTHON PLOTS + GEO + RUSSIAN)
 // ============================================================================
-async function loadAiChats(){
+async function loadAiChats(reset=true){
   try{
-    const r = await api('/api/ai/chats');
-    S.aiChats = r.chats || [];
-    _uCacheSet('ai_chats', S.aiChats);
+    const r = await api('/api/ai/chats?limit=15&offset=0');
+    const firstPage = Array.isArray(r.chats) ? r.chats : [];
+    S.aiChats = firstPage;
+    S.aiChatsHasMore = !!r.hasMore;
+    S.aiChatsOffset = firstPage.length;
+    S.aiChatsTotal = Number(r.total ?? firstPage.length);
+    _uCacheSet('ai_chats', firstPage.slice(0, 15));
+    if (S.aiDrawerOpen && typeof _renderAiDrawer === 'function') _renderAiDrawer();
+    if (S.aiChatsHasMore) setTimeout(()=>loadMoreAiChats(true), 80);
   }catch(_){}
+}
+async function loadMoreAiChats(chainBg=false){
+  if (S.aiChatsLoadingMore || !S.aiChatsHasMore) return;
+  S.aiChatsLoadingMore = true;
+  if (S.aiDrawerOpen && typeof _renderAiDrawer === 'function') _renderAiDrawer();
+  try{
+    const off = Math.max(0, Number(S.aiChatsOffset || (S.aiChats||[]).length));
+    const r = await api(`/api/ai/chats?limit=15&offset=${off}`);
+    const page = Array.isArray(r.chats) ? r.chats : [];
+    const seen = new Set((S.aiChats||[]).map(x=>x.id));
+    for (const c of page){
+      if (!seen.has(c.id)){ S.aiChats.push(c); seen.add(c.id); }
+    }
+    S.aiChatsHasMore = !!r.hasMore && page.length > 0;
+    S.aiChatsOffset = off + page.length;
+    if (r.total != null) S.aiChatsTotal = Number(r.total);
+  }catch(_){
+    S.aiChatsHasMore = false;
+  }finally{
+    S.aiChatsLoadingMore = false;
+    if (S.aiDrawerOpen && typeof _renderAiDrawer === 'function') _renderAiDrawer();
+    if (chainBg && S.aiChatsHasMore) setTimeout(()=>loadMoreAiChats(true), 140);
+  }
 }
 async function openSavedAiChat(chatId){
   const cached = _uCacheGet('ai_chat_' + chatId, null);
@@ -15445,6 +15891,7 @@ async function openSavedAiChat(chatId){
   if (cached && (!meta || cached.updatedAt === meta.updatedAt) && Array.isArray(cached.messages) && cached.messages.length){
     const ck = cached.chatKind || meta?.chatKind || ((cached.isConspect || meta?.isConspect) ? 'CONSPECT' : 'CHAT');
     S.aiCurrent = { id: cached.id, title: cached.title, mode: cached.mode || 'DETAILED', chatKind: ck, isConspect: ck==='CONSPECT', modelId: S.aiCurrent.modelId || '', messages: cached.messages, images: [], streaming: false, streamText: '' };
+    if (typeof closeAiDrawer === 'function') closeAiDrawer(true);
     closeModal(true);
     render();
     return;
@@ -15455,6 +15902,7 @@ async function openSavedAiChat(chatId){
       _uCacheSet('ai_chat_' + chatId, r.chat);
       const ck = r.chat.chatKind || (r.chat.isConspect ? 'CONSPECT' : 'CHAT');
       S.aiCurrent = { id: r.chat.id, title: r.chat.title, mode: r.chat.mode || 'DETAILED', chatKind: ck, isConspect: ck==='CONSPECT', modelId: S.aiCurrent.modelId || '', messages: r.chat.messages || [], images: [], streaming: false, streamText: '' };
+      if (typeof closeAiDrawer === 'function') closeAiDrawer(true);
       closeModal(true);
       render();
     }
@@ -15504,7 +15952,11 @@ function openTierInfoModal(tierKey){
   const dailyStr = dailyCoins > 0 ? `+${dailyCoins} мон. каждый день (3+ мин. в приложении)` : 'Откл.';
   const tpc = Number(tc.tokensPerCoin ?? 0);
   const exStr = tpc > 0 ? `1 монета = ${tpc.toLocaleString('ru-RU')} токенов ИИ` : 'Отключён для этого тарифа';
-  const modesStr = tc.aiDisabledForTier ? 'ИИ отключён на тарифе' : `${tc.allowDetailedMode!==false?'Развёрнутый':'—'} / ${tc.allowBriefMode!==false?'Краткий':'—'}`;
+  const rnk = _aiTierRank(norm);
+  const models = _getAvailableAiModels().filter(m => _isModelAllowedForTierRank(m, rnk, false));
+  const hasBrfMode = models.some(m => { const bt = _getModelModeTier(m, 'BRIEF'); return bt !== 'OFF' && _aiTierRank(bt) <= rnk; });
+  const hasDetMode = models.some(m => { const dt = _getModelModeTier(m, 'DETAILED'); return dt !== 'OFF' && _aiTierRank(dt) <= rnk; });
+  const modesStr = tc.aiDisabledForTier ? 'ИИ отключён на тарифе' : ([hasDetMode?'Развёрнутый':'', hasBrfMode?'Краткий':''].filter(Boolean).join(' / ') || 'Нет доступных моделей');
 
   const cOn = tc.conspectEnabled !== false;
   const cMin = Math.max(1, Number(tc.conspectMaxMinutes ?? 60));
@@ -15530,9 +15982,6 @@ function openTierInfoModal(tierKey){
           </div>`;
         }).join('')}
       </div>` : `<div class="gcard muted">Цена тарифа не настроена администратором</div>`);
-
-  const rnk = _aiTierRank(norm);
-  const models = _getAvailableAiModels().filter(m => _isModelAllowedForTierRank(m, rnk, false));
 
   openModal(`<div class="modal-sheet">
     <div class="sheet-handle"></div>
@@ -15763,23 +16212,11 @@ function openAiModelSelectModal(){
   </div>`);
 }
 function onAiModeSwitchClick(targetMode){
-  const st = S.settings || {}, q = _getAiQuotaInfo();
+  const st = S.settings || {};
   const isBrief = targetMode === 'BRIEF';
   const globalOff = isBrief ? !!st.aiBriefDisabled : !!st.aiDetailedDisabled;
-  const tierLocked = !S.user?.isAdmin && (isBrief ? q.tc.allowBriefMode === false : q.tc.allowDetailedMode === false);
   if (globalOff && !S.user?.isAdmin){
     toast(`Режим «${isBrief?'Краткий':'Развёрнутый'}» временно отключён администратором`, 'err');
-    render();
-    return;
-  }
-  if (tierLocked){
-    const unlockTier = _findUnlockingTier('modes', targetMode);
-    showTierLockBanner(
-      'modes',
-      `Режим «${isBrief?'Краткий':'Развёрнутый'}» недоступен на текущем тарифе`,
-      `Доступно в GDZai ${unlockTier==='ULTRA'?'Ultra':'Plus'}. Нажмите, чтобы перейти к подпискам →`,
-      unlockTier
-    );
     render();
     return;
   }
@@ -15811,6 +16248,7 @@ function onAiModeSwitchClick(targetMode){
   render();
 }
 function openAiVoiceOverlay(sendFn){
+  document.body.classList.remove('kb-open');
   const activeModel = _resolveActiveAiModel();
   const root = document.getElementById('overlayRoot');
   if (!root) return;
@@ -16057,8 +16495,8 @@ function renderAiScreen(container){
   const visModels = _getAvailableAiModels();
   const detHasModel = S.user.isAdmin || !visModels.length || visModels.some(m => _isModelAllowedInMode(m, 'DETAILED', S.user));
   const brfHasModel = S.user.isAdmin || !visModels.length || visModels.some(m => _isModelAllowedInMode(m, 'BRIEF', S.user));
-  const detTierLocked = !S.user.isAdmin && !detGlobalOff && (q.tc.allowDetailedMode === false || !detHasModel);
-  const brfTierLocked = !S.user.isAdmin && !brfGlobalOff && (q.tc.allowBriefMode === false || !brfHasModel);
+  const detTierLocked = !S.user.isAdmin && !detGlobalOff && !detHasModel;
+  const brfTierLocked = !S.user.isAdmin && !brfGlobalOff && !brfHasModel;
   if (!S.user.isAdmin){
     if (cur.mode === 'DETAILED' && (detGlobalOff || detTierLocked) && !brfGlobalOff && !brfTierLocked) cur.mode = 'BRIEF';
     else if (cur.mode === 'BRIEF' && (brfGlobalOff || brfTierLocked) && !detGlobalOff && !detTierLocked) cur.mode = 'DETAILED';
@@ -16070,15 +16508,8 @@ function renderAiScreen(container){
   const quotaText = q.unlim ? 'Безлимит ток.' : `${q.left.toLocaleString('ru-RU')} / ${q.totalLimit.toLocaleString('ru-RU')}`;
   container.innerHTML = `<div class="screen-fixed screen-anim">
     <div class="chat-hdr between">
-      <div style="min-width:0">
-        <div class="h2 row" style="gap:8px"><img src="${GDZ_AI_LOGO_SRC}" class="gdz-ai-logo-img" alt="GDZai"/><span>GDZai ИИ</span></div>
-        <div class="muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Формулы • Чертежи • Гео-Атлас • Русский</div>
-      </div>
-      <div class="row" style="flex-shrink:0">
-        <button class="chip" style="border-color:${(!q.unlim&&q.left<=0)?'rgba(255,193,7,.65)':'rgba(34,211,238,.45)'}" onclick="openAiTokenExchangeModal()">${ic('bolt',12,'#FACC15')}<span>${esc(quotaText)}</span></button>
-        <button class="btn btn-purple btn-sm" onclick="openAiHistoryModal()">${ic('history',14,'#EDE9FE')}<span>(${S.aiChats.length})</span></button>
-        <button class="btn btn-cyan btn-sm" title="Новый диалог" onclick="S._aiDraftText='';S.aiCurrent={id:'',title:'Новый диалог',mode:S.aiCurrent.mode,modelId:S.aiCurrent.modelId||'',messages:[],images:[],streaming:false,streamText:''};render()">${ic('plus',16)}</button>
-      </div>
+      <button type="button" class="icon-circle" id="aiMenuBtn" title="Меню и чаты" onclick="openAiDrawer()">${ic('menu',20,'var(--txt)')}</button>
+      <button type="button" class="chip" style="border-color:${(!q.unlim&&q.left<=0)?'rgba(255,193,7,.65)':'rgba(34,211,238,.45)'}" onclick="openAiTokenExchangeModal()">${ic('bolt',12,'#FACC15')}<span>${esc(quotaText)}</span></button>
     </div>
     <div class="row" style="padding:8px 12px;border-bottom:1px solid var(--border);background:var(--obsidian);gap:8px">
       <div class="seg-box" style="flex:1">
@@ -16123,11 +16554,11 @@ function renderAiScreen(container){
       `;}).join('')}
       ${cur.streaming ? `<div class="msg-row other"><div class="bubble" id="aiStreamBubble">${formatInlineMarkdownAndMath(stripPythonBlocksForCopy(cur.streamText) || 'Печатает...')}</div></div>` : ''}
     </div>
-    <div class="composer" style="padding-bottom:calc(82px + var(--safe-b))">
+    <div class="composer ai-composer">
       ${cur.images.length?`<div class="wrap">${cur.images.map((im,idx)=>`<div style="position:relative"><img src="${im}" style="width:52px;height:52px;object-fit:cover;border-radius:9px"/><button onclick="S.aiCurrent.images.splice(${idx},1);render()" style="position:absolute;top:-4px;right:-4px;background:#EF4444;color:#fff;border-radius:50%;width:18px;height:18px;display:flex;align-items:center;justify-content:center">${ic('close',10,'#fff')}</button></div>`).join('')}</div>`:''}
-      <div class="row">
+      <div class="row" style="align-items:flex-end">
         <div class="btn btn-ghost btn-sm ios-file-btn" title="Прикрепить фото (до 5)">${ic('camera',18,'#22D3EE')}<input type="file" accept="image/*" multiple id="aiPhotoInp" class="ios-file-inp"/></div>
-        <input id="aiTxtInp" class="inp" placeholder="Напишите задачу или вопрос..." value="${esc(S._aiDraftText||'')}" style="flex:1" ${cur.streaming?'disabled':''}/>
+        <textarea id="aiTxtInp" rows="1" class="inp ai-txt-inp" placeholder="Напишите задачу или вопрос..." style="flex:1" ${cur.streaming?'disabled':''}>${esc(S._aiDraftText||'')}</textarea>
         <button class="btn btn-ghost btn-sm" id="aiMicBtn" title="Голосовой ввод" ${cur.streaming?'disabled':''}>${ic('mic',17,'#22D3EE')}</button>
         <button class="btn btn-cyan btn-sm" id="aiSendBtn" title="Отправить" ${cur.streaming?'disabled':''}>${ic('send',16,'#04101B')}</button>
       </div>
@@ -16231,15 +16662,42 @@ function renderAiScreen(container){
       if (S.aiCurrent.id === lockedChatId && S.tab === 'ai') render();
     });
   };
+  const _autoGrowAiInput = el => {
+    if (!el) return;
+    el.style.height = '42px';
+    const sh = el.scrollHeight || 42;
+    const h = Math.min(96, Math.max(42, sh));
+    el.style.height = h + 'px';
+    el.style.overflowY = sh > 96 ? 'auto' : 'hidden';
+  };
   const sb = document.getElementById('aiSendBtn');
-  if (sb) sb.onclick = sendFn;
-  const mb = document.getElementById('aiMicBtn');
-  if (mb) mb.onclick = ()=> openAiVoiceOverlay(sendFn);
-  const ti = document.getElementById('aiTxtInp');
-  if (ti){
-    ti.oninput = ()=>{ S._aiDraftText = ti.value; };
-    ti.onkeydown = e=>{ if(e.key==='Enter') sendFn(); };
+  if (sb){
+    sb.addEventListener('pointerdown', ()=>{ clearTimeout(window._kbBlurT); });
+    sb.onclick = ()=>{ document.body.classList.remove('kb-open'); sendFn(); };
   }
+  const mb = document.getElementById('aiMicBtn');
+  if (mb){
+    mb.addEventListener('pointerdown', ()=>{ clearTimeout(window._kbBlurT); });
+    mb.onclick = ()=> openAiVoiceOverlay(sendFn);
+  }
+  const ph = document.getElementById('aiPhotoInp');
+  if (ph) ph.addEventListener('pointerdown', ()=>{ clearTimeout(window._kbBlurT); });
+  const ti = document.getElementById('aiTxtInp');
+  if (ti && !ti.disabled){
+    _autoGrowAiInput(ti);
+    ti.onfocus = ()=>{ clearTimeout(window._kbBlurT); document.body.classList.add('kb-open'); };
+    ti.onblur = ()=>{ clearTimeout(window._kbBlurT); window._kbBlurT = setTimeout(()=>document.body.classList.remove('kb-open'), 130); };
+    ti.oninput = ()=>{ S._aiDraftText = ti.value; _autoGrowAiInput(ti); };
+    ti.onkeydown = e=>{
+      if (e.key==='Enter' && !e.shiftKey && window.matchMedia && window.matchMedia('(pointer:fine)').matches){
+        e.preventDefault();
+        sendFn();
+      }
+    };
+  } else {
+    document.body.classList.remove('kb-open');
+  }
+  if (S.aiDrawerOpen && typeof _renderAiDrawer === 'function') _renderAiDrawer();
 }
 function copyAiMsg(idx){
   const m = S.aiCurrent.messages[idx];
@@ -16314,27 +16772,120 @@ async function retryAiMsg(idx){
     if (S.aiCurrent.id === lockedChatId && S.tab === 'ai') render();
   });
 }
-async function openAiHistoryModal(){
-  await loadAiChats();
-  openModal(`<div class="modal-sheet">
-    <div class="sheet-handle"></div>
-    <div class="modal-hdr"><b>История диалогов с ИИ</b><button class="btn btn-ghost btn-sm" onclick="closeModal()">${ic('close',14)}</button></div>
-    <div class="modal-body col">
-      ${S.aiChats.length ? S.aiChats.map(c=>{
-        const isCon = !!(c.isConspect || c.chatKind === 'CONSPECT');
-        return `<div class="gcard between ${isCon?'ai-chat-conspect-card':''}">
-        <div style="flex:1;cursor:pointer;min-width:0" onclick="openSavedAiChat('${esc(c.id)}')">
-          <div class="row" style="gap:6px;flex-wrap:wrap">
-            <b>${esc(c.title)}</b>
-            ${isCon?'<span class="badge b-gold" style="font-size:10px">Конспект</span>':''}
+function startNewAiChatFromDrawer(){
+  S._aiDraftText = '';
+  S.aiCurrent = { id:'', title:'Новый диалог', mode:S.aiCurrent.mode || 'DETAILED', modelId:S.aiCurrent.modelId || '', messages:[], images:[], streaming:false, streamText:'' };
+  closeAiDrawer(true);
+  if (S.tab !== 'ai') switchTab('ai');
+  else render();
+}
+async function _deleteAiChatFromDrawer(ev, chatId){
+  if (ev) ev.stopPropagation();
+  try{
+    await api(`/api/ai/chats/${encodeURIComponent(chatId)}`, { method:'DELETE' });
+    S.aiChats = (S.aiChats || []).filter(x=>x.id !== chatId);
+    if (S.aiChatsTotal > 0) S.aiChatsTotal = Math.max(0, S.aiChatsTotal - 1);
+    if (S.aiCurrent && S.aiCurrent.id === chatId){
+      S._aiDraftText = '';
+      S.aiCurrent = { id:'', title:'Новый диалог', mode:S.aiCurrent.mode || 'DETAILED', modelId:S.aiCurrent.modelId || '', messages:[], images:[], streaming:false, streamText:'' };
+      render();
+    }
+    _renderAiDrawer();
+  }catch(e){ toast(e.message || 'Ошибка удаления', 'err'); }
+}
+function closeAiDrawer(immediate=false){
+  S.aiDrawerOpen = false;
+  syncTgBackButton();
+  const root = document.getElementById('aiDrawerRoot');
+  if (!root) return;
+  const el = root.querySelector('.ai-drawer-root');
+  if (!el || immediate){ root.innerHTML = ''; return; }
+  el.classList.remove('open');
+  setTimeout(()=>{ if (!S.aiDrawerOpen && root) root.innerHTML = ''; }, 280);
+}
+function _renderAiDrawer(){
+  const root = document.getElementById('aiDrawerRoot');
+  if (!root) return;
+  if (!S.aiDrawerOpen){ root.innerHTML = ''; return; }
+  const chats = S.aiChats || [];
+  const prevScroll = document.getElementById('aiDrawerList')?.scrollTop || 0;
+  let wrap = root.querySelector('.ai-drawer-root');
+  if (!wrap){
+    root.innerHTML = `<div class="ai-drawer-root" id="aiDrawerRootEl">
+      <div class="ai-drawer-backdrop" id="aiDrawerBd"></div>
+      <aside class="ai-drawer-panel" id="aiDrawerPanel" role="dialog" aria-label="Меню чатов ИИ">
+        <div class="ai-drawer-hdr">
+          <div class="row" style="gap:9px">
+            <img src="${GDZ_AI_LOGO_SRC}" class="gdz-ai-logo-img" alt="GDZai"/>
+            <b style="font-size:18px;letter-spacing:.2px">GDZai</b>
           </div>
-          <div class="muted">${c.messagesCount ?? (c.messages||[]).length} сообщ. • ${c.mode==='BRIEF'?'Краткий':'Развёрнутый'}</div>
+          <button type="button" class="btn btn-ghost btn-sm" id="aiDrawerCloseBtn" aria-label="Закрыть">${ic('close',15)}</button>
         </div>
-        <button class="btn btn-danger btn-sm" onclick="api('/api/ai/chats/${esc(c.id)}',{method:'DELETE'}).then(()=>{loadAiChats();openAiHistoryModal();})">${ic('trash',14,'#FCA5A5')}</button>
+        <hr class="ai-drawer-divider"/>
+        <button type="button" class="btn btn-cyan ai-drawer-new-btn" id="aiDrawerNewBtn">${ic('plus',16,'#04101B')}<span>Создать новый чат</span></button>
+        <div class="ai-drawer-list" id="aiDrawerList"></div>
+      </aside>
+    </div>`;
+    wrap = root.querySelector('.ai-drawer-root');
+    const bd = document.getElementById('aiDrawerBd');
+    if (bd) bd.onclick = ()=> closeAiDrawer();
+    const cb = document.getElementById('aiDrawerCloseBtn');
+    if (cb) cb.onclick = ()=> closeAiDrawer();
+    const nb = document.getElementById('aiDrawerNewBtn');
+    if (nb) nb.onclick = startNewAiChatFromDrawer;
+    const pnl = document.getElementById('aiDrawerPanel');
+    let sx = 0, sy = 0, activeSwipe = false;
+    const onTs = ev => {
+      if (!ev.touches || !ev.touches.length) return;
+      sx = ev.touches[0].clientX; sy = ev.touches[0].clientY; activeSwipe = true;
+    };
+    const onTm = ev => {
+      if (!activeSwipe || !ev.touches || !ev.touches.length) return;
+      const dx = ev.touches[0].clientX - sx;
+      const dy = ev.touches[0].clientY - sy;
+      if (dx < -44 && Math.abs(dx) > Math.abs(dy) * 1.25){
+        activeSwipe = false;
+        closeAiDrawer();
+      }
+    };
+    if (pnl){ pnl.addEventListener('touchstart', onTs, {passive:true}); pnl.addEventListener('touchmove', onTm, {passive:true}); }
+    if (bd){ bd.addEventListener('touchstart', onTs, {passive:true}); bd.addEventListener('touchmove', onTm, {passive:true}); }
+    requestAnimationFrame(()=>{ if (wrap) wrap.classList.add('open'); });
+  }
+  const listEl = document.getElementById('aiDrawerList');
+  if (listEl){
+    listEl.innerHTML = (chats.length ? chats.map(c=>{
+      const isCon = !!(c.isConspect || c.chatKind === 'CONSPECT');
+      const isAct = !!(S.aiCurrent && S.aiCurrent.id === c.id);
+      return `<div class="ai-drawer-chat ${isAct?'active':''} ${isCon?'is-conspect':''}" onclick="openSavedAiChat('${esc(c.id)}')">
+        <div class="col" style="flex:1;min-width:0;gap:3px">
+          <div class="row" style="gap:6px;min-width:0">
+            <b style="font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(c.title||'Без названия')}</b>
+            ${isCon?'<span class="badge b-gold" style="font-size:9.5px;flex-shrink:0">Конспект</span>':''}
+          </div>
+          <div class="muted" style="font-size:11px">${c.messagesCount ?? (c.messages||[]).length} сообщ. • ${c.mode==='BRIEF'?'Краткий':'Развёрнутый'}</div>
+        </div>
+        <button type="button" class="btn btn-danger btn-sm" style="min-height:32px;padding:0 8px;flex-shrink:0" title="Удалить чат" onclick="_deleteAiChatFromDrawer(event,'${esc(c.id)}')">${ic('trash',13,'#FCA5A5')}</button>
       </div>`;
-      }).join('') : '<div class="muted" style="text-align:center;padding:24px">История пока пуста</div>'}
-    </div>
-  </div>`);
+    }).join('') : '<div class="muted" style="text-align:center;padding:24px 8px">История пока пуста</div>')
+    + (S.aiChatsLoadingMore ? '<div class="muted" style="text-align:center;padding:10px;font-size:11.5px">Загрузка прошлых чатов...</div>' : '');
+    if (prevScroll > 0) listEl.scrollTop = prevScroll;
+    listEl.onscroll = ()=>{
+      if (S.aiChatsHasMore && !S.aiChatsLoadingMore && (listEl.scrollTop + listEl.clientHeight >= listEl.scrollHeight - 80)){
+        loadMoreAiChats(false);
+      }
+    };
+  }
+}
+function openAiDrawer(){
+  document.body.classList.remove('kb-open');
+  S.aiDrawerOpen = true;
+  syncTgBackButton();
+  _renderAiDrawer();
+  if (!S.aiChats.length) loadAiChats(true);
+}
+function openAiHistoryModal(){
+  openAiDrawer();
 }
 
 // ============================================================================
@@ -16616,6 +17167,7 @@ function openConspectHelpModal(){
   </div>`, false);
 }
 function openConspectModal(){
+  document.body.classList.remove('kb-open');
   const c = S.conspect, st = S.settings || {}, q = _getAiQuotaInfo();
   if (!S.user?.isAdmin){
     if (st.aiGlobalDisabled || q.tc.aiDisabledForTier){
@@ -17940,6 +18492,7 @@ function renderSettingsScreen(container){
     `)}
     </div>
     ${renderAdSlotsHtml('settings', ['set_ad_bottom'])}
+    ${renderLegalFooterHtml()}
   </div>`;
 
   document.getElementById('editDropBtn').onclick = toggleSettingsEditDropdown;
@@ -18115,7 +18668,8 @@ async function submitGiftSubscriptionCoins(){
     });
     if (r.user) S.user = r.user;
     closeModal(true);
-    toast(`Подарок отправлен @${r.targetLogin || rec.login}!`, 'gold');
+    const recLbl = (r.targetFullName || rec.fullName) ? `${r.targetFullName || rec.fullName} (@${r.targetLogin || rec.login})` : `@${r.targetLogin || rec.login}`;
+    toast(`Подарок отправлен ${recLbl}!`, 'gold');
     render();
   }catch(e){
     if (btn) btn.disabled = false;
@@ -18125,14 +18679,16 @@ async function submitGiftSubscriptionCoins(){
 async function submitGiftSubGram(days, tier, months){
   const rec = await _ensureGiftRecipient();
   if (!rec) return;
+  const recLabel = rec.fullName ? `${rec.fullName} (@${rec.login})` : `@${rec.login}`;
   closeModal(true);
-  openGramPaymentModal('PREMIUM', days, 0, 0, 0, tier, months, rec.id);
+  openGramPaymentModal('PREMIUM', days, 0, 0, 0, tier, months, rec.id, recLabel);
 }
 async function submitGiftSubStars(itemKind){
   const rec = await _ensureGiftRecipient();
   if (!rec) return;
+  const recLabel = rec.fullName ? `${rec.fullName} (@${rec.login})` : `@${rec.login}`;
   closeModal(true);
-  buyViaStars(itemKind, 0, 0, 0, rec.id);
+  buyViaStars(itemKind, 0, 0, 0, rec.id, recLabel);
 }
 async function submitGiftTokensCoins(){
   const rec = await _ensureGiftRecipient();
@@ -18149,7 +18705,8 @@ async function submitGiftTokensCoins(){
     });
     if (r.user) S.user = r.user;
     closeModal(true);
-    toast(`Подарено +${Number(r.addedTokens||0).toLocaleString('ru-RU')} токенов @${r.targetLogin || rec.login}!`, 'gold');
+    const recLbl = (r.targetFullName || rec.fullName) ? `${r.targetFullName || rec.fullName} (@${r.targetLogin || rec.login})` : `@${r.targetLogin || rec.login}`;
+    toast(`Подарено +${Number(r.addedTokens||0).toLocaleString('ru-RU')} токенов ${recLbl}!`, 'gold');
     render();
   }catch(e){
     if (btn) btn.disabled = false;
@@ -18177,6 +18734,8 @@ function renderGiftModal(){
     return { dPct, rub, stars, gram, coins, days: mCount * 30, itemKind: `${tierKey}_${mCount}M` };
   };
   const rec = g.recipient;
+  const recFullName = rec ? (rec.fullName || [rec.firstName, rec.lastName].filter(Boolean).join(' ') || rec.login) : '';
+  const recNameLogin = rec ? (recFullName && recFullName !== rec.login ? `${recFullName} (@${rec.login})` : `@${rec.login}`) : '';
   const recTier = String(rec?.subscriptionTier || 'NONE').toUpperCase();
   const recTc = subCfg[recTier] || {};
   const recTpc = Number(recTc.tokensPerCoin ?? 0);
@@ -18200,7 +18759,7 @@ function renderGiftModal(){
           <div class="row" style="gap:9px;min-width:0">
             ${renderAvatarHtml(rec,36,false,true)}
             <div class="col" style="gap:1px;min-width:0">
-              <b style="font-size:14px">${esc(rec.fullName || rec.login)}</b>
+              <b style="font-size:14px">${esc(recFullName)}</b>
               <div class="muted" style="font-size:11.5px">@${esc(rec.login)} • Тариф ${_tierTapHtml(recTier, true)}</div>
             </div>
           </div>
@@ -18216,11 +18775,11 @@ function renderGiftModal(){
       ${g.tab === 'sub' ? `
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
           <div class="sub-tier-card ${g.tier==='PLUS'?'sel-plus':''}" style="padding:10px;cursor:pointer" onclick="S.gift.tier='PLUS';renderGiftModal()">
-            <b style="color:${g.tier==='PLUS'?'#22D3EE':'var(--txt)'}">GDZai ${_tierTapHtml('PLUS',true,'Plus')}</b>
+            <b style="color:${g.tier==='PLUS'?'#22D3EE':'var(--txt)'}">GDZai Plus</b>
             <span class="muted" style="font-size:11.5px">${fmtRubNum(calcGiftOffer('PLUS',1).rub)} ₽/мес</span>
           </div>
           <div class="sub-tier-card ${g.tier==='ULTRA'?'sel-ultra':''}" style="padding:10px;cursor:pointer" onclick="S.gift.tier='ULTRA';renderGiftModal()">
-            <b style="color:${g.tier==='ULTRA'?'#FACC15':'var(--txt)'}">GDZai ${_tierTapHtml('ULTRA',true,'Ultra')}</b>
+            <b style="color:${g.tier==='ULTRA'?'#FACC15':'var(--txt)'}">GDZai Ultra</b>
             <span class="muted" style="font-size:11.5px">${fmtRubNum(calcGiftOffer('ULTRA',1).rub)} ₽/мес</span>
           </div>
         </div>
@@ -18236,6 +18795,7 @@ function renderGiftModal(){
           }).join('')}
         </div>
         ${offer.rub > 0 ? `
+          ${recNameLogin ? `<div class="muted" style="font-size:11.5px;text-align:center">Получатель: <b style="color:var(--txt)">${esc(recNameLogin)}</b></div>` : ''}
           <div class="col" style="gap:7px">
             <button id="giftSubCoinsBtn" type="button" class="btn ${coinsOff?'is-unavail':'btn-gold'}" style="width:100%" ${coinsOff?'disabled':'onclick="submitGiftSubscriptionCoins()"'}>
               ${ic('coin',15,coinsOff?'#94A3B8':'#110D00')}<span>${coinsOff?'Оплата монетами отключена':`Подарить за ${offer.coins} монет (у вас: ${Number(u.coins||0)})`}</span>
@@ -18296,6 +18856,7 @@ function openMyReferralsModal(){
           <span class="muted" style="font-size:10.5px">${rf.fourDayPremGranted?'+4д получено':'До +4д Prem'}</span>
         </div>
       </div>`).join('') : '<div class="muted" style="text-align:center;padding:24px">Вы ещё никого не пригласили</div>'}
+      ${renderLegalFooterHtml()}
     </div>
   </div>`);
 }
@@ -18323,13 +18884,17 @@ async function equipBg(bgId){
 async function buyBgCoins(bgId){
   try{ await api(`/api/shop/backgrounds/${bgId}/buy-coins`, { method:'POST' }); toast('Фон куплен и надет!','gold'); await loadSettingsData(); await bootstrapApp(); }catch(e){ toast(e.message,'err'); }
 }
-async function buyViaStars(itemKind, coinsAmount=100, targetBgId=0, starsAmount=0, targetUserId=0){
+async function buyViaStars(itemKind, coinsAmount=100, targetBgId=0, starsAmount=0, targetUserId=0, targetLabel=''){
   try{
     const r = await api('/api/stars/create-order', { method:'POST', body:JSON.stringify({ itemKind, coinsAmount, targetBgId, starsAmount, targetUserId }) });
     const ord = r.order;
+    const giftRec = ord.targetFullName
+      ? `${ord.targetFullName}${ord.targetLogin ? ` (@${ord.targetLogin})` : ''}`
+      : (ord.targetLogin ? `@${ord.targetLogin}` : String(targetLabel || ''));
+    if (giftRec) toast(`Счёт Stars для подарка: ${giftRec}`, '');
     if (tgApp && ord.invoiceLink && typeof tgApp.openInvoice === 'function'){
       tgApp.openInvoice(ord.invoiceLink, async status => {
-        if (status === 'paid') { toast('Оплата Stars прошла успешно','gold'); await bootstrapApp(); }
+        if (status === 'paid') { toast(giftRec ? `Подарок Stars (${giftRec}) оплачен!` : 'Оплата Stars прошла успешно','gold'); await bootstrapApp(); }
         else if (status === 'cancelled') toast('Оплата отменена');
         else toast('Статус оплаты: ' + status);
       });
@@ -18367,6 +18932,7 @@ function openEditNameModal(){
         <div class="muted">Конец градиента (опционально для 2-цветного перелива):</div>
         <div class="wrap">${NICK_SWATCHES.map(sw=>`<button class="chip ${c2===sw[0]?'active':''}" onclick="window._setNickC(2,'${sw[0]}')">${sw[0]?`<span style="width:12px;height:12px;border-radius:50%;background:${sw[0]};display:inline-block"></span>`:''} ${sw[0]||'Однотонный'}</button>`).join('')}</div>
         <button class="btn btn-cyan" id="enSaveBtn">Сохранить</button>
+        ${renderLegalFooterHtml()}
       </div>
     </div>`);
     window._setNickC = (slot, hex)=>{ if(slot===1) c1=hex; else c2=hex; draw(); };
@@ -18409,6 +18975,7 @@ function openAvatarAndStreakModal(){
       </div>
       <div class="btn btn-cyan ios-file-btn" style="width:100%">${ic('camera',16,'#04101B')}<span>Загрузить новое фото профиля</span><input type="file" accept="image/*" id="avFileInp" class="ios-file-inp"/></div>
       ${u.hasAvatar?`<button class="btn btn-danger" style="width:100%" onclick="api('/api/profile',{method:'POST',body:JSON.stringify({avatarBase64:''})}).then(r=>{S.user=r.user;closeModal();render();})">Удалить фото</button>`:''}
+      ${renderLegalFooterHtml()}
     </div>
   </div>`);
   bindIosFileInput('avFileInp', async files => {
@@ -18441,6 +19008,7 @@ function openCropEditorModal(){
         <div class="row"><span class="muted" style="min-width:70px">Горизонт.</span><input type="range" min="0" max="1" step="0.01" value="${c.cx??0.5}" style="flex:1" id="cropXInp"/></div>
         <div class="row"><span class="muted" style="min-width:70px">Вертик.</span><input type="range" min="0" max="1" step="0.01" value="${c.cy??0.5}" style="flex:1" id="cropYInp"/></div>
         <button class="btn btn-cyan" id="cropSaveBtn">Сохранить все 4 зоны</button>
+        ${renderLegalFooterHtml()}
       </div>
     </div>`);
     window._cropSlot = k=>{ activeSlot=k; draw(); };
@@ -18503,6 +19071,7 @@ function openAppearanceModal(){
       <label class="gcard between" style="cursor:pointer"><div class="col" style="gap:2px;flex:1"><b class="row" style="gap:6px">${ic('ice',15,'#38BDF8')}<span>Жидкое стекло</span></b><div class="muted">${st.forceDisableGlassMiniApp?'Принудительно отключено админом для Mini App':'Полупрозрачное размытие панелей'}</div></div>${renderToggleHtml(`onchange="S.localGlassOn=this.checked;localStorage.setItem('gdz_local_glass',this.checked?'1':'0');applyThemeAndGlass()"`, S.localGlassOn&&!st.forceDisableGlassMiniApp, st.forceDisableGlassMiniApp)}</label>
       <label class="gcard between" style="cursor:pointer;border-color:${S.localFloatingControls&&!st.forceDisableFloatingMiniApp?'rgba(34,211,238,.55)':'var(--border)'}"><div class="col" style="gap:2px;flex:1"><b class="row" style="gap:6px">${ic('sliders',15,'#22D3EE')}<span>Плавающие тумблеры и слайдеры</span></b><div class="muted" style="color:${st.forceDisableFloatingMiniApp?'#FCA5A5':'#FBBF24'}">${st.forceDisableFloatingMiniApp?'Принудительно отключено админом для Mini App':'Может больше нагружать бот — интерфейс может начать тормозить (можно двигать и крутить)'}</div></div>${renderToggleHtml(`onchange="S.localFloatingControls=this.checked;localStorage.setItem('gdz_local_floating',this.checked?'1':'0');applyThemeAndGlass();openAppearanceModal()"`, S.localFloatingControls&&!st.forceDisableFloatingMiniApp, st.forceDisableFloatingMiniApp)}</label>
       ${seasons.length?`<div class="muted">Сезонные эффекты:</div>` + seasons.map(([k,lbl])=>`<label class="gcard between" style="cursor:pointer"><b class="row" style="gap:7px">${lbl}</b>${renderToggleHtml(`onchange="S.localSeasons['${k}']=this.checked;localStorage.setItem('gdz_local_seasons',JSON.stringify(S.localSeasons));startSeasonalRenderer()"`, S.localSeasons[k]!==false)}</label>`).join(''):''}
+      ${renderLegalFooterHtml()}
     </div>
   </div>`);
 }
@@ -18540,6 +19109,7 @@ function openAccountModal(){
         `}
         <button class="btn btn-ghost" onclick="_stopTgAuthPoll();openEditNameModal()">${ic('edit',15)}<span>Изменить имя, класс и био</span></button>
         <button class="btn btn-danger" onclick="_stopTgAuthPoll();closeModal(true);logoutMiniApp()">Выйти из аккаунта</button>
+        ${renderLegalFooterHtml()}
       </div>
     </div>`);
     const bc = document.getElementById('bindCancelBtn');
@@ -18615,6 +19185,7 @@ async function openPrivacyModal(){
         <input id="prNewPwd" type="password" class="inp" placeholder="Новый пароль (от 4 символов)"/>
         <button class="btn btn-ghost btn-sm" onclick="changePasswordSubmit()">Обновить пароль</button>
       </div>
+      ${renderLegalFooterHtml()}
     </div>
   </div>`);
 }
@@ -18667,6 +19238,7 @@ async function openSupportModal(preselectWarnId=null, presetCategory='', presetM
           <div class="between"><span class="muted">${esc(t.createdAt)}</span><span style="color:var(--cyan);font-size:11.5px;font-weight:700">Открыть на весь экран →</span></div>
         </div>`;
       }).join('') : '<div class="muted">Обращений пока нет</div>'}
+      ${renderLegalFooterHtml()}
     </div>
   </div>`);
   bindIosFileInput('supFileInp', async files => {
@@ -18782,7 +19354,7 @@ async function openUserAuditModal(uid){
       <div class="wrap">
         ${(me.isAdmin||p.grantPremium)?`<button class="btn btn-cyan btn-sm" onclick="admAct(${ux.id},'grant_prem',{days:30,tier:'PLUS'})">+30д Plus</button><button class="btn btn-gold btn-sm" onclick="admAct(${ux.id},'grant_prem',{days:30,tier:'ULTRA'})">+30д Ultra</button><button class="btn btn-ghost btn-sm" onclick="admAct(${ux.id},'revoke_prem',{})">Снять подписку</button>`:''}
         ${(me.isAdmin||p.grantModerator)?`<button class="btn btn-cyan btn-sm" onclick="admAct(${ux.id},'${ux.isModerator?'revoke_mod':'grant_mod'}',{})">${ux.isModerator?'Снять Мод':'Дать Мод'}</button>`:''}
-        ${me.isAdmin&&ux.isModerator?`<button class="btn btn-ghost btn-sm" onclick="openCustomPermsModal(${ux.id})">${ic('sliders',13)}<span>Кастом. права</span></button>`:''}
+        ${me.isAdmin&&!ux.isAdmin?`<button class="btn btn-ghost btn-sm" onclick="openCustomPermsModal(${ux.id})">${ic('sliders',13)}<span>Кастом. права</span></button>`:''}
         ${(me.isAdmin||p.manageCoins)?`<button class="btn btn-ghost btn-sm" onclick="openAdmCoinsModal(${ux.id})">${ic('coin',13,'#FBBF24')}<span>Монеты</span></button>`:''}
         ${(me.isAdmin||p.manageSubscriptions)?`<button class="btn btn-ghost btn-sm" onclick="admAct(${ux.id},'reset_ai_tokens',{})">${ic('refresh',13,'#22D3EE')}<span>Сбросить токены ИИ</span></button>`:''}
         ${me.isAdmin?`<button class="btn btn-ghost btn-sm" onclick="openAdmStreakModal(${ux.id},${ux.streakDays||0})">${ic('bolt',13,'#FACC15')}<span>Серия</span></button>`:''}
@@ -19021,6 +19593,7 @@ function openCustomPermsModal(uid){
       ['toggleSnowMode','Снег'],['toggleHalloweenMode','Хеллоуин'],
       ['toggleSummerMode','Лето'],['toggleSpringMode','Весна'],['toggleAutumnMode','Осень'],
       ['toggleFloatingMiniApp','Откл. плавающие тумблеры (ТГ)'],
+      ['ignoreRestrictions','Игнор запретов (ИИ без 18+ и цензуры)'],
     ],
   };
 
@@ -19225,10 +19798,11 @@ function renderAdminSupportSection(container){
       ${filtered.length ? filtered.map(t=>{
         const sm = ticketStatusMeta(t.status);
         const isPrem = !!t.authorIsPremium;
+        const isAiRep = !!t.isAiReport || /жалоба\s+ии\s*\(by\s+ai\)/i.test(String(t.category||''));
         const isUrgentPrem = isPrem && (t.status==='PENDING' || t.status==='IN_REVIEW');
         const urgentBadge = isUrgentPrem ? `<span title="Приоритет Premium — ожидает ответа" style="display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;border-radius:50%;background:#EF4444;color:#fff;font-weight:900;font-size:13px;flex-shrink:0;box-shadow:0 0 10px rgba(239,68,68,.55)">!</span>` : '';
-        return `<div class="gcard pressable col sup-card-glass" style="gap:6px;cursor:pointer;--st-c1:${sm.c1};--st-c2:${sm.c2};border-color:${isUrgentPrem?'rgba(239,68,68,.78)':(isPrem?'rgba(255,193,7,.65)':sm.border)}" onclick="openSupportTicketFullscreen(${t.id},true)">
-          <div class="between" style="gap:6px"><div class="row" style="gap:6px;min-width:0;flex:1">${urgentBadge}<b style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(t.authorName)} (@${esc(t.authorLogin)})</b></div><div class="row" style="gap:5px;flex-shrink:0">${isPrem?`<span class="badge b-prem">${ic('star',11,'#FFD54F')} PREMIUM</span>`:''}<span class="badge" style="background:${sm.badge}30;color:#F8FAFC;border:1px solid ${sm.border}">${esc(sm.label)}</span></div></div>
+        return `<div class="gcard pressable col sup-card-glass ${isAiRep?'sup-card-ai':''}" style="gap:6px;cursor:pointer;--st-c1:${sm.c1};--st-c2:${sm.c2};border-color:${isUrgentPrem?'rgba(239,68,68,.78)':(isAiRep?'rgba(250,204,21,.62)':(isPrem?'rgba(255,193,7,.65)':sm.border))}" onclick="openSupportTicketFullscreen(${t.id},true)">
+          <div class="between" style="gap:6px"><div class="row" style="gap:6px;min-width:0;flex:1">${urgentBadge}<b style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(t.authorName)} (@${esc(t.authorLogin)})</b></div><div class="row" style="gap:5px;flex-shrink:0">${isAiRep?'<span class="badge b-gold">by ai</span>':''}${isPrem?`<span class="badge b-prem">${ic('star',11,'#FFD54F')} PREMIUM</span>`:''}<span class="badge" style="background:${sm.badge}30;color:#F8FAFC;border:1px solid ${sm.border}">${esc(sm.label)}</span></div></div>
           <div class="muted">${esc(t.category)} • ${esc(t.createdAt)}</div>
           <div style="display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden">${esc(t.message)}</div>
           ${t.adminReply?`<div style="color:var(--emerald);font-size:12.5px">Ответ (${esc(t.reviewerName||'Поддержка GDZai')}): ${esc(t.adminReply)}</div>`:''}
@@ -19256,6 +19830,7 @@ function openSupportTicketFullscreen(tid, isAdminMode=false){
   const u = S.user || {}, p = u.permissions || {};
   const canReply = isAdminMode && (u.isAdmin || p.answerSupportTickets);
   const isPremUrgent = !!t.authorIsPremium && (t.status==='PENDING' || t.status==='IN_REVIEW');
+  const isAiRepFs = !!t.isAiReport || /жалоба\s+ии\s*\(by\s+ai\)/i.test(String(t.category||''));
   const ov = document.getElementById('overlayRoot');
   const glassActive = document.body.classList.contains('glass-on');
   const fsBgStyle = glassActive
@@ -19272,7 +19847,7 @@ function openSupportTicketFullscreen(tid, isAdminMode=false){
           <div class="muted" style="font-size:11.5px">${esc(t.createdAt)}</div>
         </div>
       </div>
-      <div class="row" style="gap:5px;flex-shrink:0">${t.authorIsPremium?`<span class="badge b-prem">${ic('star',11,'#FFD54F')} PREMIUM</span>`:''}<span class="badge" style="background:${sm.badge};color:#fff;border:1px solid rgba(255,255,255,.45);flex-shrink:0">${esc(sm.label)}</span></div>
+      <div class="row" style="gap:5px;flex-shrink:0">${isAiRepFs?'<span class="badge b-gold">by ai</span>':''}${t.authorIsPremium?`<span class="badge b-prem">${ic('star',11,'#FFD54F')} PREMIUM</span>`:''}<span class="badge" style="background:${sm.badge};color:#fff;border:1px solid rgba(255,255,255,.45);flex-shrink:0">${esc(sm.label)}</span></div>
     </div>
     <div style="flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:14px;display:flex;flex-direction:column;gap:12px">
       ${t.authorName ? `<div class="gcard between" style="${isAdminMode && t.authorId?'cursor:pointer':''}" ${isAdminMode && t.authorId?`onclick="closeSupportFullscreen();openUserAuditModal(${t.authorId})"`:''}>
@@ -19391,11 +19966,7 @@ async function renderAdminSpecialSection(container){
                 <label class="row" style="flex:1;cursor:pointer"><span>Безлим. ток.</span>${renderToggleHtml(`id="scUnl_${t}"`, !!c.unlimitedTokens)}</label>
                 <label class="row" style="flex:1;cursor:pointer"><span>Безлим. фото</span>${renderToggleHtml(`id="scUnp_${t}"`, !!c.unlimitedPhotos)}</label>
               </div>
-              <div class="row">
-                <label class="row" style="flex:1;cursor:pointer"><span>Откл. ИИ</span>${renderToggleHtml(`id="scDis_${t}"`, !!c.aiDisabledForTier)}</label>
-                <label class="row" style="flex:1;cursor:pointer"><span>Развёрн. ИИ</span>${renderToggleHtml(`id="scDet_${t}"`, c.allowDetailedMode!==false)}</label>
-              </div>
-              <label class="row" style="cursor:pointer"><span>Краткий ИИ</span>${renderToggleHtml(`id="scBrf_${t}"`, c.allowBriefMode!==false)}</label>
+              <label class="row" style="cursor:pointer"><span>Отключить ИИ на этом тарифе</span>${renderToggleHtml(`id="scDis_${t}"`, !!c.aiDisabledForTier)}</label>
               <div class="col" style="gap:6px;border-top:1px solid rgba(255,255,255,.08);padding-top:6px;margin-top:2px">
                 <b style="font-size:12.5px;color:#38BDF8">Режим конспекта</b>
                 <div class="row">
@@ -19508,8 +20079,8 @@ function saveAdmSubConfig(){
     cfg[t].unlimitedTokens = !!document.getElementById('scUnl_'+t)?.checked;
     cfg[t].unlimitedPhotos = !!document.getElementById('scUnp_'+t)?.checked;
     cfg[t].aiDisabledForTier = !!document.getElementById('scDis_'+t)?.checked;
-    cfg[t].allowDetailedMode = !!document.getElementById('scDet_'+t)?.checked;
-    cfg[t].allowBriefMode = !!document.getElementById('scBrf_'+t)?.checked;
+    cfg[t].allowDetailedMode = true;
+    cfg[t].allowBriefMode = true;
     cfg[t].conspectEnabled = !!document.getElementById('scConEn_'+t)?.checked;
     cfg[t].conspectMaxMinutes = Math.max(1, Math.min(180, Math.round(numOr('scConMin_'+t, Number(prev.conspectMaxMinutes ?? 60)))));
     cfg[t].conspectAllowBrief = !!document.getElementById('scConBrf_'+t)?.checked;
@@ -19591,6 +20162,7 @@ async function refreshSubscriptionsTab(){
 }
 
 async function switchTab(tabId){
+  document.body.classList.remove('kb-open');
   const changed = S.tab !== tabId;
   S.tab = tabId;
   if (tabId === 'admin') S.adminSection = 'menu';
